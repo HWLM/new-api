@@ -298,6 +298,7 @@ func SetApiRouter(router *gin.Engine) {
 			// Jev 调用流水：每次真实调用一行（失败也记）。**管理员专用**——
 			// 这是运营排查判定服务的工具，不开放给普通用户。
 			distillRoute.GET("/jev_calls", middleware.AdminAuth(), controller.ListDistillJevCalls)
+			distillRoute.GET("/jev_calls/by_user", middleware.AdminAuth(), controller.ListDistillJevCallsByUser)
 
 			distillSettingRoute := distillRoute.Group("")
 			distillSettingRoute.Use(middleware.AdminAuth())

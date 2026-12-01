@@ -107,6 +107,17 @@ const distillSchema = z
     jev_api_key: z.string(),
     clear_jev_api_key: z.boolean(),
     jev_timeout_ms: z.number().int().min(200).max(60000),
+    jev_input_price: z.number().min(0).max(1000),
+    jev_output_price: z.number().min(0).max(1000),
+    jev_call_retention_days: z
+      .number()
+      .int()
+      .min(0)
+      .max(3650)
+      .refine((v) => v === 0 || v >= 2, {
+        message: 'Use 0 to keep forever, or at least 2 days',
+      }),
+    jev_daily_cost_alert_usd: z.number().min(0).max(1000000),
     max_state_chars: z.number().int().min(500).max(200000),
     head_sample_chars: z.number().int().min(0).max(200000),
     dedup_seconds: z.number().int().min(0).max(86400),
@@ -157,6 +168,10 @@ const PLAIN_KEYS = [
   'jev_base_url',
   'jev_model',
   'jev_timeout_ms',
+  'jev_input_price',
+  'jev_output_price',
+  'jev_call_retention_days',
+  'jev_daily_cost_alert_usd',
   'max_state_chars',
   'head_sample_chars',
   'dedup_seconds',
@@ -185,6 +200,13 @@ function toFormValues(s: DistillSetting): DistillFormValues {
     jev_api_key: '',
     clear_jev_api_key: false,
     jev_timeout_ms: s.jev_timeout_ms,
+    // 旧后端没有单价字段时按官方价展示。
+    jev_input_price: s.jev_input_price ?? 0.042,
+    jev_output_price: s.jev_output_price ?? 0,
+    // 旧后端没有该字段时按默认 90 天展示，不改就不会提交。
+    jev_call_retention_days: s.jev_call_retention_days ?? 90,
+    // 旧后端没有该字段时按 0（关闭）展示。
+    jev_daily_cost_alert_usd: s.jev_daily_cost_alert_usd ?? 0,
     max_state_chars: s.max_state_chars,
     head_sample_chars: s.head_sample_chars,
     dedup_seconds: s.dedup_seconds,
@@ -709,6 +731,73 @@ export function DistillDetectSection() {
               )}
             />
           </div>
+          <div className='grid gap-4 md:grid-cols-2'>
+            <NumberField
+              control={control}
+              name='jev_input_price'
+              label={t('Judge input price')}
+              unit={t('USD / 1M tokens')}
+              min={0}
+              max={1000}
+              step={0.001}
+              float
+              description={t(
+                'Used to compute the cost of each judge call. Default is the official TypeSafe price ($0.042).'
+              )}
+            />
+            <NumberField
+              control={control}
+              name='jev_output_price'
+              label={t('Judge output price')}
+              unit={t('USD / 1M tokens')}
+              min={0}
+              max={1000}
+              step={0.001}
+              float
+              description={t(
+                'Output tokens are currently free on the official price. Changes only affect later calls.'
+              )}
+            />
+          </div>
+          <div className='grid gap-4 md:grid-cols-2'>
+            <div className='flex flex-col gap-1'>
+              <NumberField
+                control={control}
+                name='jev_call_retention_days'
+                label={t('Jev call record retention')}
+                unit={t('days')}
+                min={0}
+                max={3650}
+                description={t(
+                  'Records older than this are deleted in batches every 6 hours on the master node. 0 keeps them forever; otherwise at least 2 days, so the previous day is still complete when it is re-checked after midnight.'
+                )}
+              />
+              <JevCleanupLastRunLine lastRun={saved?.jev_cleanup_last_run} />
+            </div>
+            <div className='flex flex-col gap-1'>
+              <NumberField
+                control={control}
+                name='jev_daily_cost_alert_usd'
+                label={t('Daily cost alert threshold')}
+                unit='USD'
+                min={0}
+                max={1000000}
+                step={0.01}
+                float
+                description={t(
+                  "When today's Jev cost exceeds this, one alert per day is sent to the Telegram / WeCom channels configured below; channels that are off or not configured are skipped. 0 disables it."
+                )}
+              />
+              {saved?.server_time_zone ? (
+                <p className='text-muted-foreground text-xs'>
+                  {t(
+                    '"Today" is counted in the server time zone ({{zone}}). Two more checks are always on: judge failure rate too high (at least 100 calls today, fewer than half answered normally) and missing usage data (at least 100 normal answers, under 10% with usage). Manual trials are not counted. These alerts go only to the Telegram / WeCom configured below, never to the detected user.',
+                    { zone: saved.server_time_zone }
+                  )}
+                </p>
+              ) : null}
+            </div>
+          </div>
 
           <GroupTitle>{t('Question bank')}</GroupTitle>
           <DistillQuestionsEditor
@@ -882,6 +971,39 @@ type NumberKey = {
     ? K
     : never
 }[keyof DistillFormValues]
+
+/** 「上次清理：时间，删除 N 条」；从未清理过显示提示，清理出错显示错误。 */
+function JevCleanupLastRunLine(props: {
+  lastRun: DistillSetting['jev_cleanup_last_run']
+}) {
+  const { t } = useTranslation()
+  const run = props.lastRun
+  if (!run) {
+    return (
+      <p className='text-muted-foreground text-xs'>{t('Not cleaned up yet')}</p>
+    )
+  }
+  const time = new Date(run.ran_at)
+  const when = Number.isNaN(time.getTime()) ? run.ran_at : time.toLocaleString()
+  if (run.error) {
+    return (
+      <p className='text-destructive text-xs' title={run.error}>
+        {t('Last cleanup failed at {{time}} after deleting {{count}} records', {
+          time: when,
+          count: run.deleted,
+        })}
+      </p>
+    )
+  }
+  return (
+    <p className='text-muted-foreground text-xs'>
+      {t('Last cleanup: {{time}}, deleted {{count}} records', {
+        time: when,
+        count: run.deleted,
+      })}
+    </p>
+  )
+}
 
 function SwitchField(props: {
   control: Control<DistillFormValues>

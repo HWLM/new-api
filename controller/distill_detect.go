@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -42,6 +43,10 @@ type DistillSettingView struct {
 	JevApiKeySet         bool    `json:"jev_api_key_set"`
 	JevModel             string  `json:"jev_model"`
 	JevTimeoutMs         int     `json:"jev_timeout_ms"`
+	JevInputPrice        float64 `json:"jev_input_price"`
+	JevOutputPrice       float64 `json:"jev_output_price"`
+	JevCallRetentionDays int     `json:"jev_call_retention_days"`
+	JevDailyCostAlertUsd float64 `json:"jev_daily_cost_alert_usd"`
 	MaxStateChars        int     `json:"max_state_chars"`
 	HeadSampleChars      int     `json:"head_sample_chars"`
 	// Questions 完整题库（含题面全文），题库是数据：管理页要看全文并编辑。
@@ -52,6 +57,15 @@ type DistillSettingView struct {
 	TgChatId             string                              `json:"tg_chat_id"`
 	AlertThrottleSeconds int                                 `json:"alert_throttle_seconds"`
 	WeComWebhookUrl      string                              `json:"wecom_webhook_url"`
+
+	// JevCleanupLastRun 最近一次 Jev 调用记录清理结果；从未清理过为 null。只读。
+	JevCleanupLastRun *service.DistillJevCleanupLastRun `json:"jev_cleanup_last_run"`
+	// ServerTimeZone 服务器时区（花费告警按它划分「一天」）。只读。
+	ServerTimeZone string `json:"server_time_zone"`
+	// ServerTimeZoneOffsetMinutes 服务器时区当前相对 UTC 的偏移（分钟）。只读，
+	// 调用记录页用它把默认的「当天」对齐到服务器时区。
+	ServerTimeZoneOffsetMinutes int `json:"server_time_zone_offset_minutes"`
+
 	// DetectChannelIds 检测渠道白名单（规格 §16）。空数组 = 检测关闭。
 	DetectChannelIds  []int `json:"detect_channel_ids"`
 	FallbackChannelId int   `json:"fallback_channel_id"`
@@ -63,6 +77,14 @@ type DistillSettingView struct {
 // GetDistillDetectSetting 返回当前配置。
 func GetDistillDetectSetting(c *gin.Context) {
 	s := operation_setting.GetDistillDetectSetting()
+	// 保留天数按清理时实际生效的值回显：改版前存过的 1 天按下限 2 天，负数按 0（永久保留），
+	// 否则设置页校验不通过，整页其它设置都保存不了。
+	retentionDays := s.JevCallRetentionDays
+	if retentionDays < 0 {
+		retentionDays = 0
+	} else if retentionDays > 0 && retentionDays < operation_setting.MinJevCallRetentionDays {
+		retentionDays = operation_setting.MinJevCallRetentionDays
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -79,6 +101,15 @@ func GetDistillDetectSetting(c *gin.Context) {
 			JevApiKeySet:         strings.TrimSpace(s.JevApiKey) != "",
 			JevModel:             s.JevModel,
 			JevTimeoutMs:         s.JevTimeoutMs,
+			JevInputPrice:        s.JevInputPrice,
+			JevOutputPrice:       s.JevOutputPrice,
+			JevCallRetentionDays: retentionDays,
+			JevDailyCostAlertUsd: s.JevDailyCostAlertUsd,
+			JevCleanupLastRun:    service.GetDistillJevCleanupLastRun(),
+			ServerTimeZone:       service.DistillJevAlertTimeZone(),
+
+			ServerTimeZoneOffsetMinutes: service.DistillJevAlertTimeZoneOffsetMinutes(),
+
 			MaxStateChars:        s.MaxStateChars,
 			HeadSampleChars:      s.HeadSampleChars,
 			Questions:            s.Questions,
@@ -112,6 +143,10 @@ type DistillSettingUpdateRequest struct {
 	JevApiKey            *string  `json:"jev_api_key"`
 	JevModel             *string  `json:"jev_model"`
 	JevTimeoutMs         *int     `json:"jev_timeout_ms"`
+	JevInputPrice        *float64 `json:"jev_input_price"`
+	JevOutputPrice       *float64 `json:"jev_output_price"`
+	JevCallRetentionDays *int     `json:"jev_call_retention_days"`
+	JevDailyCostAlertUsd *float64 `json:"jev_daily_cost_alert_usd"`
 	MaxStateChars        *int     `json:"max_state_chars"`
 	HeadSampleChars      *int     `json:"head_sample_chars"`
 	// Questions 全量替换数组（不是增量补丁）：题库的增删改顺序都在一次提交里表达，
@@ -189,6 +224,31 @@ func UpdateDistillDetectSetting(c *gin.Context) {
 	if req.JevModel != nil {
 		if model := strings.TrimSpace(*req.JevModel); len(model) > 100 {
 			common.ApiErrorMsg(c, "判定服务模型名过长")
+			return
+		}
+	}
+	// 单价（USD / 百万 token）：不能为负，也不能是 NaN/Inf；上限防手滑多打几位。
+	for _, price := range []*float64{req.JevInputPrice, req.JevOutputPrice} {
+		if price == nil {
+			continue
+		}
+		if math.IsNaN(*price) || math.IsInf(*price, 0) || *price < 0 || *price > 1000 {
+			common.ApiErrorMsg(c, "判定服务单价必须在 0 ~ 1000 美元/百万 token 之间")
+			return
+		}
+	}
+	if req.JevCallRetentionDays != nil {
+		days := *req.JevCallRetentionDays
+		if days != 0 && (days < operation_setting.MinJevCallRetentionDays || days > operation_setting.MaxJevCallRetentionDays) {
+			common.ApiErrorMsg(c, fmt.Sprintf("调用记录保留天数必须为 0（永久保留）或 %d ~ %d 天",
+				operation_setting.MinJevCallRetentionDays, operation_setting.MaxJevCallRetentionDays))
+			return
+		}
+	}
+	if req.JevDailyCostAlertUsd != nil {
+		v := *req.JevDailyCostAlertUsd
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1000000 {
+			common.ApiErrorMsg(c, "每日花费告警阈值必须在 0 ~ 1000000 美元之间（0 表示关闭）")
 			return
 		}
 	}
@@ -342,6 +402,18 @@ func UpdateDistillDetectSetting(c *gin.Context) {
 	}
 	if req.JevTimeoutMs != nil {
 		s.JevTimeoutMs = *req.JevTimeoutMs
+	}
+	if req.JevInputPrice != nil {
+		s.JevInputPrice = *req.JevInputPrice
+	}
+	if req.JevOutputPrice != nil {
+		s.JevOutputPrice = *req.JevOutputPrice
+	}
+	if req.JevCallRetentionDays != nil {
+		s.JevCallRetentionDays = *req.JevCallRetentionDays
+	}
+	if req.JevDailyCostAlertUsd != nil {
+		s.JevDailyCostAlertUsd = *req.JevDailyCostAlertUsd
 	}
 	if req.MaxStateChars != nil {
 		s.MaxStateChars = *req.MaxStateChars

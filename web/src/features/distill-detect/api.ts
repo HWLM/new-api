@@ -26,6 +26,8 @@ import type {
   DistillHitsPage,
   DistillJevCallsPage,
   DistillJevCallsQuery,
+  DistillJevUserCostPage,
+  DistillJevUserCostQuery,
   DistillHitsQuery,
   DistillSetting,
   DistillSettingUpdate,
@@ -88,17 +90,35 @@ export async function clearDistillCache(input: DistillClearCacheRequest) {
 }
 
 export async function listDistillJevCalls(query: DistillJevCallsQuery) {
+  const res = await api.get<ApiResponse<DistillJevCallsPage>>(
+    '/api/distill_detect/jev_calls',
+    { params: jevCallsParams(query) }
+  )
+  return res.data
+}
+
+export async function listDistillJevCallsByUser(
+  query: DistillJevUserCostQuery
+) {
+  const params = jevCallsParams(query)
+  if (query.sort) params.sort = query.sort
+  const res = await api.get<ApiResponse<DistillJevUserCostPage>>(
+    '/api/distill_detect/jev_calls/by_user',
+    { params }
+  )
+  return res.data
+}
+
+/** 明细列表与按用户汇总共用的查询参数（空值不发送）。 */
+function jevCallsParams(query: DistillJevCallsQuery) {
   const params: Record<string, string | number> = {
     p: query.p,
     page_size: query.page_size,
   }
   if (query.user_id) params.user_id = query.user_id
   if (query.outcome) params.outcome = query.outcome
+  if (query.source) params.source = query.source
   if (query.from) params.from = query.from
   if (query.to) params.to = query.to
-  const res = await api.get<ApiResponse<DistillJevCallsPage>>(
-    '/api/distill_detect/jev_calls',
-    { params }
-  )
-  return res.data
+  return params
 }
