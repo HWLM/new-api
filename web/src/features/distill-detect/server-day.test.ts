@@ -22,7 +22,10 @@ import { describe, test } from 'node:test'
 import {
   formatServerWallTime,
   isServerWholeDay,
+  isServerWholeDayInZone,
+  isSupportedTimeZone,
   serverDayStartMs,
+  serverDayStartMsInZone,
 } from './server-day'
 
 // 记录页默认「当天」按服务器时区切：与浏览器时区无关，只看服务器偏移。
@@ -94,5 +97,56 @@ describe('isServerWholeDay', () => {
   })
   test('跨两天的区间 → false', () => {
     assert.equal(isServerWholeDay(start, end + 24 * 3600_000, 480), false)
+  })
+})
+
+// 服务器返回 IANA 区名时，偏移按「那一天」取，而不是按「现在」取 —— DST 切换日
+// 用当前偏移去推历史日期会差一小时。
+describe('serverDayStartMsInZone', () => {
+  test('东八区：与按偏移计算的结果一致（无 DST）', () => {
+    const instant = Date.UTC(2026, 10, 29, 20, 0)
+    assert.equal(
+      serverDayStartMsInZone(instant, 'Asia/Shanghai'),
+      Date.UTC(2026, 10, 29, 16, 0)
+    )
+  })
+
+  test('UTC：当天零点就是 UTC 零点', () => {
+    const instant = Date.UTC(2026, 10, 29, 20, 0)
+    assert.equal(
+      serverDayStartMsInZone(instant, 'UTC'),
+      Date.UTC(2026, 10, 29, 0, 0)
+    )
+  })
+
+  test('美东 2026-03-08 夏令时开始：当天 00:00 仍按 EST（UTC-5）', () => {
+    // 当天 12:00 已经是 EDT（UTC-4），零点仍是 EST
+    const instant = Date.UTC(2026, 2, 8, 16, 0)
+    assert.equal(
+      serverDayStartMsInZone(instant, 'America/New_York'),
+      Date.UTC(2026, 2, 8, 5, 0)
+    )
+  })
+})
+
+describe('isServerWholeDayInZone', () => {
+  test('东八区整天 → true', () => {
+    const start = Date.UTC(2026, 10, 29, 16, 0)
+    const end = start + (23 * 60 + 59) * 60_000
+    assert.equal(isServerWholeDayInZone(start, end, 'Asia/Shanghai'), true)
+  })
+
+  test('按浏览器 UTC 填的整天 → 对东八区不是整天', () => {
+    const start = Date.UTC(2026, 10, 30, 0, 0)
+    const end = start + (23 * 60 + 59) * 60_000
+    assert.equal(isServerWholeDayInZone(start, end, 'Asia/Shanghai'), false)
+  })
+})
+
+describe('isSupportedTimeZone', () => {
+  test('合法区名可用，空值与垃圾值不可用', () => {
+    assert.equal(isSupportedTimeZone('Asia/Shanghai'), true)
+    assert.equal(isSupportedTimeZone('Not/AZone'), false)
+    assert.equal(isSupportedTimeZone(''), false)
   })
 })

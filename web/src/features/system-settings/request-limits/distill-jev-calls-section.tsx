@@ -28,7 +28,7 @@ import {
   Clipboard,
   RefreshCw,
 } from 'lucide-react'
-import { useState } from 'react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -58,8 +58,12 @@ import {
 import { formatJevCost } from '@/features/distill-detect/jev-cost'
 import {
   formatServerWallTime,
+  formatServerWallTimeInZone,
   isServerWholeDay,
+  isServerWholeDayInZone,
+  isSupportedTimeZone,
   serverDayStartMs,
+  serverDayStartMsInZone,
 } from '@/features/distill-detect/server-day'
 import {
   DISTILL_JEV_OUTCOMES,
@@ -112,9 +116,12 @@ function browserOffsetMinutes(): number {
  */
 function serverDayRange(
   instant: Date,
-  serverOffsetMinutes: number
+  serverOffsetMinutes: number,
+  serverZoneName = ''
 ): { from: string; to: string } {
-  const startMs = serverDayStartMs(instant.getTime(), serverOffsetMinutes)
+  const startMs = serverZoneName
+    ? serverDayStartMsInZone(instant.getTime(), serverZoneName)
+    : serverDayStartMs(instant.getTime(), serverOffsetMinutes)
   return {
     from: toDateTimeLocal(new Date(startMs)),
     to: toDateTimeLocal(new Date(startMs + (23 * 60 + 59) * 60_000)),
@@ -122,21 +129,30 @@ function serverDayRange(
 }
 
 /** 默认筛选：服务器时区的当天 00:00 ~ 23:59。每次调用重新取当天。 */
-function todayFilters(serverOffsetMinutes: number): Filters {
+function todayFilters(
+  serverOffsetMinutes: number,
+  serverZoneName = ''
+): Filters {
   return {
     userId: '',
     outcome: '',
     source: '',
-    ...serverDayRange(new Date(), serverOffsetMinutes),
+    ...serverDayRange(new Date(), serverOffsetMinutes, serverZoneName),
   }
 }
 
 /** 筛选里的时间范围是否正好是服务器时区某一天的 00:00 ~ 23:59（默认「当天」的形状）。 */
-function isWholeServerDay(f: Filters, serverOffsetMinutes: number): boolean {
+function isWholeServerDay(
+  f: Filters,
+  serverOffsetMinutes: number,
+  serverZoneName = ''
+): boolean {
   const fromMs = f.from ? new Date(f.from).getTime() : Number.NaN
   const toMs = f.to ? new Date(f.to).getTime() : Number.NaN
   if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return false
-  return isServerWholeDay(fromMs, toMs, serverOffsetMinutes)
+  return serverZoneName
+    ? isServerWholeDayInZone(fromMs, toMs, serverZoneName)
+    : isServerWholeDay(fromMs, toMs, serverOffsetMinutes)
 }
 
 /**
@@ -194,6 +210,7 @@ function ServerRangeHint(props: {
   from: string
   to: string
   serverOffset: number
+  serverZoneName: string
   pendingEdit: boolean
   onAlignToday: () => void
 }) {
@@ -202,8 +219,12 @@ function ServerRangeHint(props: {
   const toMs = props.to ? new Date(props.to).getTime() : Number.NaN
   if (Number.isNaN(fromMs) || Number.isNaN(toMs)) return null
   const range = t('Server time: {{from}} – {{to}}', {
-    from: formatServerWallTime(fromMs, props.serverOffset),
-    to: formatServerWallTime(toMs, props.serverOffset),
+    from: props.serverZoneName
+      ? formatServerWallTimeInZone(fromMs, props.serverZoneName)
+      : formatServerWallTime(fromMs, props.serverOffset),
+    to: props.serverZoneName
+      ? formatServerWallTimeInZone(toMs, props.serverZoneName)
+      : formatServerWallTime(toMs, props.serverOffset),
   })
   const pending = props.pendingEdit ? (
     <span className='text-muted-foreground'>
@@ -211,7 +232,10 @@ function ServerRangeHint(props: {
       {t('(edits not searched yet)')}
     </span>
   ) : null
-  if (isServerWholeDay(fromMs, toMs, props.serverOffset)) {
+  const wholeDay = props.serverZoneName
+    ? isServerWholeDayInZone(fromMs, toMs, props.serverZoneName)
+    : isServerWholeDay(fromMs, toMs, props.serverOffset)
+  if (wholeDay) {
     return (
       <p className='text-muted-foreground'>
         {range}
@@ -260,6 +284,11 @@ export function DistillJevCallsSection() {
   const serverOffset =
     setting?.server_time_zone_offset_minutes ?? browserOffsetMinutes()
   const serverZone = setting?.server_time_zone
+  // 有 IANA 区名时按区名逐日计算「当天」（跨 DST 也能算准）；拿不到才退回偏移。
+  const serverZoneName = useMemo(() => {
+    const name = setting?.server_time_zone_name
+    return name && isSupportedTimeZone(name) ? name : ''
+  }, [setting?.server_time_zone_name])
 
   const [view, setView] = useState<ViewMode>('detail')
   const [page, setPage] = useState(1)
@@ -280,9 +309,11 @@ export function DistillJevCallsSection() {
 
   // 服务器时区拿到之后，把默认的「当天」对齐到服务器时区（只调整一次，且只在
   // 用户还没改过时间范围时调整）。在渲染期间比较，不用 effect。
-  const [alignedOffset, setAlignedOffset] = useState<number | null>(null)
-  if (setting && alignedOffset !== serverOffset) {
-    setAlignedOffset(serverOffset)
+  // 对齐只需做一次：区名优先（区名变化时也要重新对齐），没有区名时看偏移。
+  const serverAlignKey = serverZoneName || String(serverOffset)
+  const [alignedKey, setAlignedKey] = useState<string | null>(null)
+  if (setting && alignedKey !== serverAlignKey) {
+    setAlignedKey(serverAlignKey)
     const browserDay = todayFilters(browserOffsetMinutes())
     if (
       applied.from === browserDay.from &&
@@ -290,7 +321,7 @@ export function DistillJevCallsSection() {
       draft.from === browserDay.from &&
       draft.to === browserDay.to
     ) {
-      const day = serverDayRange(new Date(), serverOffset)
+      const day = serverDayRange(new Date(), serverOffset, serverZoneName)
       setDraft({ ...draft, ...day })
       setApplied({ ...applied, ...day })
       setAutoDayFrom(day.from)
@@ -356,7 +387,7 @@ export function DistillJevCallsSection() {
   }
 
   const resetFilters = () => {
-    const today = todayFilters(serverOffset)
+    const today = todayFilters(serverOffset, serverZoneName)
     // 重置后按当前视图重新套默认来源：按用户汇总默认只看自动检测。
     if (view === 'by-user') today.source = 'auto'
     setSourceTouched(false)
@@ -368,7 +399,7 @@ export function DistillJevCallsSection() {
 
   // 一键把时间范围对齐到服务器时区的今天（其它筛选条件不变），并立即查询。
   const alignToServerToday = () => {
-    const today = serverDayRange(new Date(), serverOffset)
+    const today = serverDayRange(new Date(), serverOffset, serverZoneName)
     setDraft({ ...draft, ...today })
     setApplied({ ...applied, ...today })
     setAutoDayFrom(today.from)
@@ -379,11 +410,11 @@ export function DistillJevCallsSection() {
   // 跨过了零点）时，才把时间换成今天再查；用户自己选的区间原样保留。
   // 明细和按用户汇总两个视图的数据一起刷新。
   const refresh = () => {
-    const today = serverDayRange(new Date(), serverOffset)
+    const today = serverDayRange(new Date(), serverOffset, serverZoneName)
     const stale =
       autoDayFrom !== null &&
       applied.from === autoDayFrom &&
-      isWholeServerDay(applied, serverOffset) &&
+      isWholeServerDay(applied, serverOffset, serverZoneName) &&
       applied.from !== today.from
     if (stale) {
       setDraft({ ...draft, ...today })
@@ -557,7 +588,7 @@ export function DistillJevCallsSection() {
               className={callsQuery.isFetching ? 'animate-spin' : ''}
             />
           </Button>
-          {serverZone && alignedOffset !== null ? (
+          {serverZone && alignedKey !== null ? (
             <div className='w-full space-y-0.5 text-xs'>
               <p className='text-muted-foreground'>
                 {t(
@@ -569,6 +600,7 @@ export function DistillJevCallsSection() {
                 from={applied.from}
                 to={applied.to}
                 serverOffset={serverOffset}
+                serverZoneName={serverZoneName}
                 pendingEdit={
                   draft.from !== applied.from || draft.to !== applied.to
                 }

@@ -62,6 +62,9 @@ type DistillSettingView struct {
 	JevCleanupLastRun *service.DistillJevCleanupLastRun `json:"jev_cleanup_last_run"`
 	// ServerTimeZone 服务器时区（花费告警按它划分「一天」）。只读。
 	ServerTimeZone string `json:"server_time_zone"`
+	// ServerTimeZoneName 服务器时区的 IANA 名称（如 Asia/Shanghai）。只读；
+	// 拿不到具体区名时为空，前端退回按偏移（ServerTimeZoneOffsetMinutes）计算。
+	ServerTimeZoneName string `json:"server_time_zone_name"`
 	// ServerTimeZoneOffsetMinutes 服务器时区当前相对 UTC 的偏移（分钟）。只读，
 	// 调用记录页用它把默认的「当天」对齐到服务器时区。
 	ServerTimeZoneOffsetMinutes int `json:"server_time_zone_offset_minutes"`
@@ -107,6 +110,7 @@ func GetDistillDetectSetting(c *gin.Context) {
 			JevDailyCostAlertUsd: s.JevDailyCostAlertUsd,
 			JevCleanupLastRun:    service.GetDistillJevCleanupLastRun(),
 			ServerTimeZone:       service.DistillJevAlertTimeZone(),
+			ServerTimeZoneName:   service.DistillJevAlertTimeZoneName(),
 
 			ServerTimeZoneOffsetMinutes: service.DistillJevAlertTimeZoneOffsetMinutes(),
 

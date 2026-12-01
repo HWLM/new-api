@@ -2,6 +2,7 @@ package service
 
 import (
 	"fmt"
+	"os"
 	"sort"
 	"strings"
 	"sync"
@@ -179,6 +180,24 @@ func collectDistillJevDayAlerts(dayStart, until time.Time, threshold float64, da
 // DistillJevAlertTimeZone 告警划分「一天」所用的服务器时区，设置页展示用。
 func DistillJevAlertTimeZone() string {
 	return distillJevAlertZoneName(time.Now())
+}
+
+// DistillJevAlertTimeZoneName 返回服务器时区的 IANA 名称（如 Asia/Shanghai），
+// 供前端按该时区精确计算「当天」的起止。
+//
+// ⛔ 只回偏移是不够的：偏移是「当前时刻」的值，前端拿它去推算历史日期时，
+// 一旦服务器处在夏令时（DST）时区，切换日那一天的边界会差一小时，页面按天
+// 求和的金额/条数就和每日花费告警对不上。区名可以让前端逐日算准。
+// 容器里通常拿不到具体区名（time.Local 退化成 Local），此时返回空串，
+// 前端退回按偏移的近似算法。
+func DistillJevAlertTimeZoneName() string {
+	if name := time.Local.String(); name != "" && name != "Local" {
+		return name
+	}
+	if name := strings.TrimSpace(os.Getenv("TZ")); name != "" && name != "Local" {
+		return name
+	}
+	return ""
 }
 
 // DistillJevAlertTimeZoneOffsetMinutes 服务器时区当前相对 UTC 的偏移（分钟，东八区为 480），

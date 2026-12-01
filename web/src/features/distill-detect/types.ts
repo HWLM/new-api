@@ -63,6 +63,11 @@ export type DistillSetting = {
   } | null
   /** 服务器时区（每日花费告警按它划分「一天」，只读） */
   server_time_zone?: string
+  /**
+   * 服务器时区的 IANA 名称（如 Asia/Shanghai）；拿不到时为空。
+   * 有值时前端按该时区逐日计算「当天」，没有时才退回按偏移的近似算法。
+   */
+  server_time_zone_name?: string
   /** 服务器时区当前相对 UTC 的偏移（分钟，东八区为 480，只读） */
   server_time_zone_offset_minutes?: number
   max_state_chars: number
