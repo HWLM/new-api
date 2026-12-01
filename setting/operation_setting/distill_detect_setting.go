@@ -192,6 +192,18 @@ type DistillDetectSetting struct {
 	JevModel string `json:"jev_model"`
 	// JevTimeoutMs 判定调用超时（毫秒）。失败一律按未命中放行。
 	JevTimeoutMs int `json:"jev_timeout_ms"`
+	// JevInputPrice / JevOutputPrice 判定服务单价（USD / 百万 token），用于计算
+	// 每次调用的检测成本。默认取 TypeSafe 官方价：输入 $0.042，输出免费。
+	// 官方价格不分版本，因此全局一组即可；调价时管理员在设置页修改。
+	JevInputPrice  float64 `json:"jev_input_price"`
+	JevOutputPrice float64 `json:"jev_output_price"`
+	// JevCallRetentionDays Jev 调用记录（distill_jev_calls）保留天数，超过的由
+	// 主节点定时分批删除。0 = 永久保留。默认 90 天（每天约 2.8 万行 ≈ 250 万行）。
+	JevCallRetentionDays int `json:"jev_call_retention_days"`
+	// JevDailyCostAlertUsd 每日 Jev 花费告警阈值（USD）。当天累计花费超过它时，
+	// 通过本卡片已配置好的 Telegram / 企业微信通道各发一条告警，每天最多一次；
+	// 通道未配置则不发。0 = 关闭。
+	JevDailyCostAlertUsd float64 `json:"jev_daily_cost_alert_usd"`
 
 	// MaxStateChars 送判定的正文上限字符数。
 	MaxStateChars int `json:"max_state_chars"`
@@ -243,6 +255,33 @@ type DistillDetectSetting struct {
 
 	// DedupSeconds 同一用户同一正文哈希在该窗口内不重复打分（0 = 不去重）。
 	DedupSeconds int `json:"dedup_seconds"`
+
+	// NotifyUserEnabled 是否把蒸馏命中告警发给「被判定用户本人」维护的通知渠道。
+	// ⛔ 默认 false：默认只告警管理员，不通知用户。用户级可用 DistillNotifyOverride
+	// 三态覆盖（跟随全局 / 强制通知 / 永不通知）。这是折中方案 —— 平台无法区分
+	// 被判定者是终端蒸馏者还是二级代理，默认静默、按需开启，避免打草惊蛇。
+	NotifyUserEnabled bool `json:"notify_user_enabled"`
+}
+
+// TypeSafe Jev 官方定价（USD / 百万 token）：输入 $0.042，输出免费。
+// 来源：https://help.typesafe.ai/articles/5187202169-how-much-does-jev-cost
+const (
+	DefaultJevInputPrice  = 0.042
+	DefaultJevOutputPrice = 0.0
+)
+
+// DefaultJevCallRetentionDays Jev 调用记录默认保留天数；MaxJevCallRetentionDays 为上限。
+// MinJevCallRetentionDays 为下限（0 除外，0 = 永久保留）：每日告警在零点后要补查前一天
+// 整天的数据，保留 1 天会让前一天的数据在补查前就被清理掉，导致漏报。
+const (
+	DefaultJevCallRetentionDays = 90
+	MinJevCallRetentionDays     = 2
+	MaxJevCallRetentionDays     = 3650
+)
+
+// JevCallCostUsd 按单价（USD / 百万 token）计算一次调用的花费。
+func JevCallCostUsd(inputTokens, outputTokens int, inputPrice, outputPrice float64) float64 {
+	return (float64(inputTokens)*inputPrice + float64(outputTokens)*outputPrice) / 1_000_000
 }
 
 var distillDetectSetting = DistillDetectSetting{
@@ -258,6 +297,9 @@ var distillDetectSetting = DistillDetectSetting{
 	JevApiKey:            "",
 	JevModel:             "jev-latest",
 	JevTimeoutMs:         5000,
+	JevInputPrice:        DefaultJevInputPrice,
+	JevOutputPrice:       DefaultJevOutputPrice,
+	JevCallRetentionDays: DefaultJevCallRetentionDays,
 	MaxStateChars:        16000,
 	HeadSampleChars:      4000,
 	Questions:            DefaultDistillQuestions(),

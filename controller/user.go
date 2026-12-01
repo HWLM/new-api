@@ -361,6 +361,9 @@ func GetAllUsers(c *gin.Context) {
 		return
 	}
 	model.FillInviterUsernames(users)
+	for _, u := range users {
+		u.Setting = sanitizeUserSettingJSON(u.Setting)
+	}
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -422,6 +425,9 @@ func SearchUsers(c *gin.Context) {
 		return
 	}
 	model.FillInviterUsernames(users)
+	for _, u := range users {
+		u.Setting = sanitizeUserSettingJSON(u.Setting)
+	}
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -450,6 +456,7 @@ func GetUser(c *gin.Context) {
 		return
 	}
 	model.FillInviterUsernames([]*model.User{user})
+	user.Setting = sanitizeUserSettingJSON(user.Setting)
 	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -577,6 +584,34 @@ func GetSelf(c *gin.Context) {
 	return
 }
 
+// sanitizeUserSettingJSON 去掉用户设置里的通知密钥，只用于出站响应。
+//
+// ⛔ 密钥不回显：前端只需要知道「留空则保留」，拿到密钥本身没有任何用途，回传只会
+// 把泄露面扩大到浏览器缓存、XSS、管理端列表和排查日志。用户自己的资料页、管理员
+// 的用户列表 / 详情页都走这里脱敏；数据库里的原值不变。
+func sanitizeUserSettingJSON(raw string) string {
+	if strings.TrimSpace(raw) == "" {
+		return raw
+	}
+	var setting dto.UserSetting
+	if err := common.UnmarshalJsonStr(raw, &setting); err != nil {
+		return raw
+	}
+	if setting.WebhookSecret == "" && setting.GotifyToken == "" &&
+		setting.FeishuSecret == "" && setting.DingTalkSecret == "" {
+		return raw
+	}
+	setting.WebhookSecret = ""
+	setting.GotifyToken = ""
+	setting.FeishuSecret = ""
+	setting.DingTalkSecret = ""
+	buf, err := common.Marshal(setting)
+	if err != nil {
+		return raw
+	}
+	return string(buf)
+}
+
 // buildSelfUserData is the single safe dashboard-user DTO used by GetSelf,
 // login and refresh. It intentionally excludes password, management PAT and
 // administrator-only remarks.
@@ -606,7 +641,7 @@ func buildSelfUserData(user *model.User) map[string]interface{} {
 		"aff_history_quota": user.AffHistoryQuota,
 		"inviter_id":        user.InviterId,
 		"linux_do_id":       user.LinuxDOId,
-		"setting":           user.Setting,
+		"setting":           sanitizeUserSettingJSON(user.Setting),
 		"stripe_customer":   user.StripeCustomer,
 		"business_channel":  user.BusinessChannel,       // 用于"邀请用户统计" tab 判断是否商务账号
 		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
@@ -750,8 +785,12 @@ func GetUserModels(c *gin.Context) {
 }
 
 func UpdateUser(c *gin.Context) {
-	var updatedUser model.User
-	err := common.DecodeJson(c.Request.Body, &updatedUser)
+	var req struct {
+		model.User
+		DistillNotifyOverride *int `json:"distill_notify_override"`
+	}
+	err := common.DecodeJson(c.Request.Body, &req)
+	updatedUser := req.User
 	if err != nil || updatedUser.Id == 0 {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 		return
@@ -772,6 +811,15 @@ func UpdateUser(c *gin.Context) {
 	if err != nil {
 		common.ApiError(c, err)
 		return
+	}
+	// Partial updates (for example, the top-up toggle) must not reset this policy.
+	updatedUser.DistillNotifyOverride = originUser.DistillNotifyOverride
+	if req.DistillNotifyOverride != nil {
+		if *req.DistillNotifyOverride < -1 || *req.DistillNotifyOverride > 1 {
+			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+			return
+		}
+		updatedUser.DistillNotifyOverride = *req.DistillNotifyOverride
 	}
 	if updatedUser.Role != common.RoleGuestUser && updatedUser.Role != originUser.Role {
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
@@ -1673,18 +1721,42 @@ func TopUp(c *gin.Context) {
 }
 
 type UpdateUserSettingRequest struct {
-	QuotaWarningType                 string  `json:"notify_type"`
-	QuotaWarningThreshold            float64 `json:"quota_warning_threshold"`
-	WebhookUrl                       string  `json:"webhook_url,omitempty"`
-	WebhookSecret                    string  `json:"webhook_secret,omitempty"`
-	NotificationEmail                string  `json:"notification_email,omitempty"`
-	BarkUrl                          string  `json:"bark_url,omitempty"`
-	GotifyUrl                        string  `json:"gotify_url,omitempty"`
-	GotifyToken                      string  `json:"gotify_token,omitempty"`
-	GotifyPriority                   int     `json:"gotify_priority,omitempty"`
-	UpstreamModelUpdateNotifyEnabled *bool   `json:"upstream_model_update_notify_enabled,omitempty"`
-	AcceptUnsetModelRatioModel       bool    `json:"accept_unset_model_ratio_model"`
-	RecordIpLog                      *bool   `json:"record_ip_log,omitempty"`
+	QuotaWarningType      string  `json:"notify_type"`
+	QuotaWarningThreshold float64 `json:"quota_warning_threshold"`
+	WebhookUrl            string  `json:"webhook_url,omitempty"`
+	WebhookSecret         string  `json:"webhook_secret,omitempty"`
+	NotificationEmail     string  `json:"notification_email,omitempty"`
+	BarkUrl               string  `json:"bark_url,omitempty"`
+	GotifyUrl             string  `json:"gotify_url,omitempty"`
+	GotifyToken           string  `json:"gotify_token,omitempty"`
+	GotifyPriority        int     `json:"gotify_priority,omitempty"`
+	FeishuWebhookUrl      string  `json:"feishu_webhook_url,omitempty"`
+	FeishuSecret          string  `json:"feishu_secret,omitempty"`
+	// ClearFeishuSecret 显式要求清空已存的飞书签名密钥。没有这个开关就没有任何
+	// 途径关掉签名校验：留空表示「保留」。
+	ClearFeishuSecret  bool   `json:"clear_feishu_secret,omitempty"`
+	DingTalkWebhookUrl string `json:"dingtalk_webhook_url,omitempty"`
+	DingTalkSecret     string `json:"dingtalk_secret,omitempty"`
+	// ClearDingTalkSecret 同上，钉钉加签密钥。
+	ClearDingTalkSecret              bool  `json:"clear_dingtalk_secret,omitempty"`
+	UpstreamModelUpdateNotifyEnabled *bool `json:"upstream_model_update_notify_enabled,omitempty"`
+	AcceptUnsetModelRatioModel       bool  `json:"accept_unset_model_ratio_model"`
+	RecordIpLog                      *bool `json:"record_ip_log,omitempty"`
+}
+
+// resolveNotifySecret 决定这次提交后要存的通知密钥。
+//
+// settings 是从零组装的（见 UpdateUserSetting 里的 dto.UserSetting{}），所以「没提交」
+// 不能被当成「清空」：只有显式勾选 clear 才清空，提交了非空值就覆盖，其余情况沿用
+// 已存值。飞书与钉钉共用这套规则。
+func resolveNotifySecret(current, submitted string, clear bool) string {
+	if clear {
+		return ""
+	}
+	if submitted != "" {
+		return submitted
+	}
+	return current
 }
 
 func UpdateUserSetting(c *gin.Context) {
@@ -1695,7 +1767,7 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 
 	// 验证预警类型
-	if req.QuotaWarningType != dto.NotifyTypeEmail && req.QuotaWarningType != dto.NotifyTypeWebhook && req.QuotaWarningType != dto.NotifyTypeBark && req.QuotaWarningType != dto.NotifyTypeGotify {
+	if req.QuotaWarningType != dto.NotifyTypeEmail && req.QuotaWarningType != dto.NotifyTypeWebhook && req.QuotaWarningType != dto.NotifyTypeBark && req.QuotaWarningType != dto.NotifyTypeGotify && req.QuotaWarningType != dto.NotifyTypeFeishu && req.QuotaWarningType != dto.NotifyTypeDingTalk {
 		common.ApiErrorI18n(c, i18n.MsgSettingInvalidType)
 		return
 	}
@@ -1768,6 +1840,33 @@ func UpdateUserSetting(c *gin.Context) {
 		}
 	}
 
+	// 如果是飞书类型，验证飞书 webhook URL（官方域名白名单，secret 可空）
+	if req.QuotaWarningType == dto.NotifyTypeFeishu {
+		if strings.TrimSpace(req.FeishuWebhookUrl) == "" {
+			common.ApiErrorI18n(c, i18n.MsgSettingFeishuUrlEmpty)
+			return
+		}
+		if !strings.HasPrefix(req.FeishuWebhookUrl, "https://open.feishu.cn/open-apis/bot/v2/hook/") &&
+			!strings.HasPrefix(req.FeishuWebhookUrl, "https://open.larksuite.com/open-apis/bot/v2/hook/") {
+			common.ApiErrorI18n(c, i18n.MsgSettingFeishuUrlInvalid)
+			return
+		}
+	}
+
+	// 如果是钉钉类型，验证钉钉 webhook URL（官方域名白名单，secret 可空）
+	if req.QuotaWarningType == dto.NotifyTypeDingTalk {
+		if strings.TrimSpace(req.DingTalkWebhookUrl) == "" {
+			common.ApiErrorI18n(c, i18n.MsgSettingDingTalkUrlEmpty)
+			return
+		}
+		if !strings.HasPrefix(req.DingTalkWebhookUrl, "https://oapi.dingtalk.com/robot/send") {
+			common.ApiErrorI18n(c, i18n.MsgSettingDingTalkUrlInvalid)
+			return
+		}
+	}
+
+	// 蒸馏告警通知渠道已改为管理员在用户编辑页维护（顶层 User 字段），此处不再接受用户提交。
+
 	userId := c.GetInt("id")
 	user, err := model.GetUserById(userId, true)
 	if err != nil {
@@ -1784,14 +1883,17 @@ func UpdateUserSetting(c *gin.Context) {
 		recordIpLog = *req.RecordIpLog
 	}
 
-	// 构建设置
-	settings := dto.UserSetting{
-		NotifyType:                       req.QuotaWarningType,
-		QuotaWarningThreshold:            req.QuotaWarningThreshold,
-		UpstreamModelUpdateNotifyEnabled: upstreamModelUpdateNotifyEnabled,
-		AcceptUnsetRatioModel:            req.AcceptUnsetModelRatioModel,
-		RecordIpLog:                      recordIpLog,
-	}
+	// 构建设置：从已保存的设置出发，只覆盖本次提交涉及的字段。
+	//
+	// ⛔ 不能从零构建：本接口只提交「当前选中渠道」的字段，从零构建会把其它渠道的
+	// webhook / 密钥 / 邮箱一并清空（切回该渠道时配置已经丢了，密钥丢失还不会报错）；
+	// 也会清掉 sidebar_modules、language、billing_preference 这些不在请求体里的字段。
+	settings := existingSettings
+	settings.NotifyType = req.QuotaWarningType
+	settings.QuotaWarningThreshold = req.QuotaWarningThreshold
+	settings.UpstreamModelUpdateNotifyEnabled = upstreamModelUpdateNotifyEnabled
+	settings.AcceptUnsetRatioModel = req.AcceptUnsetModelRatioModel
+	settings.RecordIpLog = recordIpLog
 
 	// 如果是webhook类型,添加webhook相关设置
 	if req.QuotaWarningType == dto.NotifyTypeWebhook {
@@ -1814,13 +1916,28 @@ func UpdateUserSetting(c *gin.Context) {
 	// 如果是Gotify类型，添加Gotify配置到设置中
 	if req.QuotaWarningType == dto.NotifyTypeGotify {
 		settings.GotifyUrl = req.GotifyUrl
-		settings.GotifyToken = req.GotifyToken
+		// 密钥不回显到前端（见 sanitizeUserSettingJSON），留空表示「保留已存值」。
+		if req.GotifyToken != "" {
+			settings.GotifyToken = req.GotifyToken
+		}
 		// Gotify优先级范围0-10，超出范围则使用默认值5
 		if req.GotifyPriority < 0 || req.GotifyPriority > 10 {
 			settings.GotifyPriority = 5
 		} else {
 			settings.GotifyPriority = req.GotifyPriority
 		}
+	}
+
+	// 如果是飞书类型，添加飞书配置到设置中
+	if req.QuotaWarningType == dto.NotifyTypeFeishu {
+		settings.FeishuWebhookUrl = strings.TrimSpace(req.FeishuWebhookUrl)
+		settings.FeishuSecret = resolveNotifySecret(existingSettings.FeishuSecret, req.FeishuSecret, req.ClearFeishuSecret)
+	}
+
+	// 如果是钉钉类型，添加钉钉配置到设置中
+	if req.QuotaWarningType == dto.NotifyTypeDingTalk {
+		settings.DingTalkWebhookUrl = strings.TrimSpace(req.DingTalkWebhookUrl)
+		settings.DingTalkSecret = resolveNotifySecret(existingSettings.DingTalkSecret, req.DingTalkSecret, req.ClearDingTalkSecret)
 	}
 
 	// 更新用户设置

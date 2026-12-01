@@ -3,6 +3,7 @@ package controller
 import (
 	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"strconv"
 	"strings"
@@ -42,6 +43,10 @@ type DistillSettingView struct {
 	JevApiKeySet         bool    `json:"jev_api_key_set"`
 	JevModel             string  `json:"jev_model"`
 	JevTimeoutMs         int     `json:"jev_timeout_ms"`
+	JevInputPrice        float64 `json:"jev_input_price"`
+	JevOutputPrice       float64 `json:"jev_output_price"`
+	JevCallRetentionDays int     `json:"jev_call_retention_days"`
+	JevDailyCostAlertUsd float64 `json:"jev_daily_cost_alert_usd"`
 	MaxStateChars        int     `json:"max_state_chars"`
 	HeadSampleChars      int     `json:"head_sample_chars"`
 	// Questions 完整题库（含题面全文），题库是数据：管理页要看全文并编辑。
@@ -52,15 +57,37 @@ type DistillSettingView struct {
 	TgChatId             string                              `json:"tg_chat_id"`
 	AlertThrottleSeconds int                                 `json:"alert_throttle_seconds"`
 	WeComWebhookUrl      string                              `json:"wecom_webhook_url"`
+
+	// JevCleanupLastRun 最近一次 Jev 调用记录清理结果；从未清理过为 null。只读。
+	JevCleanupLastRun *service.DistillJevCleanupLastRun `json:"jev_cleanup_last_run"`
+	// ServerTimeZone 服务器时区（花费告警按它划分「一天」）。只读。
+	ServerTimeZone string `json:"server_time_zone"`
+	// ServerTimeZoneName 服务器时区的 IANA 名称（如 Asia/Shanghai）。只读；
+	// 拿不到具体区名时为空，前端退回按偏移（ServerTimeZoneOffsetMinutes）计算。
+	ServerTimeZoneName string `json:"server_time_zone_name"`
+	// ServerTimeZoneOffsetMinutes 服务器时区当前相对 UTC 的偏移（分钟）。只读，
+	// 调用记录页用它把默认的「当天」对齐到服务器时区。
+	ServerTimeZoneOffsetMinutes int `json:"server_time_zone_offset_minutes"`
+
 	// DetectChannelIds 检测渠道白名单（规格 §16）。空数组 = 检测关闭。
 	DetectChannelIds  []int `json:"detect_channel_ids"`
 	FallbackChannelId int   `json:"fallback_channel_id"`
 	DedupSeconds      int   `json:"dedup_seconds"`
+	// NotifyUserEnabled 是否把蒸馏命中告警发给被判定用户本人（用户所选通知渠道）。默认 false。
+	NotifyUserEnabled bool `json:"notify_user_enabled"`
 }
 
 // GetDistillDetectSetting 返回当前配置。
 func GetDistillDetectSetting(c *gin.Context) {
 	s := operation_setting.GetDistillDetectSetting()
+	// 保留天数按清理时实际生效的值回显：改版前存过的 1 天按下限 2 天，负数按 0（永久保留），
+	// 否则设置页校验不通过，整页其它设置都保存不了。
+	retentionDays := s.JevCallRetentionDays
+	if retentionDays < 0 {
+		retentionDays = 0
+	} else if retentionDays > 0 && retentionDays < operation_setting.MinJevCallRetentionDays {
+		retentionDays = operation_setting.MinJevCallRetentionDays
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -77,6 +104,16 @@ func GetDistillDetectSetting(c *gin.Context) {
 			JevApiKeySet:         strings.TrimSpace(s.JevApiKey) != "",
 			JevModel:             s.JevModel,
 			JevTimeoutMs:         s.JevTimeoutMs,
+			JevInputPrice:        s.JevInputPrice,
+			JevOutputPrice:       s.JevOutputPrice,
+			JevCallRetentionDays: retentionDays,
+			JevDailyCostAlertUsd: s.JevDailyCostAlertUsd,
+			JevCleanupLastRun:    service.GetDistillJevCleanupLastRun(),
+			ServerTimeZone:       service.DistillJevAlertTimeZone(),
+			ServerTimeZoneName:   service.DistillJevAlertTimeZoneName(),
+
+			ServerTimeZoneOffsetMinutes: service.DistillJevAlertTimeZoneOffsetMinutes(),
+
 			MaxStateChars:        s.MaxStateChars,
 			HeadSampleChars:      s.HeadSampleChars,
 			Questions:            s.Questions,
@@ -89,6 +126,7 @@ func GetDistillDetectSetting(c *gin.Context) {
 			DetectChannelIds:     operation_setting.NormalizeDistillDetectChannelIds(s.DetectChannelIds),
 			FallbackChannelId:    s.FallbackChannelId,
 			DedupSeconds:         s.DedupSeconds,
+			NotifyUserEnabled:    s.NotifyUserEnabled,
 		},
 	})
 }
@@ -109,6 +147,10 @@ type DistillSettingUpdateRequest struct {
 	JevApiKey            *string  `json:"jev_api_key"`
 	JevModel             *string  `json:"jev_model"`
 	JevTimeoutMs         *int     `json:"jev_timeout_ms"`
+	JevInputPrice        *float64 `json:"jev_input_price"`
+	JevOutputPrice       *float64 `json:"jev_output_price"`
+	JevCallRetentionDays *int     `json:"jev_call_retention_days"`
+	JevDailyCostAlertUsd *float64 `json:"jev_daily_cost_alert_usd"`
 	MaxStateChars        *int     `json:"max_state_chars"`
 	HeadSampleChars      *int     `json:"head_sample_chars"`
 	// Questions 全量替换数组（不是增量补丁）：题库的增删改顺序都在一次提交里表达，
@@ -124,6 +166,7 @@ type DistillSettingUpdateRequest struct {
 	DetectChannelIds  *[]int `json:"detect_channel_ids"`
 	FallbackChannelId *int   `json:"fallback_channel_id"`
 	DedupSeconds      *int   `json:"dedup_seconds"`
+	NotifyUserEnabled *bool  `json:"notify_user_enabled"`
 }
 
 // UpdateDistillDetectSetting 写配置。
@@ -185,6 +228,31 @@ func UpdateDistillDetectSetting(c *gin.Context) {
 	if req.JevModel != nil {
 		if model := strings.TrimSpace(*req.JevModel); len(model) > 100 {
 			common.ApiErrorMsg(c, "判定服务模型名过长")
+			return
+		}
+	}
+	// 单价（USD / 百万 token）：不能为负，也不能是 NaN/Inf；上限防手滑多打几位。
+	for _, price := range []*float64{req.JevInputPrice, req.JevOutputPrice} {
+		if price == nil {
+			continue
+		}
+		if math.IsNaN(*price) || math.IsInf(*price, 0) || *price < 0 || *price > 1000 {
+			common.ApiErrorMsg(c, "判定服务单价必须在 0 ~ 1000 美元/百万 token 之间")
+			return
+		}
+	}
+	if req.JevCallRetentionDays != nil {
+		days := *req.JevCallRetentionDays
+		if days != 0 && (days < operation_setting.MinJevCallRetentionDays || days > operation_setting.MaxJevCallRetentionDays) {
+			common.ApiErrorMsg(c, fmt.Sprintf("调用记录保留天数必须为 0（永久保留）或 %d ~ %d 天",
+				operation_setting.MinJevCallRetentionDays, operation_setting.MaxJevCallRetentionDays))
+			return
+		}
+	}
+	if req.JevDailyCostAlertUsd != nil {
+		v := *req.JevDailyCostAlertUsd
+		if math.IsNaN(v) || math.IsInf(v, 0) || v < 0 || v > 1000000 {
+			common.ApiErrorMsg(c, "每日花费告警阈值必须在 0 ~ 1000000 美元之间（0 表示关闭）")
 			return
 		}
 	}
@@ -339,6 +407,18 @@ func UpdateDistillDetectSetting(c *gin.Context) {
 	if req.JevTimeoutMs != nil {
 		s.JevTimeoutMs = *req.JevTimeoutMs
 	}
+	if req.JevInputPrice != nil {
+		s.JevInputPrice = *req.JevInputPrice
+	}
+	if req.JevOutputPrice != nil {
+		s.JevOutputPrice = *req.JevOutputPrice
+	}
+	if req.JevCallRetentionDays != nil {
+		s.JevCallRetentionDays = *req.JevCallRetentionDays
+	}
+	if req.JevDailyCostAlertUsd != nil {
+		s.JevDailyCostAlertUsd = *req.JevDailyCostAlertUsd
+	}
 	if req.MaxStateChars != nil {
 		s.MaxStateChars = *req.MaxStateChars
 	}
@@ -385,6 +465,9 @@ func UpdateDistillDetectSetting(c *gin.Context) {
 	if req.DedupSeconds != nil {
 		s.DedupSeconds = *req.DedupSeconds
 	}
+	if req.NotifyUserEnabled != nil {
+		s.NotifyUserEnabled = *req.NotifyUserEnabled
+	}
 
 	// 落库：走网关配置那套 kv（option 表），重启后仍生效。
 	if err := persistDistillSetting(); err != nil {
@@ -428,6 +511,12 @@ type DistillHitView struct {
 	SampledAt   string `json:"sampled_at"`
 	DemoteUntil string `json:"demote_until"`
 	AlertSent   bool   `json:"alert_sent"`
+	// AlertSentUser 用户侧告警（用户所选通知渠道）是否已发出，与 AlertSent 分开。
+	AlertSentUser bool `json:"alert_sent_user"`
+	// AlertSentChannels 管理员侧实际发出告警的通道，逗号分隔（telegram,wecom）。
+	AlertSentChannels string `json:"alert_sent_channels"`
+	// AlertSentUserChannel 用户侧实际发出告警的通道（email/webhook/bark/gotify/feishu/dingtalk）。
+	AlertSentUserChannel string `json:"alert_sent_user_channel"`
 }
 
 // DistillHitUserView 是**普通用户**看到的命中记录形状（规格 §17.1）。
@@ -529,20 +618,23 @@ func ListDistillHits(c *gin.Context) {
 			continue
 		}
 		view := DistillHitView{
-			Id:              r.Id,
-			UserId:          r.UserId,
-			RequestId:       r.RequestId,
-			Model:           r.Model,
-			ChannelId:       r.ChannelId,
-			FallbackId:      r.FallbackId,
-			Score:           r.Score,
-			Categories:      r.Categories,
-			QuestionResults: distillHitQuestionResults(r),
-			DedupReused:     r.DedupReused,
-			DocChars:        r.DocChars,
-			SampledAt:       r.SampledAt.Format(time.RFC3339),
-			DemoteUntil:     distillHitDemoteUntil(r),
-			AlertSent:       r.AlertSent,
+			Id:                   r.Id,
+			UserId:               r.UserId,
+			RequestId:            r.RequestId,
+			Model:                r.Model,
+			ChannelId:            r.ChannelId,
+			FallbackId:           r.FallbackId,
+			Score:                r.Score,
+			Categories:           r.Categories,
+			QuestionResults:      distillHitQuestionResults(r),
+			DedupReused:          r.DedupReused,
+			DocChars:             r.DocChars,
+			SampledAt:            r.SampledAt.Format(time.RFC3339),
+			DemoteUntil:          distillHitDemoteUntil(r),
+			AlertSent:            r.AlertSent,
+			AlertSentUser:        r.AlertSentUser,
+			AlertSentChannels:    r.AlertSentChannels,
+			AlertSentUserChannel: r.AlertSentUserChannel,
 		}
 		if cache, err := model.GetUserCache(r.UserId); err == nil && cache != nil {
 			view.Username = cache.Username
@@ -668,7 +760,7 @@ func TestDistill(c *gin.Context) {
 // ⛔ 不受 AlertThrottleSeconds 约束：测试按钮按一下就发一条，节流是防刷屏，
 // 不是防测试。也不写 hits、不改任何状态。
 func TestDistillAlert(c *gin.Context) {
-	results := service.SendDistillTestAlert(c.Request.Context())
+	results := service.SendDistillTestAlert(c.Request.Context(), c.GetInt("id"))
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",

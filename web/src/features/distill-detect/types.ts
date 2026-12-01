@@ -46,6 +46,30 @@ export type DistillSetting = {
   /** 只回「是否已配置」，密钥本身永不回显。 */
   jev_api_key_set: boolean
   jev_timeout_ms: number
+  /** 判定服务单价（USD / 百万 token），默认 TypeSafe 官方价 0.042 / 0。 */
+  jev_input_price: number
+  jev_output_price: number
+  /** Jev 调用记录保留天数，0 = 永久保留，默认 90 */
+  jev_call_retention_days: number
+  /** 每日 Jev 花费告警阈值（USD），0 = 关闭 */
+  jev_daily_cost_alert_usd: number
+  /** 最近一次调用记录清理结果（只读）；从未清理过为 null */
+  jev_cleanup_last_run?: {
+    /** RFC3339 */
+    ran_at: string
+    deleted: number
+    retention_days: number
+    error?: string
+  } | null
+  /** 服务器时区（每日花费告警按它划分「一天」，只读） */
+  server_time_zone?: string
+  /**
+   * 服务器时区的 IANA 名称（如 Asia/Shanghai）；拿不到时为空。
+   * 有值时前端按该时区逐日计算「当天」，没有时才退回按偏移的近似算法。
+   */
+  server_time_zone_name?: string
+  /** 服务器时区当前相对 UTC 的偏移（分钟，东八区为 480，只读） */
+  server_time_zone_offset_minutes?: number
   max_state_chars: number
   head_sample_chars: number
   /** 题库，按判定顺序排列。 */
@@ -62,6 +86,8 @@ export type DistillSetting = {
   /** §16 检测渠道白名单；空 = 不检测。与 fallback_channel_id 互斥。 */
   detect_channel_ids: number[]
   dedup_seconds: number
+  /** 是否把蒸馏命中告警发给被判定用户本人（用户所选通知渠道），默认 false。 */
+  notify_user_enabled: boolean
 }
 
 /**
@@ -117,6 +143,12 @@ export type DistillHit = {
   /** RFC3339；空串 = 未降级。 */
   demote_until: string
   alert_sent: boolean
+  /** 用户侧告警（用户所选通知渠道）是否已发出，与 alert_sent 分开。 */
+  alert_sent_user?: boolean
+  /** 管理员侧实际发出告警的通道，逗号分隔（telegram,wecom）。 */
+  alert_sent_channels?: string
+  /** 用户侧实际发出告警的通道（email/webhook/bark/gotify/feishu/dingtalk）。 */
+  alert_sent_user_channel?: string
   /**
    * §19：去重窗口内同一正文、上次判定为命中时，不再调判定服务，
    * 复用上次分数并计一次确认命中。老后端没有此字段时视为 false。
@@ -163,6 +195,13 @@ export type DistillAlertChannelResult = {
 export type DistillAlertTestResult = {
   telegram?: DistillAlertChannelResult
   wecom?: DistillAlertChannelResult
+  /**
+   * 用户侧链路（NotifyUser + 用户自选渠道）的测试结果。
+   * 测试消息发给发起请求的管理员自己，链路代码与真实告警相同。
+   */
+  user?: DistillAlertChannelResult
+  /** 这次实际试的渠道（email/webhook/bark/gotify/feishu/dingtalk）。 */
+  user_channel?: string
 }
 
 export type ApiResponse<T> = {
@@ -227,6 +266,16 @@ export type DistillJevCall = {
   error: string
   /** RFC3339 */
   created_at: string
+  /** 判定服务响应里的实际版本（如 jev-1.14.0）；不是被检测请求的 model */
+  jev_model?: string
+  /** Jev 计费 token；失败调用与老记录为 null */
+  input_tokens?: number | null
+  output_tokens?: number | null
+  /** 本次检测成本（USD）；失败调用与老记录为 null */
+  cost_usd?: number | null
+  /** 计价时的单价快照（USD / 百万 token） */
+  input_price?: number | null
+  output_price?: number | null
 }
 
 export type DistillJevCallsSummary = {
@@ -235,6 +284,14 @@ export type DistillJevCallsSummary = {
   failed: number
   avg_score: number | null
   avg_duration_ms: number | null
+  /** 筛选范围内的总花费（USD），只累加有花费记录的行 */
+  total_cost_usd?: number
+  /** 超时且没有用量数据的调用次数（Jev 可能已计费，未计入花费） */
+  unbilled_timeout?: number
+  /** 其余没有用量数据的调用次数（网络 / HTTP 错误、改造前老记录） */
+  unbilled_other?: number
+  /** 「失败」里已经产生花费的次数（Jev 返回了结果但没有可用分数） */
+  failed_billed?: number
 }
 
 export type DistillJevCallsPage = {
@@ -244,13 +301,47 @@ export type DistillJevCallsPage = {
   summary: DistillJevCallsSummary
 }
 
+/** 调用来源：auto = 自动检测；manual = 设置页手工试判（channel_id 为 0） */
+export type DistillJevCallSource = '' | 'auto' | 'manual'
+
 export type DistillJevCallsQuery = {
   p: number
   page_size: number
   user_id?: string
   outcome?: string
+  source?: DistillJevCallSource
   /** RFC3339 */
   from?: string
   /** RFC3339 */
   to?: string
+}
+
+/** 按用户汇总的排序字段（GET /api/distill_detect/jev_calls/by_user 的 sort） */
+export type DistillJevUserCostSort =
+  | 'cost_desc'
+  | 'cost_asc'
+  | 'calls_desc'
+  | 'calls_asc'
+  | 'tokens_desc'
+  | 'tokens_asc'
+
+export type DistillJevUserCostRow = {
+  user_id: number
+  username?: string
+  calls: number
+  success: number
+  failed: number
+  input_tokens: number
+  output_tokens: number
+  cost_usd: number
+}
+
+export type DistillJevUserCostPage = {
+  items: DistillJevUserCostRow[]
+  total: number
+  page: number
+}
+
+export type DistillJevUserCostQuery = DistillJevCallsQuery & {
+  sort?: DistillJevUserCostSort
 }
