@@ -92,6 +92,7 @@ AI 辅助披露：本功能盘点和初始 PR 草案由 AI 辅助整理；提交
 | PR-11 | `feat(integration): add internal reconciliation and channel OpenAPI` | PR-01, PR-07 | 高 |
 | PR-12 | `feat(site): add custom menu pages, header navigation and SEO settings` | PR-00 | 中 |
 | PR-13 | `chore(release): align frontend layout, images and deployment config` | PR-02 至 PR-12 | 高 |
+| PR-14 | `feat(distill): add Jev call cost tracking, retention and cost alert` | 蒸馏检测基础功能 | 中 |
 
 ### PR-00 基线与凭据治理
 
@@ -286,6 +287,36 @@ AI 辅助披露：本功能盘点和初始 PR 草案由 AI 辅助整理；提交
 
 最低回归：`go test ./...`、前端测试、类型检查、生产构建、Docker 镜像构建、空数据库启动、已有数据库升级、服务健康检查和静态资源加载。
 
+### PR-14 蒸馏检测：Jev 调用成本、记录保留与花费告警
+
+业务能力：
+
+- 每次真实调用 Jev 判定服务时，读取响应 `usage.input_tokens / output_tokens` 与 `model`，按当时单价算出花费并连同单价快照写入 `distill_jev_calls`；改价只影响之后的调用。
+- 单价全局一组（USD / 百万 token），默认 TypeSafe 官方价：输入 0.042、输出 0；在蒸馏检测设置页可改。
+- 「Jev 调用记录」页：默认筛选当天；汇总卡片新增花费金额（按金额大小自动选小数位）与「未计入：超时 N 次，其他无用量 N 次」提示；「失败」卡片提示其中已计费次数；列表新增「输入/输出 Token」「花费金额」两列，展开行显示 Jev 版本与单价快照。
+- 来源筛选：区分自动检测与设置页「手工试判」（`channel_id = 0`），列表中手工试判标为灰色标签。
+- 「按用户汇总」视图：每个用户一行，默认按花费降序，可按调用次数 / token / 花费排序，沿用明细页筛选。
+- 结果为 `parse_error` 时显示为「已计费·无分数」：判定没出结果（仍算失败），但 Jev 已计费。
+- 调用记录保留天数（默认 90，0 = 永久）：主节点每 6 小时按 `created_at` 分批删除过期记录（每批 5000 行，批间停 200ms）。
+- 每日花费告警：当天累计花费超过阈值（默认 0 = 关闭）时，向蒸馏检测卡片里已开启且已配置的 Telegram / 企业微信各发一条，每天最多一次；未配置的通道不发；全部发送失败时不记「已告警」，10 分钟后重试。
+- 时间筛选格式错误、开始晚于结束直接报错，不静默退化为全部历史。
+
+关键范围：`model/distill_jev_call.go`、`service/distill_detect.go`（`recordJevCall` / `parseJevCallUsage`）、`service/distill_jev_cleanup.go`、`service/distill_jev_cost_alert.go`、`controller/distill_jev_calls.go`、`controller/distill_detect.go`、`setting/operation_setting/distill_detect_setting.go`、`router/api-router.go`（`/api/distill_detect/jev_calls/by_user`）、`main.go`（启动维护任务，一行）、`web/src/features/system-settings/request-limits/distill-jev-*.tsx`、`distill-detect-section.tsx`、`web/src/features/distill-detect/`。
+
+数据契约：
+
+- `distill_jev_calls` 新增 6 个可空列：`jev_model`、`input_tokens`、`output_tokens`、`cost_usd`、`input_price`、`output_price`；历史行为 NULL，不回填、不计入花费。
+- 新增索引 `idx_distill_jev_calls_created_at`。
+- options：`distill_detect_setting.jev_input_price`、`jev_output_price`、`jev_call_retention_days`、`jev_daily_cost_alert_usd`；`distill_jev_cost_alert_date` / `distill_jev_usage_alert_date` / `distill_jev_failure_alert_date`（每日告警去重，保留最近两天）；`distill_jev_cleanup_last_run`（最近一次清理结果，设置页展示）。
+- 错误信息按字符截断到 500 并替换非法 UTF-8，避免 PostgreSQL 因半个汉字拒绝整行写入。
+
+发布要求（PG 生产）：
+
+1. 发布前手动执行 `docs/migrations/20261127_add_distill_jev_call_cost.sql`（加列）与 `docs/migrations/20261128_add_distill_jev_calls_created_at_index.sql`（`CREATE INDEX CONCURRENTLY`，不能放在事务里）。
+2. 新版本主节点启动约 2 分钟后首次清理，会删除超过保留天数的全部历史记录；需要保留时先调大保留天数或设为 0。
+
+最低回归：`service/distill_jev_calls_test.go`（用量、花费、单价快照、UTF-8 截断）、`service/distill_jev_cleanup_test.go`（只删过期、分批、0 不删）、`service/distill_jev_cost_alert_test.go`（超阈值一次、同日不重复、未配置不发且可补发）、`controller/distill_jev_calls_test.go`（时间格式校验、来源筛选、已计费失败计数、按用户汇总排序）；PostgreSQL 上验证迁移可重复执行、加索引后当天查询走索引。
+
 ## 5. 功能清单
 
 状态说明：`已实现` 表示当前 `release` 存在代码路径；不代表已适配最新官方 HEAD 或已完成本轮回归。
@@ -324,6 +355,10 @@ AI 辅助披露：本功能盘点和初始 PR 草案由 AI 辅助整理；提交
 | 站点 | 自定义菜单页和导航 | 已实现 | PR-12 |
 | 站点 | SEO 描述和分析脚本 | 已实现 | PR-12 |
 | 发布 | 前端迁移到 `web/` | 已实现，需构建回归 | PR-13 |
+| 蒸馏 | Jev 调用 token / 花费记录与单价配置 | 已实现 | PR-14 |
+| 蒸馏 | 调用记录保留天数与分批清理 | 已实现 | PR-14 |
+| 蒸馏 | 每日花费告警（TG / 企微） | 已实现 | PR-14 |
+| 蒸馏 | 按用户汇总花费、手工试判区分 | 已实现 | PR-14 |
 
 ## 6. 回归矩阵
 

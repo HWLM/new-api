@@ -164,6 +164,9 @@ func main() {
 	// 错误日志告警评估器(每 60s tick,按每条规则的告警频率触发扫描;仅 master 节点)
 	service.StartLogAlertEvaluator(context.Background())
 
+	// 蒸馏检测 Jev 调用记录维护(每 6 小时分批清理过期记录、每 10 分钟检查每日花费告警;仅 master 节点)
+	service.StartDistillJevCallCleanup()
+
 	// Token exhausting snapshot task: refresh token_exhausting_snapshot every 5 min
 	service.StartTokenExhaustingSnapshotTask()
 

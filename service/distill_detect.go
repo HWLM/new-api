@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -447,16 +448,97 @@ type JevCallMeta struct {
 	RPM int
 }
 
+// jevCallUsage 是判定服务响应里与计费相关的部分：`model` 与 `usage`。
+//
+// 只有拿到 2xx 响应体时才可能有值；超时 / 网络错误 / HTTP 错误传 nil，
+// 对应记录的 token 与花费留 NULL（不是 0 —— 0 会被汇总悄悄当成「免费」）。
+type jevCallUsage struct {
+	JevModel     string
+	InputTokens  int
+	OutputTokens int
+}
+
+// jevCallMaxTokens 单次调用输入或输出 token 的上限。Jev 上下文约 26 万 token，
+// 这里留足余量；超过就当作上游用量数据异常，不记 token 和花费，避免一条坏数据
+// 把汇总金额拉偏（AGENTS.md：上游可控的数量必须设上界）。
+const jevCallMaxTokens = 10_000_000
+
+// jevModelMaxChars 与 distill_jev_calls.jev_model 的 varchar(64) 一致。
+const jevModelMaxChars = 64
+
+// jevUsageMissingLastLog 上一次打「2xx 响应里没有用量数据」日志的时间（unix 秒），
+// 用来把这条日志限制在每 10 分钟最多一条（主动提醒由每日用量缺失告警负责，
+// 日志只是辅助排查，不需要更密）。
+var jevUsageMissingLastLog atomic.Int64
+
+const jevUsageMissingLogIntervalSeconds = 600
+
+// warnJevUsageMissing 2xx 响应里拿不到用量数据时打警告日志（每 10 分钟最多一条）。
+// Jev 改了 usage 字段名时花费会全部变成 NULL，这条日志是最早能看到的信号。
+func warnJevUsageMissing(payload []byte) {
+	now := time.Now().Unix()
+	last := jevUsageMissingLastLog.Load()
+	if now-last < jevUsageMissingLogIntervalSeconds || !jevUsageMissingLastLog.CompareAndSwap(last, now) {
+		return
+	}
+	snippet := []rune(strings.ToValidUTF8(string(payload), "?"))
+	if len(snippet) > 200 {
+		snippet = snippet[:200]
+	}
+	common.SysError("distill_detect: Jev 2xx 响应里没有 usage.input_tokens / output_tokens，本次不记花费；响应开头：" + string(snippet))
+}
+
+// parseJevCallUsage 从响应体取 `model` 与 `usage.input_tokens/output_tokens`。
+// 没有 usage 对象时返回 (nil, "")：没有计费依据就不记花费（并打限流警告日志）。
+// token 为负数或超过上限时返回 (nil, 原因)：调用方把原因写进错误信息，便于排查。
+func parseJevCallUsage(payload []byte) (*jevCallUsage, string) {
+	usage := gjson.GetBytes(payload, "usage")
+	if !usage.Exists() || !usage.IsObject() {
+		warnJevUsageMissing(payload)
+		return nil, ""
+	}
+	input := usage.Get("input_tokens")
+	output := usage.Get("output_tokens")
+	if !input.Exists() && !output.Exists() {
+		warnJevUsageMissing(payload)
+		return nil, ""
+	}
+	in, out := input.Int(), output.Int()
+	if in < 0 || out < 0 || in > jevCallMaxTokens || out > jevCallMaxTokens {
+		return nil, fmt.Sprintf("用量数据异常，未计花费：input_tokens=%d output_tokens=%d（每项上限 %d）",
+			in, out, jevCallMaxTokens)
+	}
+	// ⛔ 按字符截断到列长度：判定服务返回超长 model 时，PostgreSQL 会以
+	// value too long 拒绝整行，这次调用的 token、花费、分数会一起丢失。
+	jevModel := strings.ToValidUTF8(strings.TrimSpace(gjson.GetBytes(payload, "model").String()), "?")
+	if runes := []rune(jevModel); len(runes) > jevModelMaxChars {
+		jevModel = string(runes[:jevModelMaxChars])
+	}
+	return &jevCallUsage{
+		JevModel:     jevModel,
+		InputTokens:  int(in),
+		OutputTokens: int(out),
+	}, ""
+}
+
 // recordJevCall 落一行调用流水。失败只记日志，绝不影响判定结果。
 //
 // ⛔ 同步写：一次 Jev 调用本身就要几百毫秒到几秒，一条小 INSERT 的耗时是噪声；
 // 放后台反而会让「刚判完就查」的人查不到。DB 未初始化（早期启动/单测）时跳过。
-func recordJevCall(meta JevCallMeta, outcome string, httpStatus int, score *float64, threshold float64, durationMs int64, errMsg string) {
+//
+// usage 非空时按**当前**单价算好花费并连同单价快照一起写入：以后改单价，
+// 历史记录的金额不变。
+func recordJevCall(meta JevCallMeta, outcome string, httpStatus int, score *float64, threshold float64, durationMs int64, errMsg string, usage *jevCallUsage) {
 	if model.DB == nil {
 		return
 	}
-	if len(errMsg) > 500 {
-		errMsg = errMsg[:500]
+	// ⛔ 按字符截断，不能按字节：一个汉字 3 字节，按字节切可能切出半个字，
+	// PostgreSQL 会以 invalid byte sequence for encoding "UTF8" 拒绝整行，
+	// 这次调用记录就丢了。列是 varchar(500)，按字符计长度，500 个字正好放得下。
+	// 上游错误体本身也可能不是合法 UTF-8，先把非法字节替换掉。
+	errMsg = strings.ToValidUTF8(errMsg, "?")
+	if runes := []rune(errMsg); len(runes) > 500 {
+		errMsg = string(runes[:500])
 	}
 	row := &model.DistillJevCall{
 		UserId:     meta.UserID,
@@ -471,6 +553,17 @@ func recordJevCall(meta JevCallMeta, outcome string, httpStatus int, score *floa
 		DurationMs: durationMs,
 		Error:      errMsg,
 		CreatedAt:  time.Now(),
+	}
+	if usage != nil {
+		s := operation_setting.GetDistillDetectSetting()
+		inputPrice, outputPrice := s.JevInputPrice, s.JevOutputPrice
+		cost := operation_setting.JevCallCostUsd(usage.InputTokens, usage.OutputTokens, inputPrice, outputPrice)
+		row.JevModel = usage.JevModel
+		row.InputTokens = &usage.InputTokens
+		row.OutputTokens = &usage.OutputTokens
+		row.CostUsd = &cost
+		row.InputPrice = &inputPrice
+		row.OutputPrice = &outputPrice
 	}
 	if err := model.DB.Create(row).Error; err != nil {
 		common.SysError(fmt.Sprintf("distill_detect: 写入 Jev 调用记录失败 user=%d req=%s err=%v",
@@ -547,7 +640,7 @@ func JudgeDistill(ctx context.Context, doc string, meta JevCallMeta) DistillVerd
 		if errors.Is(err, context.DeadlineExceeded) || errors.Is(callCtx.Err(), context.DeadlineExceeded) {
 			outcome = "timeout"
 		}
-		recordJevCall(meta, outcome, 0, nil, threshold, elapsed, err.Error())
+		recordJevCall(meta, outcome, 0, nil, threshold, elapsed, err.Error(), nil)
 		logger.LogWarn(ctx, "distill_detect: 判定请求失败: "+err.Error())
 		return DistillVerdict{Skipped: "network"}
 	}
@@ -567,25 +660,32 @@ func JudgeDistill(ctx context.Context, doc string, meta JevCallMeta) DistillVerd
 		if snippet != "" {
 			errMsg += ": " + snippet
 		}
-		recordJevCall(meta, "http_error", resp.StatusCode, nil, threshold, elapsed, errMsg)
+		recordJevCall(meta, "http_error", resp.StatusCode, nil, threshold, elapsed, errMsg, nil)
 		logger.LogWarn(ctx, fmt.Sprintf("distill_detect: 判定服务 HTTP %d %s", resp.StatusCode, snippet))
 		return DistillVerdict{Skipped: "http"}
 	}
 	raw, err := readAllLimited(resp.Body, 1<<20)
 	if err != nil {
 		elapsed := time.Since(started).Milliseconds()
-		recordJevCall(meta, "network_error", resp.StatusCode, nil, threshold, elapsed, "读取响应失败: "+err.Error())
+		recordJevCall(meta, "network_error", resp.StatusCode, nil, threshold, elapsed, "读取响应失败: "+err.Error(), nil)
 		return DistillVerdict{Skipped: "read"}
 	}
+	// 2xx 响应里的 usage 就是官方计费 token：即便下面解析分数失败，这次调用
+	// 也已经产生了成本，必须照记。用量数据异常时不记花费，把原因写进错误信息。
+	usage, usageProblem := parseJevCallUsage(raw)
 	best, categories, ok := ParseDistillAnswers(raw)
 	if !ok {
 		elapsed := time.Since(started).Milliseconds()
-		recordJevCall(meta, "parse_error", resp.StatusCode, nil, threshold, elapsed, "响应里没有可用的 noul 分数")
+		errMsg := "响应里没有可用的 noul 分数"
+		if usageProblem != "" {
+			errMsg += "；" + usageProblem
+		}
+		recordJevCall(meta, "parse_error", resp.StatusCode, nil, threshold, elapsed, errMsg, usage)
 		logger.LogWarn(ctx, "distill_detect: 判定响应里没有可用的 noul 分数")
 		return DistillVerdict{Skipped: "invalid-response", DocChars: len([]rune(doc))}
 	}
 	elapsed := time.Since(started).Milliseconds()
-	recordJevCall(meta, "success", resp.StatusCode, &best, threshold, elapsed, "")
+	recordJevCall(meta, "success", resp.StatusCode, &best, threshold, elapsed, usageProblem, usage)
 	return DistillVerdict{
 		Hit:        best >= threshold,
 		Score:      best,

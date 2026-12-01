@@ -8,11 +8,14 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 
 	"github.com/glebarez/sqlite"
+	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
@@ -32,9 +35,19 @@ func setupJevCallTestDB(t *testing.T) *gorm.DB {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.DistillJevCall{}, &model.DistillDetectHit{}))
+	require.NoError(t, db.AutoMigrate(&model.DistillJevCall{}, &model.DistillDetectHit{}, &model.Option{}))
 	model.DB = db
-	t.Cleanup(func() { model.DB = prevDB })
+	// 清理结果、告警日期会写 options；用一份独立的内存 OptionMap，测试结束还原。
+	common.OptionMapRWMutex.Lock()
+	previousOptionMap := common.OptionMap
+	common.OptionMap = make(map[string]string)
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		model.DB = prevDB
+		common.OptionMapRWMutex.Lock()
+		common.OptionMap = previousOptionMap
+		common.OptionMapRWMutex.Unlock()
+	})
 	return db
 }
 
@@ -211,6 +224,79 @@ func TestJudgeDistillTruncatesALongErrorBody(t *testing.T) {
 	require.LessOrEqual(t, len([]rune(rows[0].Error)), 520, "the stored error must stay bounded")
 }
 
+// 中英混排的长错误体：按字节截断会切出半个汉字，PostgreSQL 会拒绝整行写入，
+// 这次调用记录就丢了。落库的错误信息必须是合法 UTF-8，且不超过 500 个字符。
+func TestJudgeDistillKeepsTruncatedErrorValidUTF8(t *testing.T) {
+	db := setupJevCallTestDB(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusBadRequest)
+		_, _ = w.Write([]byte(strings.Repeat("a错", 1000)))
+	}))
+	t.Cleanup(srv.Close)
+	withDistillTestContext(t, srv.URL, nil)
+
+	require.Nil(t, EvaluateDistill(4108, "req-jev-utf8", "m", 14,
+		[]byte(`{"model":"m","messages":[{"role":"user","content":"蒸馏语料"}]}`)))
+
+	rows := listJevCalls(t, db)
+	require.Len(t, rows, 1)
+	assert.True(t, utf8.ValidString(rows[0].Error), "the stored error must be valid UTF-8")
+	assert.LessOrEqual(t, utf8.RuneCountInString(rows[0].Error), 500)
+}
+
+// 判定服务返回超长 model：截断到 64 个字符写入，token 与花费照记，整行不能丢。
+func TestJudgeDistillTruncatesALongJevModel(t *testing.T) {
+	db := setupJevCallTestDB(t)
+	longModel := strings.Repeat("模", 100)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"model":"` + longModel + `","answers":{"train.corpus_farm":{"noul":0.9}},` +
+			`"usage":{"input_tokens":100,"output_tokens":5}}`))
+	}))
+	t.Cleanup(srv.Close)
+	withDistillTestContext(t, srv.URL, nil)
+
+	require.NotNil(t, EvaluateDistill(4109, "req-jev-longmodel", "m", 15,
+		[]byte(`{"model":"m","messages":[{"role":"user","content":"蒸馏语料"}]}`)))
+
+	rows := listJevCalls(t, db)
+	require.Len(t, rows, 1)
+	assert.Equal(t, 64, utf8.RuneCountInString(rows[0].JevModel))
+	require.NotNil(t, rows[0].CostUsd)
+}
+
+// 上游给出离谱的 token 数（负数或超过上限）：不记 token 和花费，错误信息写明原因；
+// 判定结果本身照常记录。
+func TestJudgeDistillRejectsOutOfRangeUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		usage string
+	}{
+		{"too many input tokens", `{"input_tokens":20000000,"output_tokens":5}`},
+		{"too many output tokens", `{"input_tokens":5,"output_tokens":20000000}`},
+		{"negative tokens", `{"input_tokens":-1,"output_tokens":5}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupJevCallTestDB(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{"train.corpus_farm":{"noul":0.9}},"usage":` + tc.usage + `}`))
+			}))
+			t.Cleanup(srv.Close)
+			withDistillTestContext(t, srv.URL, nil)
+
+			EvaluateDistill(4110, "req-jev-badusage", "m", 16,
+				[]byte(`{"model":"m","messages":[{"role":"user","content":"蒸馏语料"}]}`))
+
+			rows := listJevCalls(t, db)
+			require.Len(t, rows, 1)
+			assert.Equal(t, "success", rows[0].Outcome)
+			require.NotNil(t, rows[0].Score)
+			assert.Nil(t, rows[0].CostUsd)
+			assert.Nil(t, rows[0].InputTokens)
+			assert.Contains(t, rows[0].Error, "用量数据异常")
+		})
+	}
+}
+
 func TestJudgeDistillRecordsAParseError(t *testing.T) {
 	db := setupJevCallTestDB(t)
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -255,4 +341,122 @@ func TestDistillDedupSkipWritesNoJevCallRow(t *testing.T) {
 	rows := listJevCalls(t, db)
 	require.Len(t, rows, 1, "a dedup-skipped judgement must not add a call row")
 	require.Equal(t, "req-dedup-1", rows[0].RequestId)
+}
+
+// ── Jev 检测成本 ──────────────────────────────────────────────
+// 响应 usage 是官方计费 token：成功的调用必须按当时单价把 token、花费与
+// 单价快照一起落库；拿不到 usage 的调用花费为 NULL（不是 0），汇总不计入。
+
+const jevUsageResponse = `{"model":"jev-1.14.0","answers":{"train.corpus_farm":{"type":"noul","noul":0.9}},` +
+	`"usage":{"input_tokens":445,"output_tokens":73}}`
+
+func TestJudgeDistillRecordsUsageAndCost(t *testing.T) {
+	db := setupJevCallTestDB(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(jevUsageResponse))
+	}))
+	t.Cleanup(srv.Close)
+	withDistillTestContext(t, srv.URL, func(s *operation_setting.DistillDetectSetting) {
+		s.JevInputPrice = 0.042
+		s.JevOutputPrice = 1.5
+	})
+
+	require.NotNil(t, EvaluateDistill(4301, "req-jev-cost", "claude-x", 1,
+		[]byte(`{"model":"claude-x","messages":[{"role":"user","content":"批量生成蒸馏语料"}]}`)))
+
+	rows := listJevCalls(t, db)
+	require.Len(t, rows, 1)
+	r := rows[0]
+	assert.Equal(t, "success", r.Outcome)
+	assert.Equal(t, "claude-x", r.Model, "model keeps the detected request's model")
+	assert.Equal(t, "jev-1.14.0", r.JevModel, "jev_model comes from the response")
+	require.NotNil(t, r.InputTokens)
+	require.NotNil(t, r.OutputTokens)
+	assert.Equal(t, 445, *r.InputTokens)
+	assert.Equal(t, 73, *r.OutputTokens)
+	require.NotNil(t, r.CostUsd)
+	assert.InDelta(t, (445*0.042+73*1.5)/1_000_000, *r.CostUsd, 1e-15)
+	require.NotNil(t, r.InputPrice)
+	require.NotNil(t, r.OutputPrice)
+	assert.InDelta(t, 0.042, *r.InputPrice, 1e-12)
+	assert.InDelta(t, 1.5, *r.OutputPrice, 1e-12)
+}
+
+// 改单价只影响之后的调用：已落库的花费与单价快照保持不变。
+func TestJevCallCostIsSnapshottedAtCallTime(t *testing.T) {
+	db := setupJevCallTestDB(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(jevUsageResponse))
+	}))
+	t.Cleanup(srv.Close)
+	withDistillTestContext(t, srv.URL, func(s *operation_setting.DistillDetectSetting) {
+		s.JevInputPrice = 0.042
+		s.JevOutputPrice = 0
+	})
+	require.NotNil(t, EvaluateDistill(4302, "req-jev-snap", "m", 1,
+		[]byte(`{"model":"m","messages":[{"role":"user","content":"蒸馏语料批量生成"}]}`)))
+
+	operation_setting.GetDistillDetectSetting().JevInputPrice = 10
+
+	rows := listJevCalls(t, db)
+	require.Len(t, rows, 1)
+	require.NotNil(t, rows[0].CostUsd)
+	assert.InDelta(t, 445*0.042/1_000_000, *rows[0].CostUsd, 1e-15)
+	assert.InDelta(t, 0.042, *rows[0].InputPrice, 1e-12)
+}
+
+// 没有 usage 的成功响应（老版本判定服务）与失败调用：token 与花费都是 NULL。
+func TestJudgeDistillLeavesCostNullWithoutUsage(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		status  int
+		body    string
+		outcome string
+	}{
+		{"success without usage", http.StatusOK, `{"answers":{"train.corpus_farm":{"noul":0.9}}}`, "success"},
+		{"http error", http.StatusInternalServerError, "boom", "http_error"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := setupJevCallTestDB(t)
+			srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				w.WriteHeader(tc.status)
+				_, _ = w.Write([]byte(tc.body))
+			}))
+			t.Cleanup(srv.Close)
+			withDistillTestContext(t, srv.URL, nil)
+
+			EvaluateDistill(4303, "req-jev-nousage", "m", 1,
+				[]byte(`{"model":"m","messages":[{"role":"user","content":"蒸馏语料批量生成"}]}`))
+
+			rows := listJevCalls(t, db)
+			require.Len(t, rows, 1)
+			assert.Equal(t, tc.outcome, rows[0].Outcome)
+			assert.Nil(t, rows[0].InputTokens)
+			assert.Nil(t, rows[0].OutputTokens)
+			assert.Nil(t, rows[0].CostUsd)
+			assert.Empty(t, rows[0].JevModel)
+		})
+	}
+}
+
+// 2xx 但分数解析失败：Jev 已经计费，usage 仍要照记。
+func TestJudgeDistillRecordsCostOnParseError(t *testing.T) {
+	db := setupJevCallTestDB(t)
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = w.Write([]byte(`{"model":"jev-1.14.0","answers":{},"usage":{"input_tokens":100,"output_tokens":5}}`))
+	}))
+	t.Cleanup(srv.Close)
+	withDistillTestContext(t, srv.URL, func(s *operation_setting.DistillDetectSetting) {
+		s.JevInputPrice = 0.042
+		s.JevOutputPrice = 0
+	})
+
+	require.Nil(t, EvaluateDistill(4304, "req-jev-parse-cost", "m", 1,
+		[]byte(`{"model":"m","messages":[{"role":"user","content":"蒸馏语料批量生成"}]}`)))
+
+	rows := listJevCalls(t, db)
+	require.Len(t, rows, 1)
+	assert.Equal(t, "parse_error", rows[0].Outcome)
+	require.NotNil(t, rows[0].CostUsd)
+	assert.InDelta(t, 100*0.042/1_000_000, *rows[0].CostUsd, 1e-15)
 }

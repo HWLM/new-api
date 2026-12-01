@@ -36,10 +36,58 @@ type DistillJevCall struct {
 	DurationMs int64 `json:"duration_ms"`
 	// Error 失败时的错误摘要；成功时为空。
 	Error string `json:"error" gorm:"type:varchar(500)"`
+
+	// ── Jev 检测成本（只有响应里带 usage 的调用才有值；失败与老记录为 NULL）──
+	// JevModel 判定服务响应里的 model（实际版本，如 jev-1.14.0），区别于上面
+	// 被检测请求的 Model。只用于审计，不参与计价（官方价格不分版本）。
+	JevModel string `json:"jev_model" gorm:"type:varchar(64)"`
+	// InputTokens / OutputTokens 来自响应 usage.input_tokens / usage.output_tokens。
+	InputTokens  *int `json:"input_tokens"`
+	OutputTokens *int `json:"output_tokens"`
+	// CostUsd 本次调用花费（USD），写入时按当时单价算好，改价不影响历史。
+	CostUsd *float64 `json:"cost_usd"`
+	// InputPrice / OutputPrice 计价时使用的单价快照（USD / 百万 token）。
+	InputPrice  *float64 `json:"input_price"`
+	OutputPrice *float64 `json:"output_price"`
 	// CreatedAt 调用发生的时刻（调用开始时间）。
-	CreatedAt time.Time `json:"created_at" gorm:"index:idx_distill_jev_calls_user_time,priority:2"`
+	// 单独的 idx_distill_jev_calls_created_at：页面默认只按时间筛选（不带用户），
+	// 用不上 (user_id, created_at) 组合索引；过期清理也按它找行。
+	// 生产 PG 由 docs/migrations 用 CREATE INDEX CONCURRENTLY 预先建好（不锁表），
+	// 索引名与这里一致，AutoMigrate 发现已存在就不会再建。
+	CreatedAt time.Time `json:"created_at" gorm:"index:idx_distill_jev_calls_user_time,priority:2;index:idx_distill_jev_calls_created_at"`
 }
 
 func (DistillJevCall) TableName() string {
 	return "distill_jev_calls"
+}
+
+// DistillJevCallUsernames 一次查出这一页涉及的用户名（user_id → username）。
+// 列表每页最多 200 行，逐行查用户会变成最多 200 次查询；这里合成一次 IN 查询。
+// 已删除的用户查不到，调用方显示为「-」。
+func DistillJevCallUsernames(userIDs []int) (map[int]string, error) {
+	return getUsernamesByIds(userIDs)
+}
+
+// DeleteDistillJevCallsBefore 删除 before 之前的调用记录，单批最多 batchSize 行，
+// 返回本批实际删除的行数。调用方循环调用，直到返回值小于 batchSize。
+//
+// ⛔ 分批删除：一次删几十万行会长时间持有行锁、产生大量 WAL / 表膨胀。
+// 用「先选一批 id、再按 id 删」的子查询写法，SQLite / MySQL / PostgreSQL 通用
+// （DELETE ... LIMIT 只有 MySQL 支持）。MySQL 不允许在 DELETE 的子查询里直接引用
+// 目标表，所以子查询外再包一层派生表。
+//
+// ⛔ 按 created_at 排序取批，走 idx_distill_jev_calls_created_at 直接定位最旧的行；
+// 不按 id 排序 —— 那要求 id 与时间同向增长，不成立时每批都要先扫过大量未过期行。
+func DeleteDistillJevCallsBefore(before time.Time, batchSize int) (int64, error) {
+	if batchSize <= 0 {
+		batchSize = 5000
+	}
+	ids := DB.Model(&DistillJevCall{}).
+		Select("id").
+		Where("created_at < ?", before).
+		Order("created_at").
+		Limit(batchSize)
+	wrapped := DB.Table("(?) AS expired", ids).Select("id")
+	result := DB.Where("id IN (?)", wrapped).Delete(&DistillJevCall{})
+	return result.RowsAffected, result.Error
 }
