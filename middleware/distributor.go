@@ -300,7 +300,7 @@ func Distribute() func(c *gin.Context) {
 							common.SysLog(fmt.Sprintf("[distribute] user=%d rejected: rate limited but channel %d has no usable fallback (fallback_channel_id=%d)",
 								c.GetInt("id"), channel.Id, channel.FallbackChannelId))
 							abortWithOpenAiMessage(c, http.StatusTooManyRequests,
-								"您账号并发请求数已超限，且该渠道未配置可用的兜底渠道，请联系管理员",
+								"您账号并发请求数已超限",
 								types.ErrorCodeRateLimitExceeded)
 							return
 						}
