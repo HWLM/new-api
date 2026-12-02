@@ -2,9 +2,13 @@ package model
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
+	"math"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -13,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
-	"github.com/tidwall/gjson"
 
 	"gorm.io/gorm"
 )
@@ -120,31 +123,39 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 }
 
 type Log struct {
-	Id                int     `json:"id" gorm:"index:idx_created_at_id,priority:1;index:idx_user_id_id,priority:2"`
-	UserId            int     `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
-	CreatedAt         int64   `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:2;index:idx_created_at_type"`
-	Type              int     `json:"type" gorm:"index:idx_created_at_type"`
-	Content           string  `json:"content"`
-	Username          string  `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
-	TokenName         string  `json:"token_name" gorm:"index;default:''"`
-	ModelName         string  `json:"model_name" gorm:"index;index:index_username_model_name,priority:1;default:''"`
-	Quota             int     `json:"quota" gorm:"default:0"`
-	BeforeQuota       *int64  `json:"before_quota,omitempty"`
-	AfterQuota        *int64  `json:"after_quota,omitempty"`
-	OperationType     *string `json:"operation_type,omitempty" gorm:"type:varchar(32);index"`
-	QuotaType         *string `json:"quota_type,omitempty" gorm:"type:varchar(16);index"`
-	PromptTokens      int     `json:"prompt_tokens" gorm:"default:0"`
-	CompletionTokens  int     `json:"completion_tokens" gorm:"default:0"`
-	UseTime           int     `json:"use_time" gorm:"default:0"`
-	IsStream          bool    `json:"is_stream"`
-	ChannelId         int     `json:"channel" gorm:"index"`
-	ChannelName       string  `json:"channel_name" gorm:"->"`
-	TokenId           int     `json:"token_id" gorm:"default:0;index"`
-	Group             string  `json:"group" gorm:"index"`
-	Ip                string  `json:"ip" gorm:"index;default:''"`
-	RequestId         string  `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
-	UpstreamRequestId string  `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
-	Other             string  `json:"other"`
+	Id               int     `json:"id" gorm:"index:idx_created_at_id,priority:1;index:idx_user_id_id,priority:2"`
+	UserId           int     `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
+	CreatedAt        int64   `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:2;index:idx_created_at_type"`
+	Type             int     `json:"type" gorm:"index:idx_created_at_type"`
+	Content          string  `json:"content"`
+	Username         string  `json:"username" gorm:"index;index:index_username_model_name,priority:2;default:''"`
+	TokenName        string  `json:"token_name" gorm:"index;default:''"`
+	ModelName        string  `json:"model_name" gorm:"index;index:index_username_model_name,priority:1;default:''"`
+	Quota            int     `json:"quota" gorm:"default:0"`
+	BeforeQuota      *int64  `json:"before_quota,omitempty"`
+	AfterQuota       *int64  `json:"after_quota,omitempty"`
+	OperationType    *string `json:"operation_type,omitempty" gorm:"type:varchar(32);index"`
+	QuotaType        *string `json:"quota_type,omitempty" gorm:"type:varchar(16);index"`
+	PromptTokens     int     `json:"prompt_tokens" gorm:"default:0"`
+	CompletionTokens int     `json:"completion_tokens" gorm:"default:0"`
+	// ClaudeCacheTokens 是这条日志的 Claude 语义请求需要补加的缓存 token 总量
+	// （缓存读 + 缓存写）。写入时从 other 的 map 直接算出落列，统计查询因此
+	// 只需 SUM 这一列，不必再解析 other 里的 JSON。
+	//
+	// 口径见 ClaudeCacheTokensFromOther：read + write，write 优先
+	// cache_write_tokens，否则取 max(cache_creation_tokens, 5m + 1h)，负数归零，
+	// 单字段与合计都钳在 claudeCacheTokenMax。历史行为 0（未回填前不参与统计）。
+	ClaudeCacheTokens int64  `json:"claude_cache_tokens" gorm:"default:0"`
+	UseTime           int    `json:"use_time" gorm:"default:0"`
+	IsStream          bool   `json:"is_stream"`
+	ChannelId         int    `json:"channel" gorm:"index"`
+	ChannelName       string `json:"channel_name" gorm:"->"`
+	TokenId           int    `json:"token_id" gorm:"default:0;index"`
+	Group             string `json:"group" gorm:"index"`
+	Ip                string `json:"ip" gorm:"index;default:''"`
+	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id;default:''"`
+	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id;default:''"`
+	Other             string `json:"other"`
 	// AccountId 由 sub2api 侧对账任务回填：sub2api usage_logs.account_id。
 	// 未同步 / 非 sub2api 渠道 / 上游未选到号 时为 0。
 	AccountId int64 `json:"account_id" gorm:"default:0;index:idx_logs_account_id"`
@@ -262,29 +273,34 @@ func ManageQuotaAmountsSelect(withLastRechargeAt bool) (string, []interface{}) {
 	return expr, args
 }
 
-// ClaudeCacheTokensFromOther 解析 logs.other 中 Claude 语义请求需要补加的缓存 token 总量（读 + 写）。
-//
-// 上游语义差异：OpenAI 系 API 的 input_tokens（→logs.prompt_tokens）已包含缓存读取；
-// Anthropic 系 API 的 input_tokens 是净输入，缓存读取（cache_tokens）与缓存写入
-// （cache_write_tokens，即 cache_creation 归一化总量）单独记账。因此只有 Claude 语义
-// 的请求需要把缓存 token 补进"总 token 数"口径，OpenAI 语义请求直接返回 0，否则会重复计数。
-func ClaudeCacheTokensFromOther(other string) int64 {
-	if !strings.Contains(other, `"claude":true`) &&
-		!strings.Contains(other, `"usage_semantic":"anthropic"`) {
+// claudeCacheTokenMax 是单条日志、以及按用户合计的缓存 token 上限（2^53）。
+// 超过它的值按上限处理：token 计数不可能到这个量级，钳制能保证 SUM 不溢出。
+const claudeCacheTokenMax = int64(1 << 53)
+
+// ClaudeCacheTokensFromOtherMap 从写日志前已经构造好的 other map 直接算出缓存
+// token 总量，避免把同一个 map 序列化成 JSON 再解析一遍。口径与
+// ClaudeCacheTokensFromOther 相同：read + write，write 优先 cache_write_tokens，
+// 否则取 max(cache_creation_tokens, 5m + 1h)，负数归零，单值合计都钳在
+// claudeCacheTokenMax。
+func ClaudeCacheTokensFromOtherMap(other map[string]interface{}) int64 {
+	if len(other) == 0 {
 		return 0
 	}
-	read := gjson.Get(other, "cache_tokens").Int()
+	semantic, _ := other["usage_semantic"].(string)
+	isClaude, _ := other["claude"].(bool)
+	if semantic != "anthropic" && !isClaude {
+		return 0
+	}
+	read := claudeTokenFromMap(other["cache_tokens"])
 	if read < 0 {
 		read = 0
 	}
-	write := gjson.Get(other, "cache_write_tokens").Int()
+	write := claudeTokenFromMap(other["cache_write_tokens"])
 	if write <= 0 {
-		// 老数据没有 cache_write_tokens：按 cacheWriteTokensTotal 的口径回退，
-		// 即存在 5m/1h 拆分时取二者之和与 cache_creation_tokens 的较大者，否则取 cache_creation_tokens。
-		creation := gjson.Get(other, "cache_creation_tokens").Int()
-		c5 := gjson.Get(other, "cache_creation_tokens_5m").Int()
-		c1 := gjson.Get(other, "cache_creation_tokens_1h").Int()
-		if split := c5 + c1; split > creation {
+		creation := claudeTokenFromMap(other["cache_creation_tokens"])
+		split := claudeTokenFromMap(other["cache_creation_tokens_5m"]) +
+			claudeTokenFromMap(other["cache_creation_tokens_1h"])
+		if split > creation {
 			write = split
 		} else {
 			write = creation
@@ -293,13 +309,151 @@ func ClaudeCacheTokensFromOther(other string) int64 {
 	if write < 0 {
 		write = 0
 	}
-	return read + write
+	if total := read + write; total < claudeCacheTokenMax {
+		return total
+	}
+	return claudeCacheTokenMax
+}
+
+// claudeTokenFromMap 把 other map 里的一个值容错转成 token 数。
+// 写入侧的类型不固定（int / int64 / float64 / json.Number / 数字字符串都可能），
+// 非数字、非整数语义的值一律按 0 处理；超出 ±claudeCacheTokenMax 也归 0，
+// 避免累加时溢出。
+func claudeTokenFromMap(value interface{}) int64 {
+	var token int64
+	switch v := value.(type) {
+	case nil:
+		return 0
+	case int:
+		token = int64(v)
+	case int8:
+		token = int64(v)
+	case int16:
+		token = int64(v)
+	case int32:
+		token = int64(v)
+	case int64:
+		token = v
+	case uint:
+		if uint64(v) > uint64(math.MaxInt64) {
+			return 0
+		}
+		token = int64(v)
+	case uint8:
+		token = int64(v)
+	case uint16:
+		token = int64(v)
+	case uint32:
+		token = int64(v)
+	case uint64:
+		if v > uint64(math.MaxInt64) {
+			return 0
+		}
+		token = int64(v)
+	case float32:
+		return claudeTokenFromFloat(float64(v))
+	case float64:
+		return claudeTokenFromFloat(v)
+	case json.Number:
+		// 与 gjson 的口径对齐：整数字面量精确解析，带小数/指数的按浮点向零截断。
+		if parsed, err := strconv.ParseInt(v.String(), 10, 64); err == nil {
+			token = parsed
+			break
+		}
+		asFloat, err := strconv.ParseFloat(v.String(), 64)
+		if err != nil {
+			return 0
+		}
+		return claudeTokenFromFloat(asFloat)
+	case string:
+		// 数字字符串：只接受可选负号 + 纯数字（"12.9"/"12abc"/" 12" 都是 0），
+		// 与 gjson 对字符串字段的 parseInt 口径一致。
+		digits := strings.TrimPrefix(v, "-")
+		if digits == "" {
+			return 0
+		}
+		for _, r := range digits {
+			if r < '0' || r > '9' {
+				return 0
+			}
+		}
+		parsed, err := strconv.ParseInt(v, 10, 64)
+		if err != nil {
+			return 0
+		}
+		token = parsed
+	default:
+		return 0
+	}
+	if token > claudeCacheTokenMax || token < -claudeCacheTokenMax {
+		return claudeTokenClamp(token)
+	}
+	return token
+}
+
+// claudeTokenFromFloat 把浮点值向零截断；NaN 与 1e400 这类越界值按上限处理。
+func claudeTokenFromFloat(value float64) int64 {
+	if math.IsNaN(value) {
+		return 0
+	}
+	if value > float64(claudeCacheTokenMax) {
+		return claudeCacheTokenMax
+	}
+	if value < -float64(claudeCacheTokenMax) {
+		return -claudeCacheTokenMax
+	}
+	return int64(value)
+}
+
+// ClaudeCacheTokensFromOther 解析 logs.other 中 Claude 语义请求需要补加的缓存 token 总量（读 + 写）。
+//
+// 上游语义差异：OpenAI 系 API 的 input_tokens（→logs.prompt_tokens）已包含缓存读取；
+// Anthropic 系 API 的 input_tokens 是净输入，缓存读取（cache_tokens）与缓存写入
+// （cache_write_tokens，即 cache_creation 归一化总量）单独记账。因此只有 Claude 语义
+// 的请求需要把缓存 token 补进"总 token 数"口径，OpenAI 语义请求直接返回 0，否则会重复计数。
+//
+// ⛔ 这里只做「解析成 map」，取值全部交给 ClaudeCacheTokensFromOtherMap：写入路径
+// （从 map 直接算）和回填/展示路径（从 JSON 字符串算）共用同一套类型与越界规则，
+// 两条路径不会对同一行给出不同的值。
+//
+// 早先用 gjson 逐字段取值的版本不能回来了：gjson 的 Int() 没有溢出检查，
+// 9223372036854775808 会回绕成负数、true 会变成 1，与写入路径分叉。
+// 代价是这里比 gjson 慢（每次多一次 JSON 解析），但日志列表每页几十行、
+// 回填不在热路径，可以接受。
+func ClaudeCacheTokensFromOther(other string) int64 {
+	var fields map[string]interface{}
+	if err := common.UnmarshalJsonStr(other, &fields); err != nil {
+		return 0
+	}
+	return ClaudeCacheTokensFromOtherMap(fields)
+}
+
+// claudeTokenClamp 把单个缓存 token 值钳在 ±claudeCacheTokenMax。
+//
+// 钳制放在取值处而不是只放在合计处：字段之间要先相加（5m + 1h、read + write），
+// 不先钳制的话两个接近 int64 上限的值一相加就回绕成负数。
+// 写入路径的 map 取值（claudeTokenFromMap）用同一套规则，保证落库值与回填值一致。
+func claudeTokenClamp(value int64) int64 {
+	switch {
+	case value > claudeCacheTokenMax:
+		return claudeCacheTokenMax
+	case value < -claudeCacheTokenMax:
+		return -claudeCacheTokenMax
+	default:
+		return value
+	}
 }
 
 // SumClaudeCacheTokensByUsers 计算给定时间窗口内（startTs/endTs 传 0 表示不限）
 // 指定用户集合（userIDs 为空表示全部 user_id>0）的 Claude 语义请求
 // 需要补加的缓存 token 总量，按 user_id 分组返回。
-// 只做 text LIKE 粗筛（跨 SQLite/MySQL/PostgreSQL 通用），JSON 解析在 Go 侧完成。
+//
+// 直接 SUM 写入时落好的 logs.claude_cache_tokens：没有任何 JSON 解析，过滤条件
+// 只剩 type / 时间窗 / user_id。非 Claude 语义的行这一列就是 0，所以不再需要
+// 按 other 里的标记粗筛。
+//
+// ⚠️ 历史行这一列是 0（未回填前不参与统计），所以上线后的统计从生效时刻起准确，
+// 历史区间会偏小；需要时用 BackfillClaudeCacheTokens 手动补。
 func SumClaudeCacheTokensByUsers(startTs, endTs int64, userIDs []int) (map[int]int64, error) {
 	result := make(map[int]int64)
 	tx := LOG_DB.Model(&Log{}).
@@ -314,21 +468,119 @@ func SumClaudeCacheTokensByUsers(startTs, endTs int64, userIDs []int) (map[int]i
 	if len(userIDs) > 0 {
 		tx = tx.Where("user_id IN ?", userIDs)
 	}
-	type claudeRow struct {
+	limit := strconv.FormatInt(claudeCacheTokenMax, 10)
+	totalExpr := claudeCacheTokensSumExpr(limit)
+	var rows []struct {
 		UserId int
-		Other  string
+		Total  int64
 	}
-	var rows []claudeRow
 	if err := tx.
-		Where("other LIKE ? OR other LIKE ?", `%"usage_semantic":"anthropic"%`, `%"claude":true%`).
-		Select("user_id, other").
+		Select("user_id, " + totalExpr + " AS total").
+		Group("user_id").
 		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, r := range rows {
-		result[r.UserId] += ClaudeCacheTokensFromOther(r.Other)
+		result[r.UserId] = r.Total
 	}
 	return result, nil
+}
+
+// claudeCacheTokensSumExpr 返回「按用户合计缓存 token」的 SQL 表达式，结果已钳到
+// claudeCacheTokenMax。
+//
+// 每个方言的溢出处理都不一样，不能只写一个 MIN/LEAST 了事：
+//   - PostgreSQL：SUM(bigint) 本身是 numeric，不会溢出，钳制后再收窄成 bigint；
+//   - MySQL：SUM 返回 DECIMAL，同样宽于 int64；
+//   - SQLite：SUM 是整数累加，1024 行 × 2^53 就会报 integer overflow —— 用 TOTAL()
+//     在 REAL 里累加（2^53 以内精确），钳制后再转回整数；
+//   - ClickHouse：SUM(Int64) 同样会溢出，先升到 Int128 累加再钳制。
+func claudeCacheTokensSumExpr(limit string) string {
+	switch {
+	case common.UsingLogDatabase(common.DatabaseTypePostgreSQL):
+		return "CAST(LEAST(COALESCE(SUM(claude_cache_tokens), 0), " + limit + ") AS BIGINT)"
+	case common.UsingLogDatabase(common.DatabaseTypeMySQL):
+		return "LEAST(COALESCE(SUM(claude_cache_tokens), 0), " + limit + ")"
+	case common.UsingLogDatabase(common.DatabaseTypeClickHouse):
+		return "toInt64(least(sum(toInt128(claude_cache_tokens)), toInt128(" + limit + ")))"
+	default:
+		return "CAST(MIN(TOTAL(claude_cache_tokens), " + limit + ") AS INTEGER)"
+	}
+}
+
+// claudeCacheBackfillRunning 保证同一进程内只有一个回填在跑（1 = 正在跑）。
+// ⚠️ 这只是进程内的防重入；多实例部署时并不构成全局互斥，需要外部协调。
+var claudeCacheBackfillRunning int32
+
+// BackfillClaudeCacheTokens 分批把历史日志的 claude_cache_tokens 补上。
+//
+// 只扫 claude_cache_tokens = 0 且 other 带 Claude 标记的行，按 id 游标前进，
+// 每批一个事务；UPDATE 自带 claude_cache_tokens = 0 条件，已有非零值的行不会被
+// 覆盖，返回的是实际影响行数（每批提交成功后才累计）。
+// 不自动运行：由调用方（例如一个 AdminAuth 保护的接口）显式触发。
+//
+// ⚠️ 单进程防重入，不是跨实例互斥。
+func BackfillClaudeCacheTokens(batchSize int, progress func(scanned, written int64)) (int64, error) {
+	if !atomic.CompareAndSwapInt32(&claudeCacheBackfillRunning, 0, 1) {
+		return 0, errors.New("claude cache token backfill is already running")
+	}
+	defer atomic.StoreInt32(&claudeCacheBackfillRunning, 0)
+	if batchSize <= 0 {
+		batchSize = 1000
+	}
+	var (
+		cursor  int64
+		scanned int64
+		written int64
+	)
+	for {
+		var rows []struct {
+			Id    int64
+			Other string
+		}
+		if err := LOG_DB.Model(&Log{}).
+			Where("claude_cache_tokens = 0").
+			Where("id > ?", cursor).
+			Where("other LIKE ? OR other LIKE ?", `%"usage_semantic":"anthropic"%`, `%"claude":true%`).
+			Order("id").
+			Limit(batchSize).
+			Select("id, other").
+			Scan(&rows).Error; err != nil {
+			return written, err
+		}
+		if len(rows) == 0 {
+			return written, nil
+		}
+		var batchWritten int64
+		err := LOG_DB.Transaction(func(tx *gorm.DB) error {
+			for _, row := range rows {
+				tokens := ClaudeCacheTokensFromOther(row.Other)
+				if tokens == 0 {
+					continue
+				}
+				// 再确认一次零值：批内这一行可能已被其它实例或新写入改过，
+				// 无条件按 id 覆盖会把更新的值写回旧值。
+				result := tx.Model(&Log{}).
+					Where("id = ? AND claude_cache_tokens = 0", row.Id).
+					Update("claude_cache_tokens", tokens)
+				if result.Error != nil {
+					return result.Error
+				}
+				batchWritten += result.RowsAffected
+			}
+			return nil
+		})
+		if err != nil {
+			// 整批回滚，batchWritten 不能计入总数。
+			return written, err
+		}
+		written += batchWritten
+		cursor = rows[len(rows)-1].Id
+		scanned += int64(len(rows))
+		if progress != nil {
+			progress(scanned, written)
+		}
+	}
 }
 
 // FillUsersTotalQuota initializes legacy users once from remaining quota plus
@@ -937,6 +1189,8 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		RequestId:         requestId,
 		UpstreamRequestId: upstreamRequestId,
 		Other:             otherStr,
+		// 直接从同一个 map 算出缓存 token 落列，不重复解析 otherStr。
+		ClaudeCacheTokens: ClaudeCacheTokensFromOtherMap(params.Other),
 	}
 	err := createLog(log)
 	if err != nil {
@@ -1008,6 +1262,8 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		TokenId:     params.TokenId,
 		Group:       params.Group,
 		Other:       common.MapToJsonStr(params.Other),
+		// 任务日志同样可能有 Claude 语义的缓存字段；没有就是 0。
+		ClaudeCacheTokens: ClaudeCacheTokensFromOtherMap(params.Other),
 	}
 	err := createLog(log)
 	if err != nil {

@@ -491,17 +491,22 @@ func migrateClickHouseLogDB() error {
 	return syncClickHouseLogTTL(ttlDays)
 }
 
+// clickHouseLogAddedColumns 是 ClickHouse 日志表建表之后补加过的列。
+// 新建表时 clickHouseLogCreateTableSQL 已经包含它们；这里负责把老表补齐，
+// 两者必须同步，否则 createLog 会因为目标表缺列而整条写入失败。
+var clickHouseLogAddedColumns = []string{
+	"before_quota Nullable(Int64)",
+	"after_quota Nullable(Int64)",
+	"operation_type Nullable(String)",
+	"quota_type Nullable(String)",
+	"account_id Int64 DEFAULT 0",
+	"recharge_input_amount Nullable(Float64)",
+	"recharge_after_ratio_amount Nullable(Float64)",
+	"claude_cache_tokens Int64 DEFAULT 0",
+}
+
 func syncClickHouseLogColumns() error {
-	columns := []string{
-		"before_quota Nullable(Int64)",
-		"after_quota Nullable(Int64)",
-		"operation_type Nullable(String)",
-		"quota_type Nullable(String)",
-		"account_id Int64 DEFAULT 0",
-		"recharge_input_amount Nullable(Float64)",
-		"recharge_after_ratio_amount Nullable(Float64)",
-	}
-	for _, column := range columns {
+	for _, column := range clickHouseLogAddedColumns {
 		if err := LOG_DB.Exec("ALTER TABLE logs ADD COLUMN IF NOT EXISTS " + column).Error; err != nil {
 			return err
 		}
@@ -561,7 +566,8 @@ CREATE TABLE IF NOT EXISTS logs (
 	other String DEFAULT '',
 	account_id Int64 DEFAULT 0,
 	recharge_input_amount Nullable(Float64),
-	recharge_after_ratio_amount Nullable(Float64)
+	recharge_after_ratio_amount Nullable(Float64),
+	claude_cache_tokens Int64 DEFAULT 0
 )
 ENGINE = MergeTree()
 PARTITION BY toYYYYMM(toDateTime(created_at))
