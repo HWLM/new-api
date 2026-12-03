@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/bytedance/gopkg/util/gopool"
+	"golang.org/x/sync/singleflight"
 	"gorm.io/gorm"
 )
 
@@ -614,17 +615,105 @@ func SumTokenConsumedQuotaMapInRange(tokenIds []int, startUnix int64, endUnix in
 	return usageMap, nil
 }
 
+// tokenPeriodUsage 是单个令牌的日/周用量。
+// 缓存有效期走 jsonCacheTTL（60 秒）：同一批 token 不再在 60 秒内反复全量聚合
+// （线上这一条曾经 390 次/天、均值 8.87 秒）。
+type tokenPeriodUsage struct {
+	Daily  int `json:"daily"`
+	Weekly int `json:"weekly"`
+}
+
+// tokenPeriodGroup 合并同一批令牌的并发 miss，避免缓存刚过期时多请求同时打库。
+var tokenPeriodGroup singleflight.Group
+
+// tokenPeriodCacheKey 里带日窗/周窗起点：跨天、跨周自动失效，不需要额外的清理任务。
+func tokenPeriodCacheKey(tokenId int, dayStart, weekStart int64) string {
+	return fmt.Sprintf("tok:period:%d:%d:%d", tokenId, dayStart, weekStart)
+}
+
+func loadTokenPeriodCache(tokenId int, dayStart, weekStart int64) (tokenPeriodUsage, bool) {
+	var usage tokenPeriodUsage
+	if cacheGetJSON(tokenPeriodCacheKey(tokenId, dayStart, weekStart), &usage) {
+		return usage, true
+	}
+	return tokenPeriodUsage{}, false
+}
+
+func storeTokenPeriodCache(tokenId int, dayStart, weekStart int64, usage tokenPeriodUsage) {
+	cacheSetJSON(tokenPeriodCacheKey(tokenId, dayStart, weekStart), usage)
+}
+
+// sumTokenPeriodUsage 一条 SQL 同时算日窗与周窗：
+// 外层按周窗 + token 集合 + type 过滤，日窗用 CASE 在聚合里筛。
+// 替代原来「日窗、周窗各扫一次」的两条查询。
+func sumTokenPeriodUsage(tokenIds []int, dayStart, dayEnd, weekStart, weekEnd int64) (map[int]tokenPeriodUsage, error) {
+	usages := make(map[int]tokenPeriodUsage, len(tokenIds))
+	if len(tokenIds) == 0 || LOG_DB == nil {
+		return usages, nil
+	}
+	type tokenPeriodRow struct {
+		TokenId int   `gorm:"column:token_id"`
+		Daily   int64 `gorm:"column:daily"`
+		Weekly  int64 `gorm:"column:weekly"`
+	}
+	var rows []tokenPeriodRow
+	// 日窗必须两端都限定：外层是周窗，只给下界的话同周「明天」的消费会算进今天。
+	err := LOG_DB.Model(&Log{}).
+		Select("token_id, COALESCE(SUM(CASE WHEN created_at >= ? AND created_at < ? THEN quota ELSE 0 END), 0) AS daily, COALESCE(SUM(quota), 0) AS weekly", dayStart, dayEnd).
+		Where("token_id IN ? AND type = ? AND created_at >= ? AND created_at < ?", tokenIds, LogTypeConsume, weekStart, weekEnd).
+		Group("token_id").
+		Scan(&rows).Error
+	if err != nil {
+		return nil, err
+	}
+	for _, row := range rows {
+		usages[row.TokenId] = tokenPeriodUsage{Daily: int(row.Daily), Weekly: int(row.Weekly)}
+	}
+	return usages, nil
+}
+
 func GetTokenPeriodUsageMap(tokenIds []int, now time.Time) (map[int]int, map[int]int, error) {
+	dailyUsedMap := make(map[int]int, len(tokenIds))
+	weeklyUsedMap := make(map[int]int, len(tokenIds))
+	if len(tokenIds) == 0 || LOG_DB == nil {
+		return dailyUsedMap, weeklyUsedMap, nil
+	}
+
 	dayStart, dayEnd := tokenDayWindowRange(now)
-	dailyUsedMap, err := SumTokenConsumedQuotaMapInRange(tokenIds, dayStart, dayEnd)
+	weekStart, weekEnd := tokenWeekWindowRange(now)
+
+	misses := make([]int, 0, len(tokenIds))
+	for _, tokenId := range tokenIds {
+		if tokenId <= 0 {
+			continue
+		}
+		if usage, ok := loadTokenPeriodCache(tokenId, dayStart, weekStart); ok {
+			dailyUsedMap[tokenId] = usage.Daily
+			weeklyUsedMap[tokenId] = usage.Weekly
+			continue
+		}
+		misses = append(misses, tokenId)
+	}
+	if len(misses) == 0 {
+		return dailyUsedMap, weeklyUsedMap, nil
+	}
+
+	// 同一批 miss 只让一个请求去打库，其余等它的结果。
+	groupKey := fmt.Sprintf("tok:period:%d:%d:%v", dayStart, weekStart, misses)
+	loaded, err, _ := tokenPeriodGroup.Do(groupKey, func() (any, error) {
+		return sumTokenPeriodUsage(misses, dayStart, dayEnd, weekStart, weekEnd)
+	})
 	if err != nil {
 		return nil, nil, err
 	}
+	usages, _ := loaded.(map[int]tokenPeriodUsage)
 
-	weekStart, weekEnd := tokenWeekWindowRange(now)
-	weeklyUsedMap, err := SumTokenConsumedQuotaMapInRange(tokenIds, weekStart, weekEnd)
-	if err != nil {
-		return nil, nil, err
+	for _, tokenId := range misses {
+		usage := usages[tokenId]
+		dailyUsedMap[tokenId] = usage.Daily
+		weeklyUsedMap[tokenId] = usage.Weekly
+		// 没有记录也缓存成 0，否则空闲令牌每次都会打库。
+		storeTokenPeriodCache(tokenId, dayStart, weekStart, usage)
 	}
 	return dailyUsedMap, weeklyUsedMap, nil
 }

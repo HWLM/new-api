@@ -3,6 +3,7 @@ package controller
 import (
 	"net/http"
 	"strconv"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -10,11 +11,36 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+// defaultLogTimeWindow 给统计与列表接口补默认时间窗：start 缺省取「今天 00:00」，
+// end 缺省取「现在」（容器时区即业务时区 Asia/Shanghai）。
+//
+// 不做这层兜底，start/end 都为 0 的 count 与聚合等于全表扫描：
+// 线上单条 logs count 因此跑到 63 秒，统计卡 152 秒。
+// defaultLogTimeWindow 给统计与列表接口补默认时间窗：start 缺省取「今天 00:00」，
+// end 缺省取「现在」（容器时区即业务时区 Asia/Shanghai）。
+//
+// 第三个返回值 realtimeWindow 表示这是不是「实时窗口」：end 没传、或者落在现在及以后
+// 都算——前端日志页的默认参数会显式带 end = now + 1h，只看 end == 0 会永远判不成实时窗口，
+// 分钟桶缓存就永远命中不了。只有实时窗口才允许统计缓存做分钟桶对齐；
+// 显式历史 end（早于现在）必须用精确边界，否则会把 end 之后到分钟末的数据算进来。
+func defaultLogTimeWindow(startTimestamp, endTimestamp int64) (int64, int64, bool) {
+	now := time.Now()
+	if startTimestamp == 0 {
+		startTimestamp = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	}
+	realtimeWindow := endTimestamp == 0 || endTimestamp >= now.Unix()
+	if endTimestamp == 0 {
+		endTimestamp = now.Unix()
+	}
+	return startTimestamp, endTimestamp, realtimeWindow
+}
+
 func GetAllLogs(c *gin.Context) {
 	pageInfo := common.GetPageQuery(c)
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	startTimestamp, endTimestamp, _ = defaultLogTimeWindow(startTimestamp, endTimestamp)
 	username := c.Query("username")
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
@@ -56,6 +82,7 @@ func GetUserLogs(c *gin.Context) {
 	}
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	startTimestamp, endTimestamp, _ = defaultLogTimeWindow(startTimestamp, endTimestamp)
 	username := c.Query("username")
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
@@ -116,12 +143,21 @@ func GetLogsStat(c *gin.Context) {
 	logType, _ := strconv.Atoi(c.Query("type"))
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	startTimestamp, endTimestamp, realtimeWindow := defaultLogTimeWindow(startTimestamp, endTimestamp)
 	tokenName := c.Query("token_name")
 	username := c.Query("username")
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	stat, err := model.SumUsedQuota(nil, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	// 只有 end 由服务端补成 now 的默认实时视图才允许分钟桶对齐；
+	// 显式传了 end 的历史窗口必须用精确边界。
+	var stat model.Stat
+	var err error
+	if realtimeWindow {
+		stat, err = model.SumUsedQuotaDefaultWindow(nil, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	} else {
+		stat, err = model.SumUsedQuota(nil, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -175,23 +211,30 @@ func GetLogsSelfStat(c *gin.Context) {
 	}
 	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
 	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	startTimestamp, endTimestamp, realtimeWindow := defaultLogTimeWindow(startTimestamp, endTimestamp)
 	username := c.Query("username")
 	tokenName := c.Query("token_name")
 	modelName := c.Query("model_name")
 	channel, _ := strconv.Atoi(c.Query("channel"))
 	group := c.Query("group")
-	quotaNum, err := model.SumUsedQuota(userIds, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
-	if err != nil {
-		common.ApiError(c, err)
+	var stat model.Stat
+	var statErr error
+	if realtimeWindow {
+		stat, statErr = model.SumUsedQuotaDefaultWindow(userIds, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	} else {
+		stat, statErr = model.SumUsedQuota(userIds, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group)
+	}
+	if statErr != nil {
+		common.ApiError(c, statErr)
 		return
 	}
 	//tokenNum := model.SumUsedToken(logType, startTimestamp, endTimestamp, modelName, username, tokenName)
 	data := gin.H{
-		"quota":      quotaNum.Quota,
-		"sub_quota":  quotaNum.SubQuota,
-		"sub_tokens": quotaNum.SubTokens,
-		"rpm":        quotaNum.Rpm,
-		"tpm":        quotaNum.Tpm,
+		"quota":      stat.Quota,
+		"sub_quota":  stat.SubQuota,
+		"sub_tokens": stat.SubTokens,
+		"rpm":        stat.Rpm,
+		"tpm":        stat.Tpm,
 		//"token": tokenNum,
 	}
 	if active, rate := settlementUSDRate(c); active {

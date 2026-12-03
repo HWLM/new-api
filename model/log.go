@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"hash/fnv"
 	"math"
+	"sort"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -17,6 +19,8 @@ import (
 	"github.com/QuantumNous/new-api/types"
 
 	"github.com/gin-gonic/gin"
+
+	"golang.org/x/sync/singleflight"
 
 	"gorm.io/gorm"
 )
@@ -847,7 +851,11 @@ func formatUserLogs(logs []*Log, startIdx int) {
 }
 
 func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
-	order := "id desc"
+	// 按 (created_at desc, id desc) 取而不是 id desc：现有索引
+	// idx_logs_tokenid_createdat 是 (token_id, created_at)，按 id 排序用不上它，
+	// 只能把这个 token 的所有行取出来再排（线上 35 次/天、均值 7.8 秒）。
+	// id 与 created_at 同增，两种排序取到的「最新 N 条」集合一致。
+	order := "created_at desc, id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
@@ -1514,6 +1522,15 @@ func GetUserLogs(userIds []int, logType int, startTimestamp int64, endTimestamp 
 		return []*Log{}, 0, nil
 	}
 
+	// 精确 request_id / upstream_request_id 的排查查询单独走一条路径：
+	// 原来把调用方的整个用户范围（线上常见 170 个 user_id）和精确 ID 拼在一条 SQL 里，
+	// 规划器会去走用户索引，单次 155 秒。这里先按 ID 命中，再按用户范围做权限过滤，
+	// 结果与「带 user 范围过滤」等价，不会越权。
+	if requestId != "" || upstreamRequestId != "" {
+		return getUserLogsByRequestId(userIds, logType, startTimestamp, endTimestamp, modelName, username,
+			tokenName, startIdx, num, group, requestId, upstreamRequestId, excludeManageType)
+	}
+
 	tx := applyLogUserScope(LOG_DB, "logs.user_id", userIds)
 	if logType == LogTypeUnknown {
 		if excludeManageType {
@@ -1564,6 +1581,76 @@ func GetUserLogs(userIds []int, logType int, startTimestamp int64, endTimestamp 
 
 	formatUserLogs(logs, startIdx)
 	return logs, total, err
+}
+
+// getUserLogsByRequestId 处理带精确 request_id / upstream_request_id 的查询：
+// 先按 ID 命中（命中行极少），再按调用方的用户范围过滤，最后在内存里分页。
+//
+// 这样既能用上 ID 索引，也不会越权：userIds 为 nil 表示不限（管理端全集），
+// 非 nil 时逐行校验 user_id 是否在允许范围内。
+func getUserLogsByRequestId(userIds []int, logType int, startTimestamp, endTimestamp int64, modelName, username, tokenName string,
+	startIdx, num int, group, requestId, upstreamRequestId string, excludeManageType bool) ([]*Log, int64, error) {
+	// ⛔ 用户范围必须进 SQL，不能只在取回后过滤：LIMIT 作用在「全体命中行」上，
+	// 若同一 request_id 的最新若干条都属于别人，自己的记录会被截掉，返回空且 total=0。
+	// nil = 管理端全集（不加过滤），空切片 = 空集（applyLogUserScope 会生成 1 = 0）。
+	tx := applyLogUserScope(LOG_DB.Model(&Log{}), "logs.user_id", userIds)
+	if logType == LogTypeUnknown {
+		if excludeManageType {
+			tx = tx.Where("logs.type <> ?", LogTypeManage)
+		}
+	} else {
+		tx = tx.Where("logs.type = ?", logType)
+	}
+	if requestId != "" {
+		tx = tx.Where("logs.request_id = ?", requestId)
+	}
+	if upstreamRequestId != "" {
+		tx = tx.Where("logs.upstream_request_id = ?", upstreamRequestId)
+	}
+	var err error
+	if tx, err = applyExplicitLogTextFilter(tx, "logs.model_name", modelName); err != nil {
+		return nil, 0, err
+	}
+	if tx, err = applyLogUsernameFilter(tx, "logs.username", username); err != nil {
+		return nil, 0, err
+	}
+	if tokenName != "" {
+		tx = tx.Where("logs.token_name = ?", tokenName)
+	}
+	if startTimestamp != 0 {
+		tx = tx.Where("logs.created_at >= ?", startTimestamp)
+	}
+	if endTimestamp != 0 {
+		tx = tx.Where("logs.created_at <= ?", endTimestamp)
+	}
+	if group != "" {
+		tx = tx.Where("logs."+logGroupCol+" = ?", group)
+	}
+
+	// 排序保持原来的 id desc：本次只要求「不再拼 170 个 user_id」，排序不属于改动范围。
+	// 改排序会改变补写历史日志时同一页的集合，属于单独的行为变更。
+	order := "logs.id desc"
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		order = clickHouseLogOrder("logs.")
+	}
+	// 用户范围已经进了 SQL，所以这里就是标准分页：Count 数的是「可见行」，
+	// 不能再用「先取 10000 条、把切片长度当 total」——那样可见记录超过 10000 条时
+	// total 会少报，最后一页也取不到。
+	// ⚠️ `request_id`/`upstream_request_id` 是普通索引（不是唯一索引），并且这里同时
+	// 带用户范围 IN，仍可能出现规划器选错索引；Count 是否便宜需要生产上 EXPLAIN 验证，
+	// 不能当作已解决的结论。
+	var total int64
+	if err := tx.Model(&Log{}).Count(&total).Error; err != nil {
+		common.SysError("failed to count logs by request id: " + err.Error())
+		return nil, 0, errors.New("查询日志失败")
+	}
+	var logs []*Log
+	if err := tx.Order(order).Offset(startIdx).Limit(num).Find(&logs).Error; err != nil {
+		common.SysError("failed to search logs by request id: " + err.Error())
+		return nil, 0, errors.New("查询日志失败")
+	}
+	formatUserLogs(logs, startIdx)
+	return logs, total, nil
 }
 
 type Stat struct {
@@ -1673,26 +1760,103 @@ func ResolveSubChannelIdsByType() (openaiIds []int, otherIds []int, err error) {
 	return openaiIds, otherIds, nil
 }
 
-func SumUsedQuota(userIds []int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (stat Stat, err error) {
-	tx := applyLogUserScope(LOG_DB.Table("logs"), "user_id", userIds).
-		Select(NetQuotaSumExpr() + " AS quota")
+// statSubCacheKey 把用户范围与全部筛选条件折成一个短 key（60 秒缓存）。
+//
+// 编码必须无歧义：每个变长字段先写长度再写内容，否则 ("a|b","c") 与 ("a","b|c")
+// 会拼出同一个串，不同筛选条件就会共用一个统计结果。
+// userIds 显式区分 nil（不限，管理端全集）与空切片（空集，查不到任何行），
+// 并对 id 排序——顺序无语义，排序只是提高命中率。
+func statSubCacheKey(userIds []int, startTimestamp, endTimestamp int64, modelName, username, tokenName string, channel int, group string, subIds []int) string {
+	hash := fnv.New64a()
+	writeString := func(value string) {
+		fmt.Fprintf(hash, "%d:%s", len(value), value)
+	}
+	writeInts := func(values []int, nilMarker string) {
+		if values == nil {
+			writeString(nilMarker)
+			return
+		}
+		sorted := append([]int(nil), values...)
+		sort.Ints(sorted)
+		fmt.Fprintf(hash, "%d", len(sorted))
+		for _, value := range sorted {
+			fmt.Fprintf(hash, ",%d", value)
+		}
+		writeString("")
+	}
+	writeInts(userIds, "all-users")
+	fmt.Fprintf(hash, "|%d|%d|%d|", startTimestamp, endTimestamp, channel)
+	writeString(modelName)
+	writeString(username)
+	writeString(tokenName)
+	writeString(group)
+	writeInts(subIds, "no-subs")
+	return fmt.Sprintf("stat:sub:%x", hash.Sum64())
+}
 
-	// 为rpm和tpm创建单独的查询
-	rpmTpmQuery := applyLogUserScope(LOG_DB.Table("logs"), "user_id", userIds).
-		Select("count(*) rpm, COALESCE(sum(prompt_tokens), 0) + COALESCE(sum(completion_tokens), 0) tpm")
+// statSubWindowEnd 把时间窗右端对齐到「分钟桶末尾」。
+//
+// 默认视图每次请求都带 end=now，精确到秒会让 sub 统计的缓存 key 每次都不同，
+// 60 秒缓存永远命中不了，还会持续制造新 key。对齐到分钟末尾后，同一分钟内的请求
+// 共用一次聚合；把右端向上取整只会放进「未来」的行（实际不存在），
+// 与文档接受的 1 分钟粒度一致。
+func statSubWindowEnd(endTimestamp int64) int64 {
+	if endTimestamp <= 0 {
+		return endTimestamp
+	}
+	return (endTimestamp + 59) / 60 * 60
+}
+
+// SumUsedQuota 汇总日志页顶部的统计卡。
+//
+// ⚠️ 行为变化（2026-12，合并查询带来的）：rpm/tpm 现在受 endTimestamp 约束。
+// 合并前它们是独立一条 SQL，只有 created_at >= now-60，完全不看 start/end；
+// 合并后外层窗口的上界同样作用于它们，所以查询一个 end 早于 now-60 的历史窗口时
+// rpm/tpm 会返回 0，而不是旧版那种「历史 quota + 当前 60 秒实时 rpm」的混合值。
+// 判定为有意为之：rpm/tpm 的定义就是「最近 60 秒」的实时指标，和历史的 quota 摆在一起
+// 本身就是两套口径；而且保留窄上界能让历史窗口查询少扫一段数据。默认视图（end=now）
+// 不受影响。如果将来前端需要在历史窗口里看实时 rpm，应当单独出一个只查 60 秒的接口。
+// SumUsedQuota 用精确的时间窗边界，不做分钟桶对齐。
+// 调用方显式传了 end（历史窗口）时必须用它：把 end 向上取整会把 end 之后、
+// 分钟末之前的数据算进来。
+func SumUsedQuota(userIds []int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (Stat, error) {
+	return sumUsedQuota(userIds, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, false)
+}
+
+// SumUsedQuotaDefaultWindow 用于「end 由服务端补成 now」的默认实时视图：
+// 时间窗右端按分钟桶对齐，让 sub 统计的 60 秒缓存能稳定命中。
+// ⚠️ 只能用在默认窗口上；显式历史窗口请用 SumUsedQuota。
+func SumUsedQuotaDefaultWindow(userIds []int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string) (Stat, error) {
+	return sumUsedQuota(userIds, logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, true)
+}
+
+func sumUsedQuota(userIds []int, logType int, startTimestamp int64, endTimestamp int64, modelName string, username string, tokenName string, channel int, group string, bucketEnd bool) (stat Stat, err error) {
+	// quota 与 rpm/tpm 原来是两条谓词几乎相同的 SQL，合并成一条只扫一遍。
+	// rpm/tpm 固定看最近 60 秒：外层下界取 min(startTimestamp, now-60)，
+	// 再用 CASE 把 quota 自己的时间窗重新套回去，避免把 quota 算大。
+	rpmStart := time.Now().Add(-60 * time.Second).Unix()
+	quotaStart := startTimestamp
+	lowerBound := startTimestamp
+	if lowerBound > 0 && lowerBound > rpmStart {
+		lowerBound = rpmStart
+	}
+	mergedExpr := fmt.Sprintf(
+		"COALESCE(SUM(CASE WHEN type = %d AND created_at >= ? THEN quota WHEN type = %d AND created_at >= ? THEN -quota ELSE 0 END), 0) AS quota, "+
+			"COALESCE(SUM(CASE WHEN type = ? AND created_at >= ? THEN 1 ELSE 0 END), 0) AS rpm, "+
+			"COALESCE(SUM(CASE WHEN type = ? AND created_at >= ? THEN prompt_tokens + completion_tokens ELSE 0 END), 0) AS tpm",
+		LogTypeConsume, LogTypeRefund,
+	)
+	tx := applyLogUserScope(LOG_DB.Table("logs"), "user_id", userIds).
+		Select(mergedExpr, quotaStart, quotaStart, LogTypeConsume, rpmStart, LogTypeConsume, rpmStart)
 
 	if tx, err = applyLogUsernameFilter(tx, "username", username); err != nil {
 		return stat, err
 	}
-	if rpmTpmQuery, err = applyLogUsernameFilter(rpmTpmQuery, "username", username); err != nil {
-		return stat, err
-	}
 	if tokenName != "" {
 		tx = tx.Where("token_name = ?", tokenName)
-		rpmTpmQuery = rpmTpmQuery.Where("token_name = ?", tokenName)
 	}
-	if startTimestamp != 0 {
-		tx = tx.Where("created_at >= ?", startTimestamp)
+	if lowerBound > 0 {
+		tx = tx.Where("created_at >= ?", lowerBound)
 	}
 	if endTimestamp != 0 {
 		tx = tx.Where("created_at <= ?", endTimestamp)
@@ -1700,31 +1864,17 @@ func SumUsedQuota(userIds []int, logType int, startTimestamp int64, endTimestamp
 	if tx, err = applyExplicitLogTextFilter(tx, "model_name", modelName); err != nil {
 		return stat, err
 	}
-	if rpmTpmQuery, err = applyExplicitLogTextFilter(rpmTpmQuery, "model_name", modelName); err != nil {
-		return stat, err
-	}
 	if channel != 0 {
 		tx = tx.Where("channel_id = ?", channel)
-		rpmTpmQuery = rpmTpmQuery.Where("channel_id = ?", channel)
 	}
 	if group != "" {
 		tx = tx.Where(logGroupCol+" = ?", group)
-		rpmTpmQuery = rpmTpmQuery.Where(logGroupCol+" = ?", group)
 	}
 
 	tx = tx.Where("type IN ?", NetQuotaSumTypes())
-	rpmTpmQuery = rpmTpmQuery.Where("type = ?", LogTypeConsume)
 
-	// 只统计最近60秒的rpm和tpm
-	rpmTpmQuery = rpmTpmQuery.Where("created_at >= ?", time.Now().Add(-60*time.Second).Unix())
-
-	// 执行查询
 	if err := tx.Scan(&stat).Error; err != nil {
 		common.SysError("failed to query log stat: " + err.Error())
-		return stat, errors.New("查询统计数据失败")
-	}
-	if err := rpmTpmQuery.Scan(&stat).Error; err != nil {
-		common.SysError("failed to query rpm/tpm stat: " + err.Error())
 		return stat, errors.New("查询统计数据失败")
 	}
 
@@ -1749,8 +1899,15 @@ func SumUsedQuota(userIds []int, logType int, startTimestamp int64, endTimestamp
 		if startTimestamp != 0 {
 			subQuery = subQuery.Where("created_at >= ?", startTimestamp)
 		}
-		if endTimestamp != 0 {
-			subQuery = subQuery.Where("created_at <= ?", endTimestamp)
+		// 右端对齐到分钟桶：默认视图每次 end=now，精确到秒会让缓存永远命中不了。
+		// 只有默认实时窗口才把右端对齐到分钟桶；显式历史窗口用精确 end，
+		// 否则 end 之后到分钟末之间的行会被算进来。
+		subEnd := endTimestamp
+		if bucketEnd {
+			subEnd = statSubWindowEnd(endTimestamp)
+		}
+		if subEnd != 0 {
+			subQuery = subQuery.Where("created_at <= ?", subEnd)
 		}
 		if subQuery, err = applyExplicitLogTextFilter(subQuery, "model_name", modelName); err != nil {
 			return stat, err
@@ -1764,20 +1921,40 @@ func SumUsedQuota(userIds []int, logType int, startTimestamp int64, endTimestamp
 		subQuery = subQuery.Where("type IN ?", NetQuotaSumTypes()).
 			Where("channel_id IN ?", subIds)
 
-		var subStat struct {
-			SubQuota  int   `gorm:"column:sub_quota"`
-			SubTokens int64 `gorm:"column:sub_tokens"`
-		}
-		if err := subQuery.Scan(&subStat).Error; err != nil {
-			common.SysError("failed to query sub channel stat: " + err.Error())
+		// 这条统计线上平均扫 41 万行、554 次/天，60 秒内同条件的重复调用直接吃缓存；
+		// 同一 key 的并发 miss 用 singleflight 合并，只让一个请求回源。
+		cacheKey := statSubCacheKey(userIds, startTimestamp, subEnd, modelName, username, tokenName, channel, group, subIds)
+		loaded, subErr, _ := statSubGroup.Do(cacheKey, func() (any, error) {
+			var value statSubResult
+			if cacheGetJSON(cacheKey, &value) {
+				return value, nil
+			}
+			if err := subQuery.Scan(&value).Error; err != nil {
+				return nil, err
+			}
+			cacheSetJSON(cacheKey, value)
+			return value, nil
+		})
+		if subErr != nil {
+			common.SysError("failed to query sub channel stat: " + subErr.Error())
 			return stat, errors.New("查询统计数据失败")
 		}
+		subStat, _ := loaded.(statSubResult)
 		stat.SubQuota = subStat.SubQuota
 		stat.SubTokens = subStat.SubTokens
 	}
 
 	return stat, nil
 }
+
+// statSubResult 是 sub 渠道统计的结果，同时也是 60 秒缓存里存的值。
+type statSubResult struct {
+	SubQuota  int   `gorm:"column:sub_quota" json:"sub_quota"`
+	SubTokens int64 `gorm:"column:sub_tokens" json:"sub_tokens"`
+}
+
+// statSubGroup 合并同一条件（同 cache key）的并发回源。
+var statSubGroup singleflight.Group
 
 // AccountQuotaEntry 单个账号在时间窗内的 quota 聚合结果。
 // 只在 SumUsedQuotaByAccountIDs 返回值里使用,给 sub2api ROI 统计做「按账号看当日实际消耗」用。
