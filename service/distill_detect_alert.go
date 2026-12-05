@@ -40,7 +40,7 @@ func NotifyDistillHit(hit *model.DistillDetectHit) error {
 		return nil
 	}
 	s := operation_setting.GetDistillDetectSetting()
-	if s.AlertThrottleSeconds > 0 && !distillAlertTakeThrottle(hit.UserId, s.AlertThrottleSeconds) {
+	if s.AlertThrottleSeconds > 0 && !distillAlertTakeThrottle(hit.TokenId, s.AlertThrottleSeconds) {
 		return nil
 	}
 	text := buildDistillAlertText(hit, s)
@@ -109,7 +109,7 @@ func NotifyDistillHit(hit *model.DistillDetectHit) error {
 	// 每次命中都会立刻重试一次外呼，节流窗口直接被架空。失败留到下一个窗口再试
 	// 才是节流该有的语义。
 	if !sentAdmin && !sentUser && firstErr == nil {
-		distillAlertReleaseThrottle(hit.UserId)
+		distillAlertReleaseThrottle(hit.TokenId)
 	}
 	return firstErr
 }
@@ -285,11 +285,11 @@ var (
 //
 // ⛔ 用 SETNX 而不是「读时间戳再写」：并发命中时后者会让多条同时判为「可以发」。
 // Redis 不可用时退化为进程内记录，多实例下各发一条，仍好过完全刷屏。
-func distillAlertTakeThrottle(userID, windowSeconds int) bool {
-	if userID <= 0 {
+func distillAlertTakeThrottle(tokenID, windowSeconds int) bool {
+	if tokenID <= 0 {
 		return false
 	}
-	key := fmt.Sprintf("%s{user:%d}", distillAlertThrottleKeyPrefix, userID)
+	key := fmt.Sprintf("%s{token:%d}", distillAlertThrottleKeyPrefix, tokenID)
 	if common.RedisEnabled && common.RDB != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), distillRedisTimeoutMs*time.Millisecond)
 		defer cancel()
@@ -297,15 +297,15 @@ func distillAlertTakeThrottle(userID, windowSeconds int) bool {
 		if err == nil {
 			return ok
 		}
-		common.SysLog(fmt.Sprintf("distill_detect: alert throttle setnx failed user=%d err=%v, falling back to memory", userID, err))
+		common.SysLog(fmt.Sprintf("distill_detect: alert throttle setnx failed token=%d err=%v, falling back to memory", tokenID, err))
 	}
 	distillAlertThrottleMu.Lock()
 	defer distillAlertThrottleMu.Unlock()
 	now := time.Now()
-	if until, ok := distillAlertThrottle[userID]; ok && now.Before(until) {
+	if until, ok := distillAlertThrottle[tokenID]; ok && now.Before(until) {
 		return false
 	}
-	distillAlertThrottle[userID] = now.Add(time.Duration(windowSeconds) * time.Second)
+	distillAlertThrottle[tokenID] = now.Add(time.Duration(windowSeconds) * time.Second)
 	return true
 }
 
@@ -333,20 +333,20 @@ func distillAlertClearThrottle(userID int) int {
 // 只在「本次压根没尝试发送」时调用（通道全关 / token、webhook 未配置），避免白占
 // 名额、抑制后续真正可发的命中。发送失败**不释放** —— 失败应当留到下一个窗口再试，
 // 否则通道配错会把节流彻底架空。
-func distillAlertReleaseThrottle(userID int) {
-	if userID <= 0 {
+func distillAlertReleaseThrottle(tokenID int) {
+	if tokenID <= 0 {
 		return
 	}
-	key := fmt.Sprintf("%s{user:%d}", distillAlertThrottleKeyPrefix, userID)
+	key := fmt.Sprintf("%s{token:%d}", distillAlertThrottleKeyPrefix, tokenID)
 	if common.RedisEnabled && common.RDB != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), distillRedisTimeoutMs*time.Millisecond)
 		defer cancel()
 		if err := common.RDB.Del(ctx, key).Err(); err != nil {
-			common.SysLog(fmt.Sprintf("distill_detect: alert throttle release failed user=%d err=%v", userID, err))
+			common.SysLog(fmt.Sprintf("distill_detect: alert throttle release failed token=%d err=%v", tokenID, err))
 		}
 	}
 	distillAlertThrottleMu.Lock()
-	delete(distillAlertThrottle, userID)
+	delete(distillAlertThrottle, tokenID)
 	distillAlertThrottleMu.Unlock()
 }
 
@@ -473,6 +473,13 @@ func buildDistillAlertText(hit *model.DistillDetectHit, s *operation_setting.Dis
 	var b strings.Builder
 	b.WriteString("【蒸馏检测】命中\n")
 	fmt.Fprintf(&b, "用户：%s\n", who)
+	if hit.TokenId > 0 {
+		tokenWho := fmt.Sprintf("#%d", hit.TokenId)
+		if hit.TokenName != "" {
+			tokenWho = fmt.Sprintf("%s(#%d)", hit.TokenName, hit.TokenId)
+		}
+		fmt.Fprintf(&b, "令牌：%s\n", tokenWho)
+	}
 	fmt.Fprintf(&b, "请求编号：%s\n", hit.RequestId)
 	fmt.Fprintf(&b, "分数：%.2f（阈值 %.2f）\n", hit.Score, s.Threshold)
 	if hit.Model != "" {

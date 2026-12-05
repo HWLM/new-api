@@ -132,12 +132,12 @@ func IsDistillNotifyEffectiveForUser(userID int) bool {
 // ⛔ 用「每分钟一个固定 key + 60s TTL」而不是滑窗：门槛问的是「这一分钟他是不是
 // 在猛刷」，滑窗会把上一分钟的尾巴算进来，让刚开闸的用户立刻被判。键里带分钟
 // 号，所以计数天然按自然分钟切分；TTL 只负责回收。
-func DistillRPM(userID int) int {
-	if userID <= 0 {
+func DistillRPM(tokenID int) int {
+	if tokenID <= 0 {
 		return 0
 	}
 	now := time.Now()
-	key := fmt.Sprintf("%s%d:%d", distillRPMKeyPrefix, userID, now.Unix()/60)
+	key := fmt.Sprintf("%s%d:%d", distillRPMKeyPrefix, tokenID, now.Unix()/60)
 	if common.RedisEnabled && common.RDB != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), distillRedisTimeoutMs*time.Millisecond)
 		defer cancel()
@@ -148,9 +148,9 @@ func DistillRPM(userID int) int {
 			}
 			return int(n)
 		}
-		common.SysLog(fmt.Sprintf("distill_detect: rpm incr failed user=%d err=%v, falling back to memory", userID, err))
+		common.SysLog(fmt.Sprintf("distill_detect: rpm incr failed token=%d err=%v, falling back to memory", tokenID, err))
 	}
-	return distillMemoryRPM.bump(userID, now.Unix()/60)
+	return distillMemoryRPM.bump(tokenID, now.Unix()/60)
 }
 
 // distillTakeBucket 抢占该用户在当前判定窗口的「首条」名额。
@@ -163,8 +163,8 @@ func DistillRPM(userID int) int {
 //
 // 桶键带桶序号，所以窗口是「自然对齐」的：同一条 30 秒里只有一个请求能抢到。
 // TTL 跟间隔走，避免桶键常驻。
-func distillTakeBucket(userID, intervalSeconds int) bool {
-	if userID <= 0 {
+func distillTakeBucket(tokenID, intervalSeconds int) bool {
+	if tokenID <= 0 {
 		return false
 	}
 	if intervalSeconds <= 0 {
@@ -172,7 +172,7 @@ func distillTakeBucket(userID, intervalSeconds int) bool {
 	}
 	now := time.Now()
 	slot := now.Unix() / int64(intervalSeconds)
-	key := fmt.Sprintf("%s%d:%d", distillBucketKeyPrefix, userID, slot)
+	key := fmt.Sprintf("%s%d:%d", distillBucketKeyPrefix, tokenID, slot)
 	// TTL 至少留一个完整窗口，再放一点余量给时钟抖动。
 	ttl := time.Duration(intervalSeconds) * time.Second
 	ttl += ttl / 2
@@ -184,9 +184,9 @@ func distillTakeBucket(userID, intervalSeconds int) bool {
 		if err == nil {
 			return ok
 		}
-		common.SysLog(fmt.Sprintf("distill_detect: bucket setnx failed user=%d err=%v, falling back to memory", userID, err))
+		common.SysLog(fmt.Sprintf("distill_detect: bucket setnx failed token=%d err=%v, falling back to memory", tokenID, err))
 	}
-	return distillMemoryRPM.takeBucket(userID, slot)
+	return distillMemoryRPM.takeBucket(tokenID, slot)
 }
 
 // distillRecordConfirmedHit 把一个命中记进确认窗口，返回窗口内累计命中数。
@@ -194,8 +194,8 @@ func distillTakeBucket(userID, intervalSeconds int) bool {
 // ⛔ 滑动计数、不清零：用 ZSET（score=毫秒时间戳，member=唯一命中 id），每次
 // 先剔掉窗口外的成员再计数。固定窗口在单次命中率掉到 0.5 以下时会漏掉一大半
 // 真阳性 —— 因为窗口一翻转就从头开始数。
-func distillRecordConfirmedHit(userID, windowSeconds int) int {
-	if userID <= 0 {
+func distillRecordConfirmedHit(tokenID, windowSeconds int) int {
+	if tokenID <= 0 {
 		return 0
 	}
 	if windowSeconds <= 0 {
@@ -205,7 +205,7 @@ func distillRecordConfirmedHit(userID, windowSeconds int) int {
 	cutoff := now.Add(-time.Duration(windowSeconds) * time.Second).UnixMilli()
 	member := fmt.Sprintf("%d-%d", now.UnixNano(), now.UnixMicro()%1000)
 
-	key := fmt.Sprintf("%s{user:%d}", distillConfirmKeyPrefix, userID)
+	key := fmt.Sprintf("%s{token:%d}", distillConfirmKeyPrefix, tokenID)
 	if common.RedisEnabled && common.RDB != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), distillRedisTimeoutMs*time.Millisecond)
 		defer cancel()
@@ -220,18 +220,18 @@ func distillRecordConfirmedHit(userID, windowSeconds int) int {
 				return int(n)
 			}
 		}
-		common.SysLog(fmt.Sprintf("distill_detect: confirm zset failed user=%d err=%v, falling back to memory", userID, err))
+		common.SysLog(fmt.Sprintf("distill_detect: confirm zset failed token=%d err=%v, falling back to memory", tokenID, err))
 	}
-	return distillMemoryRPM.recordConfirm(userID, now, windowSeconds)
+	return distillMemoryRPM.recordConfirm(tokenID, now, windowSeconds)
 }
 
-// IsUserDistillDemoted 查询该用户是否处于蒸馏降级态（观察模式下恒为 false，
+// IsTokenDistillDemoted 查询该令牌是否处于蒸馏降级态（观察模式下恒为 false，
 // 因为观察模式不写降级标记）。
-func IsUserDistillDemoted(ctx context.Context, userID int) bool {
-	if userID <= 0 {
+func IsTokenDistillDemoted(ctx context.Context, tokenID int) bool {
+	if tokenID <= 0 {
 		return false
 	}
-	key := fmt.Sprintf("%s{user:%d}", distillDemoteKeyPre, userID)
+	key := fmt.Sprintf("%s{token:%d}", distillDemoteKeyPre, tokenID)
 	if common.RedisEnabled && common.RDB != nil {
 		callCtx, cancel := context.WithTimeout(ctx, distillRedisTimeoutMs*time.Millisecond)
 		defer cancel()
@@ -240,14 +240,14 @@ func IsUserDistillDemoted(ctx context.Context, userID int) bool {
 			return n > 0
 		}
 	}
-	return distillMemoryRPM.demoted(userID)
+	return distillMemoryRPM.demoted(tokenID)
 }
 
-func markDistillDemoted(ctx context.Context, userID int, seconds int) {
+func markDistillDemoted(ctx context.Context, tokenID int, seconds int) {
 	if seconds <= 0 {
 		seconds = 3600
 	}
-	key := fmt.Sprintf("%s{user:%d}", distillDemoteKeyPre, userID)
+	key := fmt.Sprintf("%s{token:%d}", distillDemoteKeyPre, tokenID)
 	if common.RedisEnabled && common.RDB != nil {
 		callCtx, cancel := context.WithTimeout(ctx, distillRedisTimeoutMs*time.Millisecond)
 		defer cancel()
@@ -255,13 +255,13 @@ func markDistillDemoted(ctx context.Context, userID int, seconds int) {
 			return
 		}
 	}
-	distillMemoryRPM.markDemoted(userID, time.Now().Add(time.Duration(seconds)*time.Second))
+	distillMemoryRPM.markDemoted(tokenID, time.Now().Add(time.Duration(seconds)*time.Second))
 }
 
 // distillDedupKey 拼一份正文档的去重键。
-func distillDedupKey(userID int, doc string) string {
+func distillDedupKey(tokenID int, doc string) string {
 	sum := sha256.Sum256([]byte(doc))
-	return fmt.Sprintf("%s{user:%d}:%s", distillDedupKeyPrefix, userID, hex.EncodeToString(sum[:12]))
+	return fmt.Sprintf("%s{token:%d}:%s", distillDedupKeyPrefix, tokenID, hex.EncodeToString(sum[:12]))
 }
 
 // distillDedupVerdict 是去重窗口里缓存的那次判定结果（规格 §19）。
@@ -282,8 +282,8 @@ type distillDedupVerdict struct {
 // 返回 seen=true 表示窗口内判过；prior 为 nil 表示**判过但结果不可用**
 // （升级前写的老值 "1"、或者解析失败）—— 那种情况按老行为静默跳过，
 // 只影响升级那一刻还在窗口里的正文（最长 DedupSeconds）。
-func distillDedupLookup(userID int, doc string) (prior *distillDedupVerdict, seen bool) {
-	key := distillDedupKey(userID, doc)
+func distillDedupLookup(tokenID int, doc string) (prior *distillDedupVerdict, seen bool) {
+	key := distillDedupKey(tokenID, doc)
 	raw := ""
 	if common.RedisEnabled && common.RDB != nil {
 		ctx, cancel := context.WithTimeout(context.Background(), distillRedisTimeoutMs*time.Millisecond)
@@ -311,11 +311,11 @@ func distillDedupLookup(userID int, doc string) (prior *distillDedupVerdict, see
 //
 // ⛔ 只在 JudgeDistill 返回了真实分值之后调用（命中与未命中都算判定成功）；
 // Skipped 非空意味着压根没判成，绝不能写。
-func distillDedupMark(userID int, doc string, ttlSeconds int, verdict DistillVerdict) {
+func distillDedupMark(tokenID int, doc string, ttlSeconds int, verdict DistillVerdict) {
 	if ttlSeconds <= 0 {
 		return
 	}
-	key := distillDedupKey(userID, doc)
+	key := distillDedupKey(tokenID, doc)
 	record := distillDedupVerdict{
 		Hit:             verdict.Hit,
 		Score:           verdict.Score,
@@ -889,19 +889,27 @@ func distillTokenName(tokenID int) string {
 	return name
 }
 
-// EvaluateDistill 是无令牌维度的入口（tokenID=0），供测试与不区分令牌的调用方
-// 使用；生产链路走 EvaluateDistillToken。
+// EvaluateDistill 是无令牌维度的入口（key=userID、tokenID=0），供测试与不区分
+// 令牌的调用方使用；生产链路走 EvaluateDistillToken。⛔ 仅测试用：Redis 键仍按
+// userID（旧行为），生产不会走这里。
 func EvaluateDistill(userID int, requestID, modelName string, channelID int, body []byte) *model.DistillDetectHit {
-	return EvaluateDistillToken(userID, 0, requestID, modelName, channelID, body)
+	return evaluateDistill(userID, userID, 0, requestID, modelName, channelID, body)
 }
 
-// EvaluateDistillToken 是请求路径上的入口（带令牌维度）：决定要不要判、判、
-// 然后记账。
+// EvaluateDistillToken 是生产入口（带令牌维度）：判定/计数/确认/降级/去重全按
+// tokenID，userID 只用于落库。返回命中信息（未命中返回 nil）。观察模式下不写
+// 降级标记。
+func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, channelID int, body []byte) *model.DistillDetectHit {
+	return evaluateDistill(userID, tokenID, tokenID, requestID, modelName, channelID, body)
+}
+
+// evaluateDistill 是共享核心：`key` 是所有 Redis/内存兜底键用的身份（旧包装=
+// userID，令牌链路=tokenID），tokenID 用于落库与令牌名快照，userID 用于落库。
 //
 // 返回命中信息（未命中返回 nil）。**观察模式下不写降级标记**，因此不会影响路由。
 // 所有耗时的部分（判定、落库、告警）都在调用方的 goroutine 里跑，这里只做
 // 廉价的判断。
-func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, channelID int, body []byte) *model.DistillDetectHit {
+func evaluateDistill(userID, key, tokenID int, requestID, modelName string, channelID int, body []byte) *model.DistillDetectHit {
 	if userID <= 0 {
 		return nil
 	}
@@ -912,11 +920,11 @@ func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, chan
 	ctx := context.Background()
 
 	// 已经在一轮降级里的用户不再判：一轮只花一次 Jev。
-	if IsUserDistillDemoted(ctx, userID) {
+	if IsTokenDistillDemoted(ctx, key) {
 		return nil
 	}
 
-	rpm := DistillRPM(userID)
+	rpm := DistillRPM(key)
 	if s.ActivateRPM > 0 && rpm < s.ActivateRPM {
 		return nil
 	}
@@ -924,7 +932,7 @@ func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, chan
 	//
 	// ⛔ 去重不影响上面两步（规格 §19）：每分钟请求量该累加照样累加，
 	// 否则「反复发同一段蒸馏正文」的用户永远到不了激活阈值。
-	if !distillTakeBucket(userID, s.JudgeIntervalSeconds) {
+	if !distillTakeBucket(key, s.JudgeIntervalSeconds) {
 		return nil
 	}
 
@@ -938,7 +946,7 @@ func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, chan
 	//   - 窗口内上次**命中** → 不调 Jev，复用当时的分数与逐题快照，照记一次确认命中。
 	// 否则同一段正文重发多少次都只算一次，4 次确认永远凑不齐 —— 而蒸馏用户
 	// 恰恰最常反复发同一段 prompt。
-	prior, seen := distillDedupLookup(userID, doc)
+	prior, seen := distillDedupLookup(key, doc)
 	verdict, reused, skip := distillResolveVerdict(prior, seen, func() DistillVerdict {
 		// ⛔ 只有走到这里才是**真实调用** Jev；去重命中的复用不会进闭包，
 		// 因此调用流水天然不会记「没调 Jev」的行。
@@ -963,14 +971,14 @@ func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, chan
 		// 逐题快照（规格 §18）：题名与 hit 在这里定死，后面改名/改阈值都不影响
 		// 这条历史记录的解释。快照同时进缓存，复用时原样搬走（§19）。
 		verdict.QuestionResults = BuildDistillQuestionResults(verdict.Categories, s.EnabledDistillQuestions(), s.Threshold)
-		distillDedupMark(userID, doc, s.DedupSeconds, verdict)
+		distillDedupMark(key, doc, s.DedupSeconds, verdict)
 	}
 	if !verdict.Hit {
 		return nil
 	}
 
 	// 命中不等于确认：先记进滑动窗口，累计到 ConfirmHits 次才真正降级。
-	confirmed := distillRecordConfirmedHit(userID, s.ConfirmWindowSeconds)
+	confirmed := distillRecordConfirmedHit(key, s.ConfirmWindowSeconds)
 	threshold := s.ConfirmHits
 	if threshold <= 0 {
 		threshold = 1
@@ -996,7 +1004,7 @@ func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, chan
 	if !s.ObserveOnly && confirmed >= threshold {
 		deadline := time.Now().Add(time.Duration(s.DemoteSeconds) * time.Second)
 		hit.DemoteUntil = &deadline
-		markDistillDemoted(ctx, userID, s.DemoteSeconds)
+		markDistillDemoted(ctx, key, s.DemoteSeconds)
 	}
 	return hit
 }

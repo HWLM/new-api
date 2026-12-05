@@ -153,7 +153,7 @@ func runDistillDetection(c *gin.Context, channel *model.Channel, modelName strin
 	// ── 重导模式 ────────────────────────────────────────────────
 	// 已在降级态：不再判定（一轮只花一次 Jev），直接标记本次请求走兜底。
 	// 这一步不需要正文，正文读失败也不该让已确认的用户逃掉。
-	if service.IsUserDistillDemoted(c.Request.Context(), userID) {
+	if service.IsTokenDistillDemoted(c.Request.Context(), tokenID) {
 		common.SetContextKey(c, constant.ContextKeyDistillDemoted, true)
 		return nil
 	}
