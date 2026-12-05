@@ -90,3 +90,37 @@ func TestDistillHitQuestionResultsIsNeverNil(t *testing.T) {
 		t.Fatalf("question_results must serialize as [], got %s", raw)
 	}
 }
+
+// 视图层：token_id / token_name 必须出现在命中记录响应里；老行 token_id=0 也照常
+// 输出这两个键（token_name 无 omitempty，空值也输出）。
+func TestDistillHitViewsSerializeTokenFields(t *testing.T) {
+	admin, err := json.Marshal(DistillHitView{Id: 1, TokenId: 7, TokenName: "my-token"})
+	if err != nil {
+		t.Fatalf("marshal admin view: %v", err)
+	}
+	for _, wanted := range []string{`"token_id":7`, `"token_name":"my-token"`} {
+		if !strings.Contains(string(admin), wanted) {
+			t.Fatalf("admin view must contain %s: %s", wanted, admin)
+		}
+	}
+
+	user, err := json.Marshal(DistillHitUserView{Id: 1, TokenId: 7, TokenName: "my-token"})
+	if err != nil {
+		t.Fatalf("marshal user view: %v", err)
+	}
+	for _, wanted := range []string{`"token_id":7`, `"token_name":"my-token"`} {
+		if !strings.Contains(string(user), wanted) {
+			t.Fatalf("user view must contain %s: %s", wanted, user)
+		}
+	}
+
+	legacy, err := json.Marshal(DistillHitView{Id: 2})
+	if err != nil {
+		t.Fatalf("marshal legacy view: %v", err)
+	}
+	for _, wanted := range []string{`"token_id":0`, `"token_name":""`} {
+		if !strings.Contains(string(legacy), wanted) {
+			t.Fatalf("legacy view must output %s: %s", wanted, legacy)
+		}
+	}
+}

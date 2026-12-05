@@ -234,6 +234,19 @@ func TestJevCallsFillUsernamesInOneBatch(t *testing.T) {
 	}
 }
 
+// 视图层：token_id / token_name 必须出现在 Jev 调用记录响应里；老行 token_id=0
+// 也照常输出（token_name 是 omitempty，空时省略）。
+func TestJevCallViewSerializesTokenFields(t *testing.T) {
+	raw, err := json.Marshal(DistillJevCallView{Id: 1, TokenId: 7, TokenName: "my-token"})
+	require.NoError(t, err)
+	assert.Contains(t, string(raw), `"token_id":7`)
+	assert.Contains(t, string(raw), `"token_name":"my-token"`)
+
+	legacy, err := json.Marshal(DistillJevCallView{Id: 2})
+	require.NoError(t, err)
+	assert.Contains(t, string(legacy), `"token_id":0`)
+}
+
 // 设置页回显的保留天数与清理时实际生效的值一致：改版前存过的 1 天显示为 2，
 // 负数显示为 0（永久保留）。否则设置页表单校验不通过，整页其它设置都无法保存。
 func TestDistillSettingShowsEffectiveRetentionDays(t *testing.T) {
