@@ -124,6 +124,10 @@ export type DistillHit = {
   id: number
   user_id: number
   username: string
+  /** 命中请求所用令牌（API key）的 id；0 = 老数据。 */
+  token_id: number
+  /** 令牌名快照（写入时定死）；老记录为空。 */
+  token_name: string
   request_id: string
   model: string
   channel_id: number
@@ -249,6 +253,10 @@ export type DistillJevCall = {
   /** 被检测的用户 */
   user_id: number
   username?: string
+  /** 被检测请求所用令牌（API key）的 id；0 = 老数据。 */
+  token_id: number
+  /** 令牌名（实时反查）；查不到为空。 */
+  token_name?: string
   request_id: string
   model: string
   channel_id: number

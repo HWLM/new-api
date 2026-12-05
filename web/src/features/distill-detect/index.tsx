@@ -262,6 +262,7 @@ export function DistillHits() {
                     <TableHead className='w-8' />
                     <TableHead>{t('Time')}</TableHead>
                     {isAdmin ? <TableHead>{t('User')}</TableHead> : null}
+                    {isAdmin ? <TableHead>{t('Token')}</TableHead> : null}
                     <TableHead>{t('Request ID')}</TableHead>
                     <TableHead>{t('Model')}</TableHead>
                     <TableHead className='text-right'>{t('Score')}</TableHead>
@@ -331,7 +332,7 @@ function HitRow(props: {
   const [open, setOpen] = useState(false)
   const results = resolveQuestionResults(hit, props.questions)
   const hitResults = results.filter((r) => r.hit)
-  const columnCount = props.isAdmin ? 10 : 7
+  const columnCount = props.isAdmin ? 11 : 7
 
   const copyRequestId = async () => {
     if (await copyToClipboard(hit.request_id)) {
@@ -369,6 +370,22 @@ function HitRow(props: {
             <span className='text-muted-foreground ml-1 text-xs'>
               #{hit.user_id}
             </span>
+          </TableCell>
+        ) : null}
+        {props.isAdmin ? (
+          <TableCell className='whitespace-nowrap'>
+            {hit.token_id > 0 ? (
+              <>
+                {hit.token_name || `#${hit.token_id}`}
+                {hit.token_name ? (
+                  <span className='text-muted-foreground ml-1 text-xs'>
+                    #{hit.token_id}
+                  </span>
+                ) : null}
+              </>
+            ) : (
+              '-'
+            )}
           </TableCell>
         ) : null}
         <TableCell>

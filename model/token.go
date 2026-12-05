@@ -536,6 +536,30 @@ func GetTokenKeysByIds(ids []int, userId int) ([]Token, error) {
 	return tokens, err
 }
 
+// GetTokenNamesByIds 批量拿 token name。被删除的令牌拿不到（返回 ""）。
+// 列表每页最多 200 行，逐行查令牌会变成最多 200 次查询；这里合成一次 IN 查询。
+func GetTokenNamesByIds(tokenIds []int) (map[int]string, error) {
+	result := make(map[int]string, len(tokenIds))
+	if len(tokenIds) == 0 {
+		return result, nil
+	}
+	type row struct {
+		Id   int
+		Name string
+	}
+	var rows []row
+	if err := DB.Model(&Token{}).
+		Select("id, name").
+		Where("id IN ?", tokenIds).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		result[r.Id] = r.Name
+	}
+	return result, nil
+}
+
 func tokenDayWindowRange(now time.Time) (int64, int64) {
 	loc := now.Location()
 	start := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc)
