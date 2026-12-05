@@ -115,6 +115,7 @@ func runDistillDetection(c *gin.Context, channel *model.Channel, modelName strin
 	if userID <= 0 {
 		return nil
 	}
+	tokenID := c.GetInt("token_id")
 	// 用户三态（豁免 / 跟随全局 / 强制启用）在这里判，而不是在中间件里：
 	// 中间件在每个 relay 请求上都会跑，那次用户缓存读取放那儿不划算；
 	// 而这里只在「渠道命中白名单」之后才走到，频率低一个数量级。
@@ -136,7 +137,7 @@ func runDistillDetection(c *gin.Context, channel *model.Channel, modelName strin
 		// 后台 goroutine 不能再回读它。
 		channelID := channel.Id
 		gopool.Go(func() {
-			hit := service.EvaluateDistill(userID, requestID, modelName, channelID, body)
+			hit := service.EvaluateDistillToken(userID, tokenID, requestID, modelName, channelID, body)
 			if hit == nil {
 				return
 			}
@@ -164,7 +165,7 @@ func runDistillDetection(c *gin.Context, channel *model.Channel, modelName strin
 	if modelName == "" {
 		modelName = distillModelNameFromBody(body)
 	}
-	hit := service.EvaluateDistill(userID, requestID, modelName, channel.Id, body)
+	hit := service.EvaluateDistillToken(userID, tokenID, requestID, modelName, channel.Id, body)
 	if hit == nil {
 		return nil
 	}

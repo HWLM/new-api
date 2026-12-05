@@ -35,7 +35,7 @@ func setupJevCallTestDB(t *testing.T) *gorm.DB {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.DistillJevCall{}, &model.DistillDetectHit{}, &model.Option{}))
+	require.NoError(t, db.AutoMigrate(&model.DistillJevCall{}, &model.DistillDetectHit{}, &model.Option{}, &model.Token{}))
 	model.DB = db
 	// 清理结果、告警日期会写 options；用一份独立的内存 OptionMap，测试结束还原。
 	common.OptionMapRWMutex.Lock()
@@ -459,4 +459,31 @@ func TestJudgeDistillRecordsCostOnParseError(t *testing.T) {
 	assert.Equal(t, "parse_error", rows[0].Outcome)
 	require.NotNil(t, rows[0].CostUsd)
 	assert.InDelta(t, 100*0.042/1_000_000, *rows[0].CostUsd, 1e-15)
+}
+
+// 令牌维度：命中记录带 token_id + token_name 快照，Jev 调用记录带 token_id。
+// token_name 在写入时定死（这里用真实存在的 Token 名），令牌名后来改/删不影响历史。
+func TestEvaluateDistillRecordsTokenIdAndName(t *testing.T) {
+	db := setupJevCallTestDB(t)
+	srv, _ := newDistillStubJev(t, 0.85)
+	withDistillTestContext(t, srv.URL, nil)
+
+	const uid = 4111
+	const tokenID = 777
+	require.NoError(t, db.Create(&model.Token{
+		Id:     tokenID,
+		UserId: uid,
+		Key:    "ptx_distill_snapshot_key",
+		Name:   "distill-snapshot-token",
+	}).Error)
+
+	body := []byte(`{"model":"m","messages":[{"role":"user","content":"批量生成蒸馏语料"}]}`)
+	hit := EvaluateDistillToken(uid, tokenID, "req-jev-token", "m", 11, body)
+	require.NotNil(t, hit)
+	require.Equal(t, tokenID, hit.TokenId, "the hit must carry the token id")
+	require.Equal(t, "distill-snapshot-token", hit.TokenName, "the hit must snapshot the token name")
+
+	rows := listJevCalls(t, db)
+	require.Len(t, rows, 1)
+	require.Equal(t, tokenID, rows[0].TokenId, "the jev call must record the token id")
 }

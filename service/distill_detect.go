@@ -465,7 +465,9 @@ func distillDecisionURL(base string) string {
 // 只用于调用流水（distill_jev_calls）：判定函数本身不需要这些字段，
 // 但它们是从请求上下文一路带到判定点的、最便宜的一次传递。
 type JevCallMeta struct {
-	UserID    int
+	UserID int
+	// TokenID 被检测请求所用令牌（API key）的 id；0 = 无令牌维度。
+	TokenID   int
 	RequestID string
 	Model     string
 	ChannelID int
@@ -567,6 +569,7 @@ func recordJevCall(meta JevCallMeta, outcome string, httpStatus int, score *floa
 	}
 	row := &model.DistillJevCall{
 		UserId:     meta.UserID,
+		TokenId:    meta.TokenID,
 		RequestId:  meta.RequestID,
 		Model:      meta.Model,
 		ChannelId:  meta.ChannelID,
@@ -872,12 +875,33 @@ func parseDistillCategoryScores(categories string) (map[string]float64, bool) {
 	return scores, true
 }
 
-// EvaluateDistill 是请求路径上的入口：决定要不要判、判、然后记账。
+// distillTokenName 取令牌名快照（写入命中记录用）。令牌已删 / 查询失败返回空串，
+// 命中记录仍照写、只是令牌名列留空。⛔ 只 Select name，不把 Token.Key（明文凭证）
+// 捞进内存。
+func distillTokenName(tokenID int) string {
+	if tokenID <= 0 || model.DB == nil {
+		return ""
+	}
+	var name string
+	if err := model.DB.Model(&model.Token{}).Where("id = ?", tokenID).Select("name").Scan(&name).Error; err != nil {
+		return ""
+	}
+	return name
+}
+
+// EvaluateDistill 是无令牌维度的入口（tokenID=0），供测试与不区分令牌的调用方
+// 使用；生产链路走 EvaluateDistillToken。
+func EvaluateDistill(userID int, requestID, modelName string, channelID int, body []byte) *model.DistillDetectHit {
+	return EvaluateDistillToken(userID, 0, requestID, modelName, channelID, body)
+}
+
+// EvaluateDistillToken 是请求路径上的入口（带令牌维度）：决定要不要判、判、
+// 然后记账。
 //
 // 返回命中信息（未命中返回 nil）。**观察模式下不写降级标记**，因此不会影响路由。
 // 所有耗时的部分（判定、落库、告警）都在调用方的 goroutine 里跑，这里只做
 // 廉价的判断。
-func EvaluateDistill(userID int, requestID, modelName string, channelID int, body []byte) *model.DistillDetectHit {
+func EvaluateDistillToken(userID, tokenID int, requestID, modelName string, channelID int, body []byte) *model.DistillDetectHit {
 	if userID <= 0 {
 		return nil
 	}
@@ -920,6 +944,7 @@ func EvaluateDistill(userID int, requestID, modelName string, channelID int, bod
 		// 因此调用流水天然不会记「没调 Jev」的行。
 		return JudgeDistill(ctx, doc, JevCallMeta{
 			UserID:    userID,
+			TokenID:   tokenID,
 			RequestID: requestID,
 			Model:     modelName,
 			ChannelID: channelID,
@@ -953,6 +978,8 @@ func EvaluateDistill(userID int, requestID, modelName string, channelID int, bod
 
 	hit := &model.DistillDetectHit{
 		UserId:     userID,
+		TokenId:    tokenID,
+		TokenName:  distillTokenName(tokenID),
 		RequestId:  requestID,
 		Model:      modelName,
 		Score:      verdict.Score,
