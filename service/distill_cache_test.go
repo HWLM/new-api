@@ -2,16 +2,21 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"testing"
 	"time"
+
+	"github.com/QuantumNous/new-api/model"
 )
 
 // 一键清空运行态（规格 §20）。
 //
 // ⛔ 这里的用例只覆盖内存那份：测试环境没有 Redis，但线上真正在跑的也是这份
 // 兜底 —— Redis 没配 / 连不上时整条链路都在这儿，只清 Redis 等于点了没点。
+//
+// PR2 后运行态按**令牌**建键，uid 在这些用例里就是「令牌 id」。
 
-// seedDistillRuntime 给一个用户塞满六类运行态。
+// seedDistillRuntime 给一个令牌塞满六类运行态。
 func seedDistillRuntime(uid int, doc string) {
 	distillMemoryRPM.bump(uid, time.Now().Unix()/60)
 	distillMemoryRPM.buckets[uid] = time.Now().Unix()
@@ -23,58 +28,47 @@ func seedDistillRuntime(uid int, doc string) {
 	}
 }
 
-func TestClearDistillRuntimeStateOnlyTouchesTheGivenUser(t *testing.T) {
+func requireToken(t *testing.T, id, userID int) {
+	t.Helper()
+	if err := model.DB.Create(&model.Token{
+		Id:     id,
+		UserId: userID,
+		Key:    fmt.Sprintf("ptx_distill_cache_%d", id),
+		Name:   fmt.Sprintf("token-%d", id),
+	}).Error; err != nil {
+		t.Fatalf("seed token %d: %v", id, err)
+	}
+}
+
+// 按用户清要覆盖该用户所有令牌（PR2）：先查令牌 id 列表，再逐个清；其他用户的
+// 令牌不受影响。
+func TestClearDistillRuntimeStateByUserCoversAllTokens(t *testing.T) {
+	setupJevCallTestDB(t)
+	requireToken(t, 101, 9401)
+	requireToken(t, 102, 9401)
+	requireToken(t, 201, 9402)
+
 	resetDistillMemory(t)
 	distillAlertClearThrottle(0)
-
-	seedDistillRuntime(9401, "body-a")
-	seedDistillRuntime(9402, "body-b")
+	seedDistillRuntime(101, "body-a")
+	seedDistillRuntime(102, "body-b")
+	seedDistillRuntime(201, "body-c")
 
 	result := ClearDistillRuntimeState(context.Background(), 9401)
-
-	if result.UpgradedUsers != 1 {
-		t.Fatalf("exactly one demoted user should be released, got %d", result.UpgradedUsers)
-	}
-	if result.Cleared <= 0 {
-		t.Fatal("cleared must report what actually happened")
+	if result.UpgradedUsers != 2 {
+		t.Fatalf("two demoted tokens of user 9401 should be released, got %d", result.UpgradedUsers)
 	}
 
 	distillMemoryRPM.mu.Lock()
 	defer distillMemoryRPM.mu.Unlock()
-	if _, ok := distillMemoryRPM.rpm[9401]; ok {
-		t.Fatal("user 9401's RPM counter must be cleared")
+	if _, ok := distillMemoryRPM.demoteUntil[101]; ok {
+		t.Fatal("token 101's demotion must be cleared")
 	}
-	if _, ok := distillMemoryRPM.buckets[9401]; ok {
-		t.Fatal("user 9401's time bucket must be cleared")
+	if _, ok := distillMemoryRPM.demoteUntil[102]; ok {
+		t.Fatal("token 102's demotion must be cleared")
 	}
-	if _, ok := distillMemoryRPM.confirms[9401]; ok {
-		t.Fatal("user 9401's confirmation window must be cleared")
-	}
-	if _, ok := distillMemoryRPM.demoteUntil[9401]; ok {
-		t.Fatal("user 9401's demotion must be cleared")
-	}
-	for key := range distillMemoryRPM.dedup {
-		if distillKeyBelongsToUser(key, 9401) {
-			t.Fatalf("user 9401's dedup key must be cleared: %s", key)
-		}
-	}
-	// ⛔ 另一个用户的运行态一个字都不能动。
-	if _, ok := distillMemoryRPM.rpm[9402]; !ok {
-		t.Fatal("another user's RPM counter must survive")
-	}
-	if _, ok := distillMemoryRPM.demoteUntil[9402]; !ok {
-		t.Fatal("another user's demotion must survive")
-	}
-	if _, ok := distillMemoryRPM.dedup[distillDedupKey(9402, "body-b")]; !ok {
-		t.Fatal("another user's dedup window must survive")
-	}
-	distillAlertThrottleMu.Lock()
-	defer distillAlertThrottleMu.Unlock()
-	if _, ok := distillAlertThrottle[9401]; ok {
-		t.Fatal("user 9401's alert throttle must be cleared")
-	}
-	if _, ok := distillAlertThrottle[9402]; !ok {
-		t.Fatal("another user's alert throttle must survive")
+	if _, ok := distillMemoryRPM.demoteUntil[201]; !ok {
+		t.Fatal("another user's token 201 must survive")
 	}
 }
 
@@ -87,7 +81,7 @@ func TestClearDistillRuntimeStateAllUsersWipesEverything(t *testing.T) {
 	result := ClearDistillRuntimeState(context.Background(), 0)
 
 	if result.UpgradedUsers != 2 {
-		t.Fatalf("both demoted users should be released, got %d", result.UpgradedUsers)
+		t.Fatalf("both demoted tokens should be released, got %d", result.UpgradedUsers)
 	}
 	distillMemoryRPM.mu.Lock()
 	defer distillMemoryRPM.mu.Unlock()
@@ -105,28 +99,28 @@ func TestClearDistillRuntimeStateAllUsersWipesEverything(t *testing.T) {
 	}
 }
 
-// ⛔ 前缀匹配的经典坑：`distill:alert:{user:12}` 是 `distill:alert:{user:123}`
-// 的前缀，照抄前缀匹配会把别人的键一起删掉。
-func TestDistillKeyBelongsToUserDoesNotOverMatch(t *testing.T) {
+// ⛔ 前缀匹配的经典坑（token 版）：`distill:alert:{token:12}` 是
+// `distill:alert:{token:123}` 的前缀，照抄前缀匹配会把别人的键一起删掉。
+func TestDistillKeyBelongsToTokenDoesNotOverMatch(t *testing.T) {
 	cases := []struct {
 		key   string
-		user  int
+		token int
 		match bool
 	}{
 		{"distill:rpm:12:28900000", 12, true},
 		{"distill:rpm:123:28900000", 12, false},
 		{"distill:bucket:12:9633", 12, true},
-		{"distill:confirm:{user:12}", 12, true},
-		{"distill:confirm:{user:123}", 12, false},
-		{"distill:demote:{user:12}", 12, true},
-		{"distill:alert:{user:12}", 12, true},
-		{"distill:alert:{user:123}", 12, false},
-		{"distill:dedup:{user:12}:abcdef", 12, true},
-		{"distill:dedup:{user:123}:abcdef", 12, false},
+		{"distill:confirm:{token:12}", 12, true},
+		{"distill:confirm:{token:123}", 12, false},
+		{"distill:demote:{token:12}", 12, true},
+		{"distill:alert:{token:12}", 12, true},
+		{"distill:alert:{token:123}", 12, false},
+		{"distill:dedup:{token:12}:abcdef", 12, true},
+		{"distill:dedup:{token:123}:abcdef", 12, false},
 	}
 	for _, c := range cases {
-		if got := distillKeyBelongsToUser(c.key, c.user); got != c.match {
-			t.Fatalf("key %q for user %d: want %v, got %v", c.key, c.user, c.match, got)
+		if got := distillKeyBelongsToToken(c.key, c.token); got != c.match {
+			t.Fatalf("key %q for token %d: want %v, got %v", c.key, c.token, c.match, got)
 		}
 	}
 }

@@ -1116,7 +1116,7 @@ func (t *distillMemoryTracker) clearState(userID int) (cleared int, demoted int)
 		cleared++
 	}
 	for key := range t.dedup {
-		if distillKeyBelongsToUser(key, userID) {
+		if distillKeyBelongsToToken(key, userID) {
 			delete(t.dedup, key)
 			cleared++
 		}

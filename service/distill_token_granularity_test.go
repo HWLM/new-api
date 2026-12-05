@@ -2,6 +2,7 @@ package service
 
 import (
 	"context"
+	"fmt"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -82,5 +83,31 @@ func TestDistillAlertTextIncludesToken(t *testing.T) {
 	text := buildDistillAlertText(hit, s)
 	if !strings.Contains(text, "my-token(#456)") {
 		t.Fatalf("alert text = %q, want token name(#id)", text)
+	}
+}
+
+// clear_cache「按用户清」覆盖该用户所有令牌的键：distillKeyBelongsToToken 按 token
+// 匹配、不误伤前缀相近的别的令牌；AnyToken 的 nil 表示清全部。
+func TestDistillKeyBelongsToTokenMatchesByToken(t *testing.T) {
+	demote7 := fmt.Sprintf("%s{token:7}", distillDemoteKeyPre)
+	demote8 := fmt.Sprintf("%s{token:8}", distillDemoteKeyPre)
+	alert12 := fmt.Sprintf("%s{token:12}", distillAlertThrottleKeyPrefix)
+	alert123 := fmt.Sprintf("%s{token:123}", distillAlertThrottleKeyPrefix)
+
+	if !distillKeyBelongsToToken(demote7, 7) || distillKeyBelongsToToken(demote7, 8) {
+		t.Fatal("demote key {token:7} should belong to token 7 only")
+	}
+	if distillKeyBelongsToToken(alert12, 123) || !distillKeyBelongsToToken(alert123, 123) {
+		t.Fatal("alert {token:12} must not prefix-match {token:123}")
+	}
+
+	if !distillKeyBelongsToAnyToken(demote7, []int{7, 9}) {
+		t.Fatal("{token:7} should match the token list [7, 9]")
+	}
+	if distillKeyBelongsToAnyToken(demote8, []int{7, 9}) {
+		t.Fatal("{token:8} should NOT match the token list [7, 9]")
+	}
+	if !distillKeyBelongsToAnyToken(demote8, nil) {
+		t.Fatal("nil token list = clear all, must match any key")
 	}
 }

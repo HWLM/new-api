@@ -313,18 +313,18 @@ func distillAlertTakeThrottle(tokenID, windowSeconds int) bool {
 // userID <= 0 表示清全部用户。
 //
 // ⛔ Redis 那份由 clearDistillRedisState 按 `distill:*` 一起删；这里只管内存。
-func distillAlertClearThrottle(userID int) int {
+func distillAlertClearThrottle(tokenID int) int {
 	distillAlertThrottleMu.Lock()
 	defer distillAlertThrottleMu.Unlock()
-	if userID <= 0 {
+	if tokenID <= 0 {
 		n := len(distillAlertThrottle)
 		distillAlertThrottle = map[int]time.Time{}
 		return n
 	}
-	if _, ok := distillAlertThrottle[userID]; !ok {
+	if _, ok := distillAlertThrottle[tokenID]; !ok {
 		return 0
 	}
-	delete(distillAlertThrottle, userID)
+	delete(distillAlertThrottle, tokenID)
 	return 1
 }
 
