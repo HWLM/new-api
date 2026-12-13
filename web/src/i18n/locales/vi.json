@@ -4768,6 +4768,8 @@
     "Routing & Overrides": "Định tuyến & ghi đè",
     "Routing Reliability": "Độ tin cậy định tuyến",
     "Routing Strategy": "Chiến lược định tuyến",
+  "Pure Claude handling": "Xử lý Claude thuần",
+  "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "Áp dụng chuyển đổi tương thích Kiro (sàn max_tokens, suy luận thích ứng, chuyển PDF thành văn bản) trước khi chuyển tiếp yêu cầu tới kênh này",
     "rows": "ban ghi",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "Hàng là nhóm người dùng, cột là nhóm tính phí. Ô trống sẽ dùng hệ số cơ bản hiển thị màu xám.",
     "Rows per page": "Số hàng trên trang",

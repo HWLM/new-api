@@ -17,6 +17,11 @@ type ChannelSettings struct {
 	PassThroughBodyEnabled bool   `json:"pass_through_body_enabled,omitempty"`
 	SystemPrompt           string `json:"system_prompt,omitempty"`
 	SystemPromptOverride   bool   `json:"system_prompt_override,omitempty"`
+	// PureClaude applies Kiro-shape compatibility transforms to Anthropic-native
+	// requests before they reach the upstream: max_tokens floor, thinking mapped
+	// to adaptive + output_config.effort, and PDF document blocks flattened to
+	// text. Off by default; when off the request is forwarded untouched.
+	PureClaude bool `json:"pure_claude,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`

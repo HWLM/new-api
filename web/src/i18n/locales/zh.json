@@ -4768,6 +4768,8 @@
     "Routing & Overrides": "路由与覆盖",
     "Routing Reliability": "路由可靠性",
     "Routing Strategy": "路由策略",
+  "Pure Claude handling": "纯血 Claude 处理",
+  "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "转发到该渠道前执行 Kiro 兼容处理（max_tokens 下限、adaptive 思考、PDF 文档转文本）",
     "rows": "条",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "行为用户分组，列为计费分组。空白单元格回退到灰色显示的基础倍率。",
     "Rows per page": "每页行数",

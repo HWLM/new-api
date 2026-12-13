@@ -4768,6 +4768,8 @@
     "Routing & Overrides": "Routing & Overrides",
     "Routing Reliability": "Routing Reliability",
     "Routing Strategy": "Routing Strategy",
+  "Pure Claude handling": "Pure Claude handling",
+  "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel",
     "rows": "rows",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.",
     "Rows per page": "Rows per page",

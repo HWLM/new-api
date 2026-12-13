@@ -4768,6 +4768,8 @@
     "Routing & Overrides": "ルーティングと上書き",
     "Routing Reliability": "ルーティング信頼性",
     "Routing Strategy": "ルーティング戦略",
+  "Pure Claude handling": "純血 Claude 処理",
+  "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "このチャネルへリクエストを転送する前に Kiro 互換変換（max_tokens 下限、adaptive 思考、PDF 文書のテキスト化）を適用します",
     "rows": "件",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "行はユーザーグループ、列は課金グループです。空のセルはグレー表示の基本倍率にフォールバックします。",
     "Rows per page": "ページあたりの行数",

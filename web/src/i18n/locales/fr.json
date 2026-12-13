@@ -4768,6 +4768,8 @@
     "Routing & Overrides": "Routage et surcharges",
     "Routing Reliability": "Fiabilité du routage",
     "Routing Strategy": "Stratégie de routage",
+  "Pure Claude handling": "Traitement Claude pur",
+  "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "Appliquer les transformations de compatibilité Kiro (plancher max_tokens, réflexion adaptative, conversion des PDF en texte) avant de transmettre les requêtes à ce canal",
     "rows": "lignes",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "Les lignes sont les groupes d’utilisateurs, les colonnes les groupes de facturation. Les cellules vides utilisent le taux de base affiché en gris.",
     "Rows per page": "Lignes par page",
