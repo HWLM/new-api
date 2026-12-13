@@ -2,14 +2,51 @@ package claude
 
 import (
 	"encoding/base64"
+	"net/http/httptest"
 	"os"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+// TestConvertClaudeRequestPassesThroughWhenSwitchIsOff locks the production
+// default: a channel whose setting has no pure_claude key reaches the upstream
+// byte-for-byte as the client sent it.
+func TestConvertClaudeRequestPassesThroughWhenSwitchIsOff(t *testing.T) {
+	settingsJSON := `{"force_format":true,"thinking_to_content":false,"proxy":""}`
+	settings := dto.ChannelSettings{}
+	require.NoError(t, common.UnmarshalJsonStr(settingsJSON, &settings))
+	require.False(t, settings.PureClaude)
+
+	request := &dto.ClaudeRequest{
+		MaxTokens: uintPtr(16),
+		Thinking:  &dto.Thinking{Type: "enabled", BudgetTokens: intPtr(2000)},
+		Messages: []dto.ClaudeMessage{{
+			Role:    "user",
+			Content: []any{pdfDocumentBlock(t, "document.pdf")},
+		}},
+	}
+	original, err := common.Marshal(request)
+	require.NoError(t, err)
+
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: settings}}
+	result, err := (&Adaptor{}).ConvertClaudeRequest(c, info, request)
+
+	require.NoError(t, err)
+	assert.Same(t, request, result)
+	after, err := common.Marshal(request)
+	require.NoError(t, err)
+	assert.JSONEq(t, string(original), string(after))
+	assert.Equal(t, uint(16), *request.MaxTokens)
+	assert.Equal(t, "enabled", request.Thinking.Type)
+}
 
 func TestApplyPureClaudeMaxTokensFloor(t *testing.T) {
 	cases := []struct {
