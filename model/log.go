@@ -1569,7 +1569,7 @@ func GetUserLogs(userIds []int, logType int, startTimestamp int64, endTimestamp 
 		common.SysError("failed to count user logs: " + err.Error())
 		return nil, 0, errors.New("查询日志失败")
 	}
-	order := "logs.created_at desc, logs.id desc"
+	order := "logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
 	}
@@ -1627,9 +1627,8 @@ func getUserLogsByRequestId(userIds []int, logType int, startTimestamp, endTimes
 		tx = tx.Where("logs."+logGroupCol+" = ?", group)
 	}
 
-	// 精确 request_id / upstream_request_id 通常只命中极少行，按 ID 索引定位时
-	// 不需要从最新日志跳过大量时间窗外记录，因此保留原来的 id desc 和分页语义。
-	// 实际索引选择仍需 EXPLAIN 确认，不能仅凭命中行少就保证查询计划。
+	// 排序保持原来的 id desc：本次只要求「不再拼 170 个 user_id」，排序不属于改动范围。
+	// 改排序会改变补写历史日志时同一页的集合，属于单独的行为变更。
 	order := "logs.id desc"
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("logs.")
