@@ -168,6 +168,7 @@ import {
   validateModelMappingJson,
   hasAdvancedSettingsErrors,
 } from '../../lib'
+import { ENFORCE_MAX_TOKENS_DEFAULT_LIMIT } from '../../lib/enforce-max-tokens'
 import {
   collectInvalidStatusCodeEntries,
   collectNewDisallowedStatusCodeRedirects,
@@ -293,6 +294,8 @@ const SENSITIVE_FORM_FIELDS = [
   'http2_connection_shards',
   'pass_through_body_enabled',
   'pure_claude',
+  'enforce_max_tokens',
+  'enforce_max_tokens_threshold',
   'system_prompt',
   'system_prompt_override',
   'allow_service_tier',
@@ -347,6 +350,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.thinking_to_content ||
     values.pass_through_body_enabled ||
     values.pure_claude ||
+    values.enforce_max_tokens ||
     values.system_prompt_override ||
     (values.http_protocol && values.http_protocol !== 'auto') ||
     (values.http2_connection_shards != null &&
@@ -764,6 +768,7 @@ export function ChannelMutateDrawer({
   const currentThinkingToContent = form.watch('thinking_to_content')
   const currentPassThroughBodyEnabled = form.watch('pass_through_body_enabled')
   const currentPureClaude = form.watch('pure_claude')
+  const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentDisableTaskPollingSleep = form.watch(
     'disable_task_polling_sleep'
   )
@@ -3887,6 +3892,70 @@ export function ChannelMutateDrawer({
                                 </FormItem>
                               )}
                             />
+
+                            <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
+                              <FormField
+                                control={form.control}
+                                name='enforce_max_tokens'
+                                render={({ field }) => (
+                                  <FormItem className='flex items-center justify-between'>
+                                    <div className='space-y-0.5'>
+                                      <FormLabel>
+                                        {t('Enforce max tokens')}
+                                      </FormLabel>
+                                      <FormDescription>
+                                        {t(
+                                          'When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client'
+                                        )}
+                                      </FormDescription>
+                                    </div>
+                                    <FormControl>
+                                      <Switch
+                                        checked={field.value === true}
+                                        onCheckedChange={field.onChange}
+                                      />
+                                    </FormControl>
+                                  </FormItem>
+                                )}
+                              />
+
+                              <FormField
+                                control={form.control}
+                                name='enforce_max_tokens_threshold'
+                                render={({ field }) => (
+                                  <FormItem className='mt-4'>
+                                    <FormLabel>
+                                      {t('Max tokens threshold')}
+                                    </FormLabel>
+                                    <FormControl>
+                                      <Input
+                                        type='number'
+                                        min={1}
+                                        step={1}
+                                        placeholder={String(
+                                          ENFORCE_MAX_TOKENS_DEFAULT_LIMIT
+                                        )}
+                                        disabled={!currentEnforceMaxTokens}
+                                        value={field.value ?? ''}
+                                        onChange={(e) =>
+                                          field.onChange(
+                                            e.target.value === ''
+                                              ? undefined
+                                              : Number(e.target.value)
+                                          )
+                                        }
+                                      />
+                                    </FormControl>
+                                    <FormDescription>
+                                      {t(
+                                        'Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched'
+                                      )}
+                                    </FormDescription>
+                                    <FormMessage />
+                                  </FormItem>
+                                )}
+                              />
+                            </div>
                           </div>
 
                           <div
