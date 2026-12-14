@@ -108,6 +108,12 @@ func IsUpstreamDerivedError(err *types.NewAPIError) bool {
 	if err == nil {
 		return false
 	}
+	// Errors explicitly marked as generated locally by new-api (e.g. the
+	// structured-output validation 502) reuse the Claude error envelope but are
+	// not derived from an upstream payload; they keep their own message.
+	if err.IsLocalError() {
+		return false
+	}
 	switch err.GetErrorType() {
 	case types.ErrorTypeOpenAIError, types.ErrorTypeClaudeError:
 		return true

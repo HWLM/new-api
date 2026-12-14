@@ -410,7 +410,7 @@ func pureClaudeJSONSchemaInvalid(c *gin.Context, reason, upstreamText string) *t
 	return types.WithClaudeError(types.ClaudeError{
 		Type:    "api_error",
 		Message: pureClaudeJSONSchemaInvalidMessage,
-	}, http.StatusBadGateway, types.ErrOptionWithSkipRetry())
+	}, http.StatusBadGateway, types.ErrOptionWithSkipRetry(), types.ErrOptionWithLocalError())
 }
 
 // pureClaudeRewriteClaudeResponseForSchema replaces the response content with a single

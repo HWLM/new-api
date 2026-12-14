@@ -109,10 +109,15 @@ type NewAPIError struct {
 	RelayError     any
 	skipRetry      bool
 	recordErrorLog *bool
-	errorType      ErrorType
-	errorCode      ErrorCode
-	StatusCode     int
-	Metadata       json.RawMessage
+	// localError marks an error that new-api generated itself even though it uses
+	// the OpenAI/Claude error envelope (for example a response validation
+	// failure). It is NOT derived from an upstream error payload, so callers that
+	// sanitize upstream errors must leave it untouched.
+	localError bool
+	errorType  ErrorType
+	errorCode  ErrorCode
+	StatusCode int
+	Metadata   json.RawMessage
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -135,6 +140,16 @@ func (e *NewAPIError) GetErrorType() ErrorType {
 		return ""
 	}
 	return e.errorType
+}
+
+// IsLocalError reports whether the error was generated locally by new-api
+// (explicitly marked with ErrOptionWithLocalError) rather than derived from an
+// upstream error payload.
+func (e *NewAPIError) IsLocalError() bool {
+	if e == nil {
+		return false
+	}
+	return e.localError
 }
 
 func (e *NewAPIError) Error() string {
@@ -398,6 +413,15 @@ func IsSkipRetryError(err *NewAPIError) bool {
 func ErrOptionWithSkipRetry() NewAPIErrorOptions {
 	return func(e *NewAPIError) {
 		e.skipRetry = true
+	}
+}
+
+// ErrOptionWithLocalError marks an error as generated locally by new-api even
+// when it uses the OpenAI/Claude error envelope. Upstream-error sanitization
+// must not replace such an error's message.
+func ErrOptionWithLocalError() NewAPIErrorOptions {
+	return func(e *NewAPIError) {
+		e.localError = true
 	}
 }
 

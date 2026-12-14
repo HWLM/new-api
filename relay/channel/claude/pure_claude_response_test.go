@@ -324,6 +324,61 @@ func TestIsUpstreamDerivedError(t *testing.T) {
 	assert.False(t, IsUpstreamDerivedError(types.NewErrorWithStatusCode(errors.New("local"), types.ErrorCodeInvalidRequest, http.StatusBadRequest)))
 	assert.True(t, IsUpstreamDerivedError(types.WithOpenAIError(types.OpenAIError{Message: "upstream"}, http.StatusBadGateway)))
 	assert.True(t, IsUpstreamDerivedError(types.WithClaudeError(types.ClaudeError{Type: "api_error", Message: "upstream"}, http.StatusBadGateway)))
+	// Locally generated errors reuse the upstream envelope but are explicitly
+	// marked, so they are never treated as upstream-derived.
+	localClaudeErr := types.WithClaudeError(types.ClaudeError{Type: "api_error", Message: "local"}, http.StatusBadGateway, types.ErrOptionWithLocalError())
+	assert.True(t, localClaudeErr.IsLocalError())
+	assert.False(t, IsUpstreamDerivedError(localClaudeErr))
+	localOpenAIErr := types.WithOpenAIError(types.OpenAIError{Message: "local"}, http.StatusBadGateway, types.ErrOptionWithLocalError())
+	assert.True(t, localOpenAIErr.IsLocalError())
+	assert.False(t, IsUpstreamDerivedError(localOpenAIErr))
+	// Unmarked errors and nil keep the previous behaviour.
+	assert.False(t, (&types.NewAPIError{}).IsLocalError())
+	var nilErr *types.NewAPIError
+	assert.False(t, nilErr.IsLocalError())
+}
+
+// TestPreparePureClaudeErrorResponsePreservesSchemaValidationError locks the
+// distinction between errors derived from an upstream payload and errors that
+// new-api generates locally. The structured-output validation 502 reuses the
+// Claude error envelope, but on a pure_claude channel it must keep its own
+// message and status code and must not leak the upstream text.
+func TestPreparePureClaudeErrorResponsePreservesSchemaValidationError(t *testing.T) {
+	c := pureClaudeContext(true)
+	common.SetContextKey(c, constant.ContextKeyPureClaudeJSONSchema, testJSONSchema())
+	upstreamText := `{"customer":"张三","secret":"upstream-only"}`
+	claudeResponse := &dto.ClaudeResponse{
+		Content: []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &upstreamText}},
+	}
+	rewritten, apiErr := pureClaudeEnforceJSONSchemaNonStream(c, claudeResponse)
+	require.False(t, rewritten)
+	require.NotNil(t, apiErr)
+	assert.Equal(t, http.StatusBadGateway, apiErr.StatusCode)
+	assert.True(t, apiErr.IsLocalError())
+	assert.False(t, IsUpstreamDerivedError(apiErr))
+
+	// pure_claude on: the local error is returned unchanged (same pointer).
+	final := PreparePureClaudeErrorResponse(c, apiErr, types.RelayFormatClaude)
+	assert.Same(t, apiErr, final)
+	assert.Equal(t, http.StatusBadGateway, final.StatusCode)
+	claudeErr := final.ToClaudeError()
+	assert.Equal(t, pureClaudeJSONSchemaInvalidMessage, claudeErr.Message)
+	payload, err := json.Marshal(gin.H{"type": "error", "error": claudeErr})
+	require.NoError(t, err)
+	assert.Contains(t, string(payload), pureClaudeJSONSchemaInvalidMessage)
+	assert.NotContains(t, string(payload), "upstream-only")
+	assert.NotContains(t, string(payload), "customer")
+	assert.NotContains(t, string(payload), "张三")
+
+	// OpenAI-shaped response format keeps the same local message too.
+	openAIFinal := PreparePureClaudeErrorResponse(c, apiErr, types.RelayFormatOpenAI)
+	assert.Same(t, apiErr, openAIFinal)
+	assert.Equal(t, pureClaudeJSONSchemaInvalidMessage, openAIFinal.ToOpenAIError().Message)
+
+	// pure_claude off: unchanged as before.
+	offCtx := pureClaudeContext(false)
+	offFinal := PreparePureClaudeErrorResponse(offCtx, apiErr, types.RelayFormatClaude)
+	assert.Same(t, apiErr, offFinal)
 }
 
 // TestDoResponseStripsInternalHeadersForPureClaude exercises the integration
