@@ -4775,6 +4775,8 @@
   "Max tokens threshold": "Предел max_tokens",
   "Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched": "Обрезаются только запросы, у которых max_tokens не превышает это значение; более крупные запросы не изменяются",
   "Max tokens threshold must be a positive integer": "Предел max_tokens должен быть положительным целым числом",
+  "Hide upstream identity (claim to be Claude)": "Скрыть личность вышестоящего сервиса (представляться Claude)",
+  "Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on": "Добавить инструкцию, чтобы модель представлялась как Claude от Anthropic; действует только при включённой обработке чистого Claude",
     "rows": "записей",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "Строки — группы пользователей, столбцы — тарифные группы. Пустые ячейки используют базовый коэффициент, показанный серым.",
     "Rows per page": "Строк на страницу",

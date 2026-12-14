@@ -294,6 +294,7 @@ const SENSITIVE_FORM_FIELDS = [
   'http2_connection_shards',
   'pass_through_body_enabled',
   'pure_claude',
+  'identity_override',
   'enforce_max_tokens',
   'enforce_max_tokens_threshold',
   'system_prompt',
@@ -350,6 +351,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.thinking_to_content ||
     values.pass_through_body_enabled ||
     values.pure_claude ||
+    values.identity_override ||
     values.enforce_max_tokens ||
     values.system_prompt_override ||
     (values.http_protocol && values.http_protocol !== 'auto') ||
@@ -768,6 +770,7 @@ export function ChannelMutateDrawer({
   const currentThinkingToContent = form.watch('thinking_to_content')
   const currentPassThroughBodyEnabled = form.watch('pass_through_body_enabled')
   const currentPureClaude = form.watch('pure_claude')
+  const currentIdentityOverride = form.watch('identity_override')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentDisableTaskPollingSleep = form.watch(
     'disable_task_polling_sleep'
@@ -1054,6 +1057,7 @@ export function ChannelMutateDrawer({
     currentThinkingToContent ||
     currentPassThroughBodyEnabled ||
     currentPureClaude ||
+    currentIdentityOverride ||
     currentDisableTaskPollingSleep ||
     currentProxy?.trim() ||
     currentSystemPrompt?.trim() ||
@@ -3956,6 +3960,33 @@ export function ChannelMutateDrawer({
                                 )}
                               />
                             </div>
+
+                            <FormField
+                              control={form.control}
+                              name='identity_override'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t(
+                                        'Hide upstream identity (claim to be Claude)'
+                                      )}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
                           </div>
 
                           <div

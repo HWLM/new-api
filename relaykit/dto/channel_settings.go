@@ -22,6 +22,11 @@ type ChannelSettings struct {
 	// to adaptive + output_config.effort, and PDF document blocks flattened to
 	// text. Off by default; when off the request is forwarded untouched.
 	PureClaude bool `json:"pure_claude,omitempty"`
+	// IdentityOverride appends an instruction telling the model to answer
+	// identity questions as Claude made by Anthropic, hiding the upstream
+	// proxy's own product identity. Only effective when PureClaude is also on.
+	// Off by default.
+	IdentityOverride bool `json:"identity_override,omitempty"`
 	// EnforceMaxTokens truncates upstream output to the caller's max_tokens on
 	// channels that do not respect it. Off by default. Only applies when the
 	// caller's max_tokens is at most EnforceMaxTokensThreshold.

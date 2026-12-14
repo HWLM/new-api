@@ -4775,6 +4775,8 @@
   "Max tokens threshold": "截断阈值",
   "Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched": "仅当请求的 max_tokens 不超过该值时才截断，超过的请求不做处理",
   "Max tokens threshold must be a positive integer": "截断阈值必须是大于 0 的整数",
+  "Hide upstream identity (claim to be Claude)": "隐藏上游身份（自称为 Claude）",
+  "Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on": "在请求末尾追加身份指令，要求模型以 Claude（Anthropic 开发）自称；仅当「纯血 Claude 处理」开启时生效",
     "rows": "条",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "行为用户分组，列为计费分组。空白单元格回退到灰色显示的基础倍率。",
     "Rows per page": "每页行数",

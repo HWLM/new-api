@@ -4775,6 +4775,8 @@
   "Max tokens threshold": "max_tokens 上限",
   "Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched": "リクエストの max_tokens がこの値以下の場合のみ切り詰め、それを超えるリクエストには適用しません",
   "Max tokens threshold must be a positive integer": "max_tokens 上限には正の整数を指定してください",
+  "Hide upstream identity (claim to be Claude)": "上流の身元を隠す（Claude と名乗る）",
+  "Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on": "モデルが Anthropic 製の Claude だと名乗るようリクエスト末尾に指示を追加します。「純血 Claude 処理」が有効な場合のみ適用されます",
     "rows": "件",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "行はユーザーグループ、列は課金グループです。空のセルはグレー表示の基本倍率にフォールバックします。",
     "Rows per page": "ページあたりの行数",

@@ -4775,6 +4775,8 @@
   "Max tokens threshold": "Max tokens threshold",
   "Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched": "Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched",
   "Max tokens threshold must be a positive integer": "Max tokens threshold must be a positive integer",
+  "Hide upstream identity (claim to be Claude)": "Hide upstream identity (claim to be Claude)",
+  "Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on": "Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on",
     "rows": "rows",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.",
     "Rows per page": "Rows per page",

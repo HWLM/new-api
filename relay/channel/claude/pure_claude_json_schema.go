@@ -780,6 +780,8 @@ func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *r
 
 	populateClaudeInfoForJSONSchemaStream(info, claudeInfo, reduced)
 
+	detectPureClaudeIdentityOverride(c, info, pureClaudeIdentityStructuredStreamText(reduced, compact), reduced.model)
+
 	if err := replayCanonicalClaudeStream(c, info, reduced, compact); err != nil {
 		return err
 	}
