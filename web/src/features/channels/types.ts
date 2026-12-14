@@ -90,6 +90,8 @@ export interface ChannelSettings {
   system_prompt_override?: boolean
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
+  enforce_max_tokens?: boolean
+  enforce_max_tokens_threshold?: number
 }
 
 export interface ChannelOtherSettings {

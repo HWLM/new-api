@@ -33,6 +33,13 @@ import {
   stringifyAdvancedCustomConfig,
   validateAdvancedCustomConfig,
 } from './advanced-custom'
+import {
+  ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
+  ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
+  ENFORCE_MAX_TOKENS_SETTING_KEYS,
+  isPositiveInteger,
+  normalizeEnforceMaxTokensThreshold,
+} from './enforce-max-tokens'
 
 // ============================================================================
 // Form Validation Schema
@@ -278,6 +285,8 @@ export const channelFormSchema = z
     http2_connection_shards: z.number().int().optional(),
     pass_through_body_enabled: z.boolean().optional(),
     pure_claude: z.boolean().optional(),
+    enforce_max_tokens: z.boolean().optional(),
+    enforce_max_tokens_threshold: z.number().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
     // Type-specific settings (stored in settings JSON)
@@ -462,6 +471,21 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_HTTP1_WITH_SHARDS
       )
     }
+
+    // 强制截断阈值：开关打开时必填；填了就必须是大于 0 的整数。
+    const enforceMaxTokensThreshold = data.enforce_max_tokens_threshold
+    const enforceMaxTokensThresholdMissing =
+      data.enforce_max_tokens === true && enforceMaxTokensThreshold == null
+    const enforceMaxTokensThresholdInvalid =
+      enforceMaxTokensThreshold != null &&
+      !isPositiveInteger(enforceMaxTokensThreshold)
+    if (enforceMaxTokensThresholdMissing || enforceMaxTokensThresholdInvalid) {
+      addRequiredIssue(
+        ctx,
+        ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold,
+        ERROR_MESSAGES.INVALID_ENFORCE_MAX_TOKENS_THRESHOLD
+      )
+    }
   })
 
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
@@ -505,6 +529,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   http2_connection_shards: 1,
   pass_through_body_enabled: false,
   pure_claude: false,
+  enforce_max_tokens: ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
+  enforce_max_tokens_threshold: ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
   system_prompt: '',
   system_prompt_override: false,
   // Type-specific settings
@@ -564,6 +590,10 @@ export function transformChannelToFormDefaults(
     http2_connection_shards: 1,
     pass_through_body_enabled: false,
     pure_claude: false,
+    [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
+      ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
+    [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
+      ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
     system_prompt: '',
     system_prompt_override: false,
   }
@@ -583,6 +613,12 @@ export function transformChannelToFormDefaults(
         http2_connection_shards: protocol === HTTP_PROTOCOL_HTTP1 ? 1 : shards,
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         pure_claude: parsed.pure_claude || false,
+        [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
+          parsed[ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled] === true,
+        [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
+          normalizeEnforceMaxTokensThreshold(
+            parsed[ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]
+          ),
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
       }
@@ -807,6 +843,12 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     proxy: formData.proxy?.trim() || '',
     pass_through_body_enabled: formData.pass_through_body_enabled || false,
     pure_claude: formData.pure_claude || false,
+    // 表单里显示的值原样写入，不因取默认值而省略，
+    // 保证界面所见与后端读到的阈值一致。
+    [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
+      formData.enforce_max_tokens === true,
+    [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
+      formData.enforce_max_tokens_threshold,
     system_prompt: formData.system_prompt || '',
     system_prompt_override: formData.system_prompt_override || false,
   }
