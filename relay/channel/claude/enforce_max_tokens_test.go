@@ -155,6 +155,12 @@ func TestEnforceStreamStepTruncates(t *testing.T) {
 	assert.True(t, claudeInfo.Done)
 	assert.LessOrEqual(t, claudeInfo.Usage.CompletionTokens, 5)
 	assert.Greater(t, claudeInfo.Usage.CompletionTokens, 0)
+	// Billing usage must reflect the truncated output token count, not the
+	// message_start value of 0.
+	require.NotNil(t, claudeInfo.Usage.BillingUsage)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage.ClaudeUsage)
+	assert.Equal(t, claudeInfo.Usage.CompletionTokens, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens)
+	assert.Greater(t, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens, 0)
 
 	body := w.Body.String()
 	assert.Contains(t, body, `"type":"content_block_stop"`)
@@ -190,4 +196,47 @@ func TestEnforceStreamStepSkipsToolUse(t *testing.T) {
 	assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped))
 	// The full text delta is forwarded untruncated.
 	assert.Contains(t, w.Body.String(), "tiny budget.")
+}
+
+func TestEnforceStreamStepOpenAITruncates(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		messageStart   = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-8","usage":{"input_tokens":19,"output_tokens":0}}}`
+		textBlockStart = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		textDelta      = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"This is a very long piece of English text that should span many more tokens than the tiny budget."}}`
+	)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	setCallerMaxTokens(c, 5)
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "claude-opus-4-8",
+			ChannelSetting: dto.ChannelSettings{
+				EnforceMaxTokens:          true,
+				EnforceMaxTokensThreshold: 64,
+			},
+		},
+		RelayFormat: types.RelayFormatOpenAI,
+	}
+	claudeInfo := &ClaudeResponseInfo{ResponseId: "chatcmpl-test", Created: 123, Usage: &dto.Usage{}}
+
+	require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, messageStart))
+	require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, textBlockStart))
+	require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, textDelta))
+
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped))
+	assert.True(t, claudeInfo.Done)
+	assert.LessOrEqual(t, claudeInfo.Usage.CompletionTokens, 5)
+	assert.Greater(t, claudeInfo.Usage.CompletionTokens, 0)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage.ClaudeUsage)
+	assert.Equal(t, claudeInfo.Usage.CompletionTokens, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens)
+
+	body := w.Body.String()
+	assert.Contains(t, body, `"finish_reason":"length"`)
+	// The truncated forward must not contain the full long sentence.
+	assert.NotContains(t, body, "tiny budget.")
 }

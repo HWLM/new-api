@@ -138,6 +138,7 @@ func enforceStreamStep(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *
 		claudeInfo.Usage.CompletionTokens = tracker.outputTokens
 		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
 		claudeInfo.Done = true
+		syncEnforceBillingUsage(claudeInfo, tracker.outputTokens)
 
 		if remainder != "" {
 			truncatedResp := *claudeResponse
@@ -163,6 +164,87 @@ func enforceStreamStep(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "message_stop"})
 
 		// Signal ClaudeStreamHandler to stop reading the upstream body.
+		common.SetContextKey(c, constant.ContextKeyEnforceMaxTokensStopped, true)
+		return true
+	}
+
+	return false
+}
+
+// syncEnforceBillingUsage makes the billing usage reflect the truncated output
+// token count. FormatClaudeResponseInfo builds BillingUsage at message_start with
+// the upstream's (pre-truncation) output, so it must be updated here or settlement
+// records the wrong completion_tokens.
+func syncEnforceBillingUsage(claudeInfo *ClaudeResponseInfo, outputTokens int) {
+	if claudeInfo == nil || claudeInfo.Usage == nil {
+		return
+	}
+	if claudeInfo.Usage.BillingUsage != nil && claudeInfo.Usage.BillingUsage.ClaudeUsage != nil {
+		claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens = outputTokens
+	}
+}
+
+// enforceStreamStepOpenAI is the OpenAI-format counterpart of enforceStreamStep. It
+// accumulates text deltas and, once the estimated token count crosses the target,
+// forwards the in-budget prefix as a content chunk, emits a finish chunk with
+// finish_reason "length", and stops the stream. It returns true when the event was
+// fully handled here and the caller must skip normal forwarding.
+func enforceStreamStepOpenAI(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, claudeResponse *dto.ClaudeResponse) bool {
+	tracker := getOrCreateEnforceTracker(c, info)
+	if tracker == nil || tracker.disabled || tracker.truncated {
+		return false
+	}
+
+	switch claudeResponse.Type {
+	case "content_block_start":
+		if claudeResponse.ContentBlock != nil && claudeResponse.ContentBlock.Type != dto.ContentTypeText {
+			tracker.disabled = true
+		}
+		return false
+
+	case "content_block_delta":
+		if claudeResponse.Delta == nil {
+			return false
+		}
+		if claudeResponse.Delta.Type != "text_delta" || claudeResponse.Delta.Text == nil {
+			tracker.disabled = true
+			return false
+		}
+		deltaText := *claudeResponse.Delta.Text
+		accumulated := tracker.emitted + deltaText
+		if tracker.estimate(accumulated) <= tracker.target {
+			tracker.emitted = accumulated
+			return false
+		}
+
+		truncated := truncateTextToTokens(accumulated, tracker.target, tracker.model)
+		remainder := truncated[len(tracker.emitted):]
+		tracker.emitted = truncated
+		tracker.truncated = true
+		tracker.outputTokens = tracker.estimate(truncated)
+
+		claudeInfo.ResponseText.WriteString(remainder)
+		claudeInfo.Usage.CompletionTokens = tracker.outputTokens
+		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
+		claudeInfo.Done = true
+		syncEnforceBillingUsage(claudeInfo, tracker.outputTokens)
+
+		if remainder != "" {
+			truncatedText := remainder
+			truncatedResp := *claudeResponse
+			truncatedResp.Delta = &dto.ClaudeMediaMessage{Type: "text_delta", Text: &truncatedText}
+			oai := StreamResponseClaude2OpenAI(&truncatedResp)
+			if oai != nil {
+				oai.Id = claudeInfo.ResponseId
+				oai.Created = claudeInfo.Created
+				oai.Model = claudeInfo.Model
+				_ = helper.ObjectData(c, oai)
+			}
+		}
+
+		// OpenAI finish chunk: finish_reason "length" for max_tokens.
+		_ = helper.ObjectData(c, helper.GenerateStopResponse(claudeInfo.ResponseId, claudeInfo.Created, claudeInfo.Model, "length"))
+
 		common.SetContextKey(c, constant.ContextKeyEnforceMaxTokensStopped, true)
 		return true
 	}

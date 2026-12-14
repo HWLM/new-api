@@ -141,6 +141,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		countClaudeStreamBillableTools(c, info, &claudeResponse)
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
+		if enforceStreamStepOpenAI(c, info, claudeInfo, &claudeResponse) {
+			// Truncation emitted the truncated content chunk + finish chunk (and
+			// marked the context so the scanner stops reading upstream).
+			return nil
+		}
 		response := StreamResponseClaude2OpenAI(&claudeResponse)
 
 		if !FormatClaudeResponseInfo(&claudeResponse, response, claudeInfo) {
