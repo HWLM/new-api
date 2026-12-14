@@ -127,19 +127,19 @@ func sanitizeClickHouseLikePattern(input string) (string, error) {
 }
 
 type Log struct {
-	Id               int     `json:"id" gorm:"index:idx_created_at_id,priority:1;index:idx_user_id_id,priority:2"`
-	UserId           int     `json:"user_id" gorm:"index;index:idx_user_id_id,priority:1"`
-	CreatedAt        int64   `json:"created_at" gorm:"bigint;index:idx_created_at_id,priority:2;index:idx_created_at_type"`
+	Id               int     `json:"id" gorm:"index:idx_user_id_id,priority:2"`
+	UserId           int     `json:"user_id" gorm:"index:idx_user_id_id,priority:1"`
+	CreatedAt        int64   `json:"created_at" gorm:"bigint;index:idx_created_at_type"`
 	Type             int     `json:"type" gorm:"index:idx_created_at_type"`
 	Content          string  `json:"content"`
-	Username         string  `json:"username" gorm:"index;index:index_username_model_name,priority:2"`
+	Username         string  `json:"username"`
 	TokenName        string  `json:"token_name" gorm:"index"`
-	ModelName        string  `json:"model_name" gorm:"index;index:index_username_model_name,priority:1"`
+	ModelName        string  `json:"model_name"`
 	Quota            int     `json:"quota" gorm:"default:0"`
 	BeforeQuota      *int64  `json:"before_quota,omitempty"`
 	AfterQuota       *int64  `json:"after_quota,omitempty"`
-	OperationType    *string `json:"operation_type,omitempty" gorm:"type:varchar(32);index"`
-	QuotaType        *string `json:"quota_type,omitempty" gorm:"type:varchar(16);index"`
+	OperationType    *string `json:"operation_type,omitempty" gorm:"type:varchar(32)"`
+	QuotaType        *string `json:"quota_type,omitempty" gorm:"type:varchar(16)"`
 	PromptTokens     int     `json:"prompt_tokens" gorm:"default:0"`
 	CompletionTokens int     `json:"completion_tokens" gorm:"default:0"`
 	// ClaudeCacheTokens 是这条日志的 Claude 语义请求需要补加的缓存 token 总量
@@ -154,11 +154,11 @@ type Log struct {
 	IsStream          bool   `json:"is_stream"`
 	ChannelId         int    `json:"channel" gorm:"index"`
 	ChannelName       string `json:"channel_name" gorm:"->"`
-	TokenId           int    `json:"token_id" gorm:"default:0;index"`
-	Group             string `json:"group" gorm:"index"`
-	Ip                string `json:"ip" gorm:"index"`
+	TokenId           int    `json:"token_id" gorm:"default:0"`
+	Group             string `json:"group"`
+	Ip                string `json:"ip"`
 	RequestId         string `json:"request_id,omitempty" gorm:"type:varchar(64);index:idx_logs_request_id"`
-	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128);index:idx_logs_upstream_request_id"`
+	UpstreamRequestId string `json:"upstream_request_id,omitempty" gorm:"type:varchar(128)"`
 	Other             string `json:"other"`
 	// AccountId 由 sub2api 侧对账任务回填：sub2api usage_logs.account_id。
 	// 未同步 / 非 sub2api 渠道 / 上游未选到号 时为 0。

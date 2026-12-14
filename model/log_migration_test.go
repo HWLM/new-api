@@ -53,14 +53,14 @@ func TestLogMigrationCheckOnly(t *testing.T) {
 
 	// An existing logs table that lacks one modeled column and one modeled index.
 	require.NoError(t, db.Migrator().CreateTable(&Log{}))
-	require.NoError(t, db.Migrator().DropIndex(&Log{}, "idx_logs_group"))
+	require.NoError(t, db.Migrator().DropIndex(&Log{}, "idx_logs_channel_id"))
 	require.NoError(t, db.Migrator().DropIndex(&Log{}, "idx_logs_account_id"))
 	// Drop the column with raw SQL: the sqlite driver's DropColumn recreates the
 	// table and discards every index, which would make this fixture meaningless.
 	require.NoError(t, db.Exec("ALTER TABLE logs DROP COLUMN account_id").Error)
-	require.False(t, db.Migrator().HasIndex(&Log{}, "idx_logs_group"))
+	require.False(t, db.Migrator().HasIndex(&Log{}, "idx_logs_channel_id"))
 	require.False(t, db.Migrator().HasColumn(&Log{}, "account_id"))
-	require.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_user_id"))
+	require.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_request_id"))
 	indexCountBefore := countLogIndexes(t, db)
 
 	origLogDB := LOG_DB
@@ -80,12 +80,39 @@ func TestLogMigrationCheckOnly(t *testing.T) {
 	require.NoError(t, migrateLOGDB())
 
 	assert.False(t, db.Migrator().HasColumn(&Log{}, "account_id"), "missing column must not be added")
-	assert.False(t, db.Migrator().HasIndex(&Log{}, "idx_logs_group"), "missing index must not be created")
+	assert.False(t, db.Migrator().HasIndex(&Log{}, "idx_logs_channel_id"), "missing index must not be created")
 	assert.Equal(t, indexCountBefore, countLogIndexes(t, db), "no index may be created or dropped")
-	assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_user_id"), "existing index must be left untouched")
+	assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_request_id"), "existing index must be left untouched")
 
 	assert.Contains(t, logBuf.String(), "logs table is missing column account_id")
-	assert.Contains(t, logBuf.String(), "logs table is missing index idx_logs_group")
+	assert.Contains(t, logBuf.String(), "logs table is missing index idx_logs_channel_id")
+}
+
+// TestLogModelDroppedRetiredIndexes pins the index plan in logs-index-v2.sql:
+// the retired full-table indexes stay out of the model so the startup check
+// stops reporting them as missing and a fresh install never creates them.
+func TestLogModelDroppedRetiredIndexes(t *testing.T) {
+	parsed, err := schema.Parse(&Log{}, &sync.Map{}, schema.NamingStrategy{})
+	require.NoError(t, err)
+
+	declared := make(map[string]bool)
+	for name := range parsed.ParseIndexes() {
+		declared[name] = true
+	}
+
+	for _, retired := range []string{
+		"idx_created_at_id", "idx_logs_user_id", "idx_logs_token_id", "idx_logs_ip",
+		"idx_logs_upstream_request_id", "idx_logs_operation_type", "idx_logs_quota_type",
+		"idx_logs_username", "idx_logs_model_name", "idx_logs_group", "index_username_model_name",
+	} {
+		assert.False(t, declared[retired], "%s was retired by logs-index-v2.sql and must not be declared on Log", retired)
+	}
+	for _, kept := range []string{
+		"idx_created_at_type", "idx_logs_request_id", "idx_logs_channel_id",
+		"idx_logs_token_name", "idx_logs_account_id", "idx_user_id_id",
+	} {
+		assert.True(t, declared[kept], "%s is still in use and must stay declared on Log", kept)
+	}
 }
 
 // TestLogMigrationCreatesMissingTable keeps the fresh-install path: when no logs
@@ -107,7 +134,7 @@ func TestLogMigrationCreatesMissingTable(t *testing.T) {
 
 	assert.True(t, db.Migrator().HasTable(&Log{}))
 	assert.True(t, db.Migrator().HasColumn(&Log{}, "account_id"))
-	assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_group"))
+	assert.True(t, db.Migrator().HasIndex(&Log{}, "idx_logs_request_id"))
 }
 
 func countLogIndexes(t *testing.T, db *gorm.DB) int {
