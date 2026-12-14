@@ -4223,7 +4223,7 @@ export function ChannelMutateDrawer({
                                     </FormControl>
                                     <FormDescription>
                                       {t(
-                                        'One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Lines starting with # are comments.'
+                                        'One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use " ;; " inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.'
                                       )}
                                     </FormDescription>
                                     <FormMessage />

@@ -4788,7 +4788,7 @@
   "Target channel": "Canal cible",
   "Select a target channel when test routing is enabled": "Sélectionnez un canal cible lorsque la redirection des requêtes de test est activée",
   "Recognition rules": "Règles de reconnaissance",
-  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Lines starting with # are comments.": "Une règle par ligne, syntaxe regex Go RE2. Utilisez minN: regex1 ;; regex2 pour une règle multi-conditions (au moins N correspondances, N de 2 à 9). Les lignes commençant par # sont des commentaires.",
+  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use \" ;; \" inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.": "Une règle par ligne, syntaxe regex Go RE2. Utilisez minN: regex1 ;; regex2 pour une règle multi-conditions (au moins N correspondances, N de 2 à 9). N'utilisez pas \" ;; \" dans une regex (séparateur multi-conditions, sans échappement). Les lignes commençant par # sont des commentaires. Jusqu'à 100 règles effectives (hors commentaires et lignes vides) et 16 Ko au total.",
   "Restore default rules": "Restaurer les règles par défaut",
   "Test message": "Message de test",
   "Paste a message to test against the rules above": "Collez un message pour tester les règles ci-dessus",

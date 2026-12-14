@@ -4788,7 +4788,7 @@
   "Target channel": "目標渠道",
   "Select a target channel when test routing is enabled": "開啟測試請求改路由後必須選擇目標渠道",
   "Recognition rules": "識別規則",
-  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Lines starting with # are comments.": "一行一條 Go RE2 正則；多條件規則寫 minN: 正則1 ;; 正則2 ...（N 為 2-9，至少命中 N 條）；# 開頭的行是註解，空行忽略。",
+  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use \" ;; \" inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.": "一行一條 Go RE2 正則；多條件規則寫 minN: 正則1 ;; 正則2 ...（N 為 2-9，至少命中 N 條）；# 開頭的行是註解，空行忽略。正則內不要出現 \" ;; \"（多條件分隔符，沒有轉義寫法）。最多 100 條有效規則（不含註解和空行），總長度不超過 16KB。",
   "Restore default rules": "還原為預設",
   "Test message": "測試訊息",
   "Paste a message to test against the rules above": "貼上一則訊息，測試是否會命中上面的規則",

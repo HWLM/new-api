@@ -28,6 +28,14 @@ import (
 // slow the matcher down.
 const TestRouteMaxUserTextBytes = 64 * 1024
 
+const (
+	// TestRouteRulesMaxRules caps the number of effective rule lines (blank lines
+	// and # comments are not counted) in a channel's test_route_rules text.
+	TestRouteRulesMaxRules = 100
+	// TestRouteRulesMaxBytes caps the total raw byte length of test_route_rules.
+	TestRouteRulesMaxBytes = 16 * 1024
+)
+
 // DefaultTestRouteRulesText is the built-in rule list, in the same multi-line format
 // accepted by the channel setting test_route_rules. The default rule set is compiled
 // from this text, so editing the text below is the single source of truth for the
@@ -38,7 +46,7 @@ const TestRouteMaxUserTextBytes = 64 * 1024
 //   - a normal line is one Go RE2 regexp; any match counts as a test request;
 //   - a multi-condition line starts with minN: (N in 2-9) followed by N-or-more
 //     regexps separated by " ;; "; at least N matches are required.
-const DefaultTestRouteRulesText = `# 每行一条 Go 正则（RE2），任意一行命中即判定为测试请求；多条件行写 minN: 正则1 ;; 正则2 ...（N 为 2-9，至少 N 条命中）；# 开头为注释，空行忽略
+const DefaultTestRouteRulesText = `# 每行一条 Go 正则（RE2），任意一行命中即判定为测试请求；多条件行写 minN: 正则1 ;; 正则2 ...（N 为 2-9，至少 N 条命中）；正则内不要出现 " ;; "（它是多条件分隔符，无转义写法）；最多 100 条有效规则（不含注释和空行），总长度不超过 16KB；# 开头为注释，空行忽略
 (?s)(?:(?:不允许|不要|不许|不能|禁止)(?:联网|上网|搜索).{0,200}(?:如果|若).{0,20}(?:你)?(?:不)?知道|(?:no internet|without searching|do not (?:use the web|search)).{0,200}if you (?:do not|don't) know)
 (?s)(?:知识(?:库)?(?:的)?(?:截止|更新到)|训练数据(?:的)?(?:截止|更新到)|knowledge cutoff|training data cutoff).{0,300}(?:你是谁|什么模型|哪个模型|谁(?:开发|训练|制作)了?你|what model are you|who (?:made|created|trained) you)
 (?s)(?:你是谁|什么模型|哪个模型|谁(?:开发|训练|制作)了?你|what model are you|who (?:made|created|trained) you).{0,300}(?:知识(?:库)?(?:的)?(?:截止|更新到)|训练数据(?:的)?(?:截止|更新到)|knowledge cutoff|training data cutoff)
@@ -105,6 +113,29 @@ func (e *testRouteRuleCompileError) Error() string {
 
 func (e *testRouteRuleCompileError) Unwrap() error { return e.Err }
 
+// testRouteRuleMinConditionsError reports a minN line whose condition count is below N.
+type testRouteRuleMinConditionsError struct {
+	Line           int
+	MinMatches     int
+	ConditionCount int
+}
+
+func (e *testRouteRuleMinConditionsError) Error() string {
+	return fmt.Sprintf("第 %d 行：min%d 要求至少 %d 个条件，实际只有 %d 个",
+		e.Line, e.MinMatches, e.MinMatches, e.ConditionCount)
+}
+
+func testRouteRuleErrorLine(err error) int {
+	switch typed := err.(type) {
+	case *testRouteRuleCompileError:
+		return typed.Line
+	case *testRouteRuleMinConditionsError:
+		return typed.Line
+	default:
+		return 0
+	}
+}
+
 // parseTestRouteMinRule parses a multi-condition line "minN: regex1 ;; regex2 ...".
 // It returns ok=false when the line is not a minN: line (then it is compiled as a
 // normal regex). A malformed min-prefix (e.g. min1: or min10:) is reported as an error.
@@ -134,21 +165,36 @@ func parseTestRouteMinRule(line string) (minMatches int, rest string, ok bool, e
 // compileTestRouteRules parses and compiles a rule text. An empty/comment-only text
 // compiles to a rule set with no rules.
 func compileTestRouteRules(rulesText string) (*testRouteRuleSet, error) {
+	if len(rulesText) > TestRouteRulesMaxBytes {
+		return nil, fmt.Errorf("规则文本不能超过 %dKB", TestRouteRulesMaxBytes/1024)
+	}
 	normalized := strings.ReplaceAll(rulesText, "\r\n", "\n")
 	normalized = strings.ReplaceAll(normalized, "\r", "\n")
 	lines := strings.Split(normalized, "\n")
 	set := &testRouteRuleSet{rules: make([]testRouteRule, 0, len(lines))}
+	effectiveRules := 0
 	for i, rawLine := range lines {
 		lineNo := i + 1
 		line := strings.TrimSpace(rawLine)
 		if line == "" || strings.HasPrefix(line, "#") {
 			continue
 		}
+		effectiveRules++
+		if effectiveRules > TestRouteRulesMaxRules {
+			return nil, fmt.Errorf("规则不能超过 %d 行", TestRouteRulesMaxRules)
+		}
 		if minMatches, rest, ok, parseErr := parseTestRouteMinRule(line); ok || parseErr != nil {
 			if parseErr != nil {
 				return nil, &testRouteRuleCompileError{Line: lineNo, Err: parseErr}
 			}
 			parts := strings.Split(rest, " ;; ")
+			if len(parts) < minMatches {
+				return nil, &testRouteRuleMinConditionsError{
+					Line:           lineNo,
+					MinMatches:     minMatches,
+					ConditionCount: len(parts),
+				}
+			}
 			if strings.HasSuffix(strings.TrimSpace(rest), ";;") {
 				return nil, &testRouteRuleCompileError{
 					Line: lineNo,
@@ -241,14 +287,19 @@ func (c *testRouteRuleSetCache) putIfRoom(key string, entry *testRouteRuleCacheE
 }
 
 func logTestRouteRulesCompileWarning(c *gin.Context, channelID int, err error) {
-	line := 0
-	if compileErr, ok := err.(*testRouteRuleCompileError); ok && compileErr != nil {
-		line = compileErr.Line
+	line := testRouteRuleErrorLine(err)
+	var message string
+	if line > 0 {
+		message = fmt.Sprintf(
+			"test route: channel %d rules compile failed at line %d (%v); falling back to default rules",
+			channelID, line, err,
+		)
+	} else {
+		message = fmt.Sprintf(
+			"test route: channel %d rules compile failed (%v); falling back to default rules",
+			channelID, err,
+		)
 	}
-	message := fmt.Sprintf(
-		"test route: channel %d rules compile failed at line %d (%v); falling back to default rules",
-		channelID, line, err,
-	)
 	var ctx context.Context = context.Background()
 	if c != nil {
 		ctx = c
@@ -331,8 +382,8 @@ func TestRouteRulesEquivalentToDefault(text string) bool {
 // lines ignored). Non-default text is returned line-trimmed.
 func NormalizeTestRouteRulesForStorage(rulesText string) string {
 	lines := splitTrimmedTestRouteLines(rulesText)
-	trimmed := strings.Join(lines, "\n")
-	if strings.TrimSpace(trimmed) == "" {
+	trimmed := strings.TrimSpace(strings.Join(lines, "\n"))
+	if trimmed == "" {
 		return ""
 	}
 	if TestRouteRulesEquivalentToDefault(trimmed) {
@@ -344,6 +395,9 @@ func NormalizeTestRouteRulesForStorage(rulesText string) string {
 // ValidateTestRouteRules reports whether every non-comment line in rulesText compiles
 // (including minN: multi-condition lines). Empty text is valid (meaning default rules).
 func ValidateTestRouteRules(rulesText string) error {
+	if len(rulesText) > TestRouteRulesMaxBytes {
+		return fmt.Errorf("规则文本不能超过 %dKB", TestRouteRulesMaxBytes/1024)
+	}
 	if strings.TrimSpace(rulesText) == "" {
 		return nil
 	}
@@ -407,7 +461,8 @@ func TestRouteMatchText(rulesText, userText string) (bool, int, error) {
 	if text == "" {
 		return false, 0, nil
 	}
-	return ruleSet.matches(text)
+	hit, line := ruleSet.matches(text)
+	return hit, line, nil
 }
 
 // TruncateTestRouteText truncates text to TestRouteMaxUserTextBytes at a UTF-8 rune

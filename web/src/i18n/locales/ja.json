@@ -4788,7 +4788,7 @@
   "Target channel": "転送先チャネル",
   "Select a target channel when test routing is enabled": "テストリクエストのリダイレクトを有効にする場合は転送先チャネルを選択してください",
   "Recognition rules": "識別ルール",
-  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Lines starting with # are comments.": "1 行に 1 つの Go RE2 正規表現。多条件ルールは minN: 正規表現1 ;; 正規表現2 ...（N は 2-9、N 件以上一致で命中）。# で始まる行はコメント、空行は無視されます。",
+  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use \" ;; \" inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.": "1 行に 1 つの Go RE2 正規表現。多条件ルールは minN: 正規表現1 ;; 正規表現2 ...（N は 2-9、N 件以上一致で命中）。# で始まる行はコメント、空行は無視されます。正規表現内に \" ;; \" を含めないでください（多条件の区切り文字で、エスケープはありません）。有効ルールは最大 100 件（コメントと空行を除く）、全体の長さは 16KB 以内です。",
   "Restore default rules": "デフォルトに戻す",
   "Test message": "テストメッセージ",
   "Paste a message to test against the rules above": "上のルールに一致するかテストするメッセージを貼り付けてください",

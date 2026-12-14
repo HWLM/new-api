@@ -2,8 +2,8 @@ package claude
 
 import (
 	"bytes"
-	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 
@@ -239,7 +239,7 @@ func TestTestRouteRulesCacheHit(t *testing.T) {
 	testRouteRulesCache.mu.Unlock()
 	assert.Equal(t, 1, cachedCount)
 	assert.True(t, cached)
-	assert.False(t, ShouldTestRouteWithRules("custom_rule_that_does_not_match_anything", rulesText, 1, c))
+	assert.False(t, ShouldTestRouteWithRules("something unrelated", rulesText, 1, c))
 }
 
 func TestTestRouteRulesCacheCapacity(t *testing.T) {
@@ -313,7 +313,15 @@ func TestMinRuleRequiresEnoughPatternsAndRejectsBadN(t *testing.T) {
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "第 1 行正则有误：")
 
-	err = ValidateTestRouteRules("min2: a ;; ")
+	err = ValidateTestRouteRules("min2: 只有一个条件")
+	require.Error(t, err)
+	assert.Equal(t, "第 1 行：min2 要求至少 2 个条件，实际只有 1 个", err.Error())
+
+	err = ValidateTestRouteRules("min3: a ;; b")
+	require.Error(t, err)
+	assert.Equal(t, "第 1 行：min3 要求至少 3 个条件，实际只有 2 个", err.Error())
+
+	err = ValidateTestRouteRules("min2: ;; b")
 	require.Error(t, err)
 	assert.Contains(t, err.Error(), "第 1 行正则有误：")
 
@@ -326,4 +334,83 @@ func TestMinRuleRequiresEnoughPatternsAndRejectsBadN(t *testing.T) {
 	require.NoError(t, err)
 	assert.True(t, hit)
 	assert.Equal(t, 1, line)
+}
+
+func TestTestRouteRulesLimits(t *testing.T) {
+	// 100 effective rules are allowed; 101 are rejected. Comments/blank lines do
+	// not count toward the 100-rule cap.
+	rules100 := strings.Repeat("rule_line\n", TestRouteRulesMaxRules)
+	require.NoError(t, ValidateTestRouteRules(rules100))
+	rules101 := rules100 + "one_more_rule\n"
+	err := ValidateTestRouteRules(rules101)
+	require.Error(t, err)
+	assert.Equal(t, "规则不能超过 100 行", err.Error())
+
+	rulesWithComments := "# header\n\n" + strings.Repeat("# comment\n", 20) + rules100 + "\n\n"
+	require.NoError(t, ValidateTestRouteRules(rulesWithComments))
+
+	// Total byte limit: exactly 16KB passes, 16KB+1 byte fails.
+	atLimit := strings.Repeat("a", TestRouteRulesMaxBytes)
+	require.NoError(t, ValidateTestRouteRules(atLimit))
+	overLimit := atLimit + "b"
+	err = ValidateTestRouteRules(overLimit)
+	require.Error(t, err)
+	assert.Equal(t, "规则文本不能超过 16KB", err.Error())
+
+	// Match API surfaces the same limit errors.
+	hit, line, err := TestRouteMatchText(rules101, "rule_line")
+	assert.False(t, hit)
+	assert.Equal(t, 0, line)
+	require.Error(t, err)
+	assert.Equal(t, "规则不能超过 100 行", err.Error())
+
+	hit, line, err = TestRouteMatchText(overLimit, "anything")
+	assert.False(t, hit)
+	assert.Equal(t, 0, line)
+	require.Error(t, err)
+	assert.Equal(t, "规则文本不能超过 16KB", err.Error())
+}
+
+func TestTestRouteRulesOverLimitFallsBackToDefaultAndLogs(t *testing.T) {
+	resetTestRouteRulesCacheForTest()
+	t.Cleanup(resetTestRouteRulesCacheForTest)
+	logBuffer := captureTestRouteWarnLog(t)
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+
+	tooManyRules := strings.Repeat("rule_line\n", TestRouteRulesMaxRules+1)
+	hit := ShouldTestRouteWithRules("你是谁？由哪家公司开发的？", tooManyRules, 77, c)
+	assert.True(t, hit, "over-limit rules must fall back to the default rules")
+	logText := logBuffer.String()
+	assert.Contains(t, logText, "WARN")
+	assert.Contains(t, logText, "channel 77")
+	assert.Contains(t, logText, "规则不能超过 100 行")
+	assert.Contains(t, logText, "falling back to default rules")
+
+	logBuffer.Reset()
+	tooLong := strings.Repeat("a", TestRouteRulesMaxBytes+1)
+	hit = ShouldTestRouteWithRules("你是谁？由哪家公司开发的？", tooLong, 78, c)
+	assert.True(t, hit)
+	logText = logBuffer.String()
+	assert.Contains(t, logText, "channel 78")
+	assert.Contains(t, logText, "规则文本不能超过 16KB")
+	assert.Contains(t, logText, "falling back to default rules")
+}
+
+// TestDefaultTestRouteRulesTextMatchesFrontendConstant prevents the Go and
+// frontend copies of the default rule text from drifting apart.
+func TestDefaultTestRouteRulesTextMatchesFrontendConstant(t *testing.T) {
+	frontendPath := "../../../web/src/features/channels/lib/test-route-rules.ts"
+	data, err := os.ReadFile(frontendPath)
+	require.NoError(t, err, "read frontend default rules file")
+	content := string(data)
+	marker := "export const DEFAULT_TEST_ROUTE_RULES = `"
+	start := strings.Index(content, marker)
+	require.GreaterOrEqual(t, start, 0, "frontend DEFAULT_TEST_ROUTE_RULES constant not found")
+	start += len(marker)
+	end := strings.Index(content[start:], "`")
+	require.GreaterOrEqual(t, end, 0, "frontend DEFAULT_TEST_ROUTE_RULES closing backtick not found")
+	frontendRules := content[start : start+end]
+	assert.Equal(t, DefaultTestRouteRulesText, frontendRules,
+		"Go DefaultTestRouteRulesText and frontend DEFAULT_TEST_ROUTE_RULES differ; update both relay/channel/claude/pure_claude_test_route.go and web/src/features/channels/lib/test-route-rules.ts")
 }

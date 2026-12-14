@@ -15,7 +15,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func matchTestRouteRequest(t *testing.T, body string) map[string]any {
+func callMatchTestRoute(t *testing.T, body string) map[string]any {
 	t.Helper()
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -38,13 +38,13 @@ func TestMatchTestRouteRulesEndpoint(t *testing.T) {
 		"text":  "你是谁？由哪家公司开发的？",
 	})
 	require.NoError(t, err)
-	response := matchTestRouteRequest(t, string(body))
+	response := callMatchTestRoute(t, string(body))
 	assert.Equal(t, true, response["hit"])
 	assert.Equal(t, float64(6), response["line"])
 	assert.Equal(t, "", response["error"])
 
 	// Empty rules mean default rules.
-	response = matchTestRouteRequest(t, `{"rules":"","text":"帮我写一个排序函数"}`)
+	response = callMatchTestRoute(t, `{"rules":"","text":"帮我写一个排序函数"}`)
 	assert.Equal(t, false, response["hit"])
 	assert.Equal(t, float64(0), response["line"])
 	assert.Equal(t, "", response["error"])
@@ -53,13 +53,13 @@ func TestMatchTestRouteRulesEndpoint(t *testing.T) {
 	customRules := "# comment\n\nfoo_bar\nmin2: alpha ;; beta"
 	body, err = json.Marshal(map[string]any{"rules": customRules, "text": "alpha and beta"})
 	require.NoError(t, err)
-	response = matchTestRouteRequest(t, string(body))
+	response = callMatchTestRoute(t, string(body))
 	assert.Equal(t, true, response["hit"])
 	assert.Equal(t, float64(4), response["line"])
 	assert.Equal(t, "", response["error"])
 
 	// Invalid rule line returns the compile error with line number.
-	response = matchTestRouteRequest(t, `{"rules":"ok\n(","text":"anything"}`)
+	response = callMatchTestRoute(t, `{"rules":"ok\n(","text":"anything"}`)
 	assert.Equal(t, false, response["hit"])
 	assert.Equal(t, float64(0), response["line"])
 	errorText, ok := response["error"].(string)

@@ -4788,7 +4788,7 @@
   "Target channel": "Целевой канал",
   "Select a target channel when test routing is enabled": "Выберите целевой канал при включённом перенаправлении тестовых запросов",
   "Recognition rules": "Правила распознавания",
-  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Lines starting with # are comments.": "Одно правило на строку, синтаксис Go RE2. Многоусловное правило: minN: regex1 ;; regex2 (не менее N совпадений, N от 2 до 9). Строки, начинающиеся с #, — комментарии.",
+  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use \" ;; \" inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.": "Одно правило на строку, синтаксис Go RE2. Многоусловное правило: minN: regex1 ;; regex2 (не менее N совпадений, N от 2 до 9). Не используйте \" ;; \" внутри регулярного выражения (разделитель многоусловных правил, без экранирования). Строки, начинающиеся с #, — комментарии. Не более 100 действующих правил (без комментариев и пустых строк) и 16 КБ всего.",
   "Restore default rules": "Вернуть правила по умолчанию",
   "Test message": "Тестовое сообщение",
   "Paste a message to test against the rules above": "Вставьте сообщение для проверки по правилам выше",

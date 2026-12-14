@@ -4788,7 +4788,7 @@
   "Target channel": "Kênh đích",
   "Select a target channel when test routing is enabled": "Hãy chọn kênh đích khi bật chuyển hướng yêu cầu kiểm tra",
   "Recognition rules": "Quy tắc nhận diện",
-  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Lines starting with # are comments.": "Mỗi dòng một regex Go RE2. Quy tắc nhiều điều kiện viết minN: regex1 ;; regex2 (cần ít nhất N điều kiện khớp, N từ 2 đến 9). Dòng bắt đầu bằng # là chú thích.",
+  "One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use \" ;; \" inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.": "Mỗi dòng một regex Go RE2. Quy tắc nhiều điều kiện viết minN: regex1 ;; regex2 (cần ít nhất N điều kiện khớp, N từ 2 đến 9). Dòng bắt đầu bằng # là chú thích. Không dùng \" ;; \" bên trong regex (dấu phân cách nhiều điều kiện, không có cách thoát). Tối đa 100 quy tắc hiệu lực (không tính chú thích và dòng trống) và tổng độ dài 16KB.",
   "Restore default rules": "Khôi phục quy tắc mặc định",
   "Test message": "Tin nhắn thử nghiệm",
   "Paste a message to test against the rules above": "Dán một tin nhắn để thử với các quy tắc ở trên",
