@@ -16,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	claudechannel "github.com/QuantumNous/new-api/relay/channel/claude"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
@@ -308,6 +309,9 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
+		// pure_claude 测试请求改路由：命中识别规则后改走渠道自配的目标渠道。
+		// 目标渠道不可用/未配置时保留原渠道（内部 info 日志，不改变请求内容）。
+		channel = redirectToTestRouteChannel(c, channel, modelRequest.Model)
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
 		c.Next()
@@ -405,6 +409,62 @@ func redirectToFallbackChannel(c *gin.Context, original *model.Channel, modelNam
 	logger.LogInfo(c, fmt.Sprintf("overload redirect: user=%d model=%q from channel %d (group=%s) to channel %d (billing group=%s)",
 		c.GetInt("id"), modelName, original.Id, origGroup, fb.Id, group))
 	return &fallbackResolution{channel: fb, group: group}
+}
+
+// redirectToTestRouteChannel switches a pure_claude channel's test-request traffic to
+// the channel configured in TestRouteChannelId. It only reads the request body to
+// extract user-message text; nothing is rewritten. Any failure (unreadable body,
+// no match, unavailable target) keeps the original channel. Billing/logs follow the
+// returned channel because SetupContextForSelectedChannel re-derives everything from it.
+func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelName string) *model.Channel {
+	if channel == nil {
+		return channel
+	}
+	targetID := claudechannel.TestRouteTargetChannelID(channel.GetSetting())
+	if targetID <= 0 || targetID == channel.Id {
+		return channel
+	}
+	storage, err := common.GetBodyStorage(c)
+	if err != nil {
+		return channel
+	}
+	body, err := storage.Bytes()
+	if err != nil {
+		return channel
+	}
+	if !matchTestRouteBody(c, body) {
+		return channel
+	}
+	target, err := model.CacheGetChannel(targetID)
+	if err != nil || target == nil || target.Status != common.ChannelStatusEnabled {
+		logger.LogInfo(c, fmt.Sprintf("test route: target channel %d unavailable for channel %d (model=%q), keeping original", targetID, channel.Id, modelName))
+		return channel
+	}
+	logger.LogInfo(c, fmt.Sprintf("test route: user=%d model=%q redirected from channel %d to channel %d", c.GetInt("id"), modelName, channel.Id, target.Id))
+	// Remember the original channel so the relay loop can fall back to it when
+	// the target fails (see ShouldFallbackFromTestRouteTarget).
+	markTestRouteRedirect(c, channel.Id, target.Id)
+	return target
+}
+
+// matchTestRouteBody extracts each user message from the body, truncates oversized
+// messages, and reports whether any matches a test-request rule. Truncation is logged
+// at most once per request.
+func matchTestRouteBody(c *gin.Context, body []byte) bool {
+	truncatedLogged := false
+	for _, text := range claudechannel.ExtractUserTexts(body) {
+		if len(text) > claudechannel.TestRouteMaxUserTextBytes {
+			text = claudechannel.TruncateTestRouteText(text)
+			if !truncatedLogged {
+				logger.LogInfo(c, "test route: user message exceeds 64KB, truncated for matching")
+				truncatedLogged = true
+			}
+		}
+		if claudechannel.ShouldTestRoute(text) {
+			return true
+		}
+	}
+	return false
 }
 
 // distillFallbackChannel 解析「蒸馏检测」卡片里配置的那个全局兜底渠道。

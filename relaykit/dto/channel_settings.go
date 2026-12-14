@@ -34,6 +34,13 @@ type ChannelSettings struct {
 	// EnforceMaxTokensThreshold is the max_tokens ceiling below which truncation
 	// applies; requests with a larger max_tokens are left untouched. Default 64.
 	EnforceMaxTokensThreshold int `json:"enforce_max_tokens_threshold,omitempty"`
+	// TestRouteEnabled redirects "is this the real model" probe requests to
+	// TestRouteChannelId instead of this channel. Off by default; only applies when
+	// PureClaude is on.
+	TestRouteEnabled bool `json:"test_route_enabled,omitempty"`
+	// TestRouteChannelId is the target channel id for redirected test requests. Must
+	// be greater than 0 when TestRouteEnabled is on, otherwise the redirect is ignored.
+	TestRouteChannelId int `json:"test_route_channel_id,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`

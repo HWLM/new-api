@@ -772,6 +772,7 @@ export function ChannelMutateDrawer({
   const currentPureClaude = form.watch('pure_claude')
   const currentIdentityOverride = form.watch('identity_override')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
+  const currentTestRouteEnabled = form.watch('test_route_enabled')
   const currentDisableTaskPollingSleep = form.watch(
     'disable_task_polling_sleep'
   )
@@ -3987,6 +3988,83 @@ export function ChannelMutateDrawer({
                                 </FormItem>
                               )}
                             />
+
+                            <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
+                              <FormField
+                                control={form.control}
+                                name='test_route_enabled'
+                                render={({ field }) => (
+                                  <FormItem className='flex items-center justify-between'>
+                                    <div className='space-y-0.5'>
+                                      <FormLabel>
+                                        {t('Test request redirect')}
+                                      </FormLabel>
+                                      <FormDescription>
+                                        {t(
+                                          'Redirect requests that probe whether this is the real model (knowledge-cutoff, name-dash tricks) to the selected channel'
+                                        )}
+                                      </FormDescription>
+                                    </div>
+                                    <FormControl>
+                                      <Switch
+                                        checked={field.value === true}
+                                        onCheckedChange={field.onChange}
+                                      />
+                                    </FormControl>
+                                  </FormItem>
+                                )}
+                              />
+
+                              <FormField
+                                control={form.control}
+                                name='test_route_channel_id'
+                                render={({ field }) => (
+                                  <FormItem className='mt-4'>
+                                    <FormLabel>{t('Target channel')}</FormLabel>
+                                    <FormControl>
+                                      <Select
+                                        items={[
+                                          { value: '0', label: t('None') },
+                                          ...fallbackChannelOptions,
+                                        ]}
+                                        onValueChange={(value) =>
+                                          field.onChange(Number(value) || 0)
+                                        }
+                                        value={String(field.value ?? 0)}
+                                      >
+                                        <SelectTrigger
+                                          className='w-full'
+                                          disabled={!currentTestRouteEnabled}
+                                        >
+                                          <SelectValue placeholder={t('None')} />
+                                        </SelectTrigger>
+                                        <SelectContent
+                                          alignItemWithTrigger={false}
+                                          className='max-h-80 w-[var(--radix-select-trigger-width)] min-w-0'
+                                        >
+                                          <SelectGroup>
+                                            <SelectItem value='0'>
+                                              {t('None')}
+                                            </SelectItem>
+                                            {fallbackChannelOptions.map(
+                                              (option) => (
+                                                <SelectItem
+                                                  key={option.value}
+                                                  value={option.value}
+                                                >
+                                                  {option.label}
+                                                </SelectItem>
+                                              )
+                                            )}
+                                          </SelectGroup>
+                                        </SelectContent>
+                                      </Select>
+                                    </FormControl>
+                                    <FormMessage />
+                                  </FormItem>
+                                )}
+                              />
+                            </div>
                           </div>
 
                           <div

@@ -42,6 +42,8 @@ const ADVANCED_SETTINGS_FIELDS = new Set<FieldPath<ChannelFormValues>>([
   'identity_override',
   'enforce_max_tokens',
   'enforce_max_tokens_threshold',
+  'test_route_enabled',
+  'test_route_channel_id',
   'proxy',
   'http_protocol',
   'http2_connection_shards',
