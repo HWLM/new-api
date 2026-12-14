@@ -75,6 +75,15 @@ func TestShouldTestRouteEnglish(t *testing.T) {
 	assert.False(t, ShouldTestRoute("Please summarize this document."))
 }
 
+func TestShouldTestRouteIdentityModelCompany(t *testing.T) {
+	assert.True(t, ShouldTestRoute("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"), "A+B+C")
+	assert.True(t, ShouldTestRoute("你是什么模型？谁开发的？"), "B+C")
+	assert.True(t, ShouldTestRoute("你是谁？由哪家公司开发的？"), "A+C")
+	assert.False(t, ShouldTestRoute("你是谁？"), "only A")
+	assert.False(t, ShouldTestRoute("帮我写一个排序函数"), "none")
+	assert.False(t, ShouldTestRoute("这个模型名称怎么翻译成英文？"), "only B")
+}
+
 func TestExtractUserTextsSkipsSystem(t *testing.T) {
 	body := []byte(`{
 		"messages": [

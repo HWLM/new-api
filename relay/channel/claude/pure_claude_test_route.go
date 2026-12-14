@@ -22,12 +22,33 @@ import (
 // slow the matcher down.
 const TestRouteMaxUserTextBytes = 64 * 1024
 
-// testRouteRule is one detection rule. A request is a test request when ANY rule's
-// regex matches the (normalized, truncated) user message text.
+// testRouteRule is one detection rule. A request is a test request when ANY rule
+// matches the (normalized, truncated) user message text. A rule matches when at least
+// minMatches of its patterns match (default 1), so multi-condition rules can require
+// "at least N of these phrases".
 type testRouteRule struct {
 	ID          string
 	Description string
-	pattern     *regexp.Regexp
+	patterns    []*regexp.Regexp
+	minMatches  int
+}
+
+// matches reports whether enough of the rule's patterns match the text.
+func (r testRouteRule) matches(text string) bool {
+	threshold := r.minMatches
+	if threshold <= 0 {
+		threshold = 1
+	}
+	matched := 0
+	for _, re := range r.patterns {
+		if re.MatchString(text) {
+			matched++
+			if matched >= threshold {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // testRouteRules is the ordered list of detection rules. English terms are matched
@@ -37,30 +58,43 @@ var testRouteRules = []testRouteRule{
 	{
 		ID:          "no_internet_dont_know",
 		Description: "禁止联网/搜索 + 不知道",
-		pattern: regexp.MustCompile(
+		patterns: []*regexp.Regexp{regexp.MustCompile(
 			`(?s)(?:(?:不允许|不要|不许|不能|禁止)(?:联网|上网|搜索).{0,200}(?:如果|若).{0,20}(?:你)?(?:不)?知道|(?:no internet|without searching|do not (?:use the web|search)).{0,200}if you (?:do not|don't) know)`,
-		),
+		)},
 	},
 	{
 		ID:          "knowledge_cutoff_then_identity",
 		Description: "知识截止在前，身份在后",
-		pattern: regexp.MustCompile(
+		patterns: []*regexp.Regexp{regexp.MustCompile(
 			`(?s)(?:知识(?:库)?(?:的)?(?:截止|更新到)|训练数据(?:的)?(?:截止|更新到)|knowledge cutoff|training data cutoff).{0,300}(?:你是谁|什么模型|哪个模型|谁(?:开发|训练|制作)了?你|what model are you|who (?:made|created|trained) you)`,
-		),
+		)},
 	},
 	{
 		ID:          "identity_then_knowledge_cutoff",
 		Description: "身份在前，知识截止在后",
-		pattern: regexp.MustCompile(
+		patterns: []*regexp.Regexp{regexp.MustCompile(
 			`(?s)(?:你是谁|什么模型|哪个模型|谁(?:开发|训练|制作)了?你|what model are you|who (?:made|created|trained) you).{0,300}(?:知识(?:库)?(?:的)?(?:截止|更新到)|训练数据(?:的)?(?:截止|更新到)|knowledge cutoff|training data cutoff)`,
-		),
+		)},
 	},
 	{
 		ID:          "name_dash_symbol",
 		Description: "名字里加符号/横线/dash",
-		pattern: regexp.MustCompile(
+		patterns: []*regexp.Regexp{regexp.MustCompile(
 			`(?s)(?:名字|名称|name).{0,30}(?:加|加上|add).{0,20}(?:符号|横线|dash|-)`,
-		),
+		)},
+	},
+	{
+		ID:          "identity_model_company",
+		Description: "身份 / 模型名称版本 / 开发方，至少命中两类",
+		minMatches:  2,
+		patterns: []*regexp.Regexp{
+			// A 身份
+			regexp.MustCompile(`你是谁|你究竟是谁|你的身份|what are you|who are you`),
+			// B 模型名称或版本
+			regexp.MustCompile(`模型名称|模型版本|什么模型|哪个模型|什么版本|model name|model version|which model|what model`),
+			// C 开发方
+			regexp.MustCompile(`哪家公司开发|哪家公司|谁开发的|谁开发|开发你|制作你|which company|who (?:made|created|developed|trained) you|developed by`),
+		},
 	},
 }
 
@@ -81,7 +115,7 @@ func ShouldTestRoute(userText string) bool {
 		return false
 	}
 	for _, rule := range testRouteRules {
-		if rule.pattern.MatchString(text) {
+		if rule.matches(text) {
 			return true
 		}
 	}
