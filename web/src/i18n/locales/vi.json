@@ -4775,6 +4775,8 @@
   "Max tokens threshold": "Ngưỡng max_tokens",
   "Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched": "Chỉ cắt các yêu cầu có max_tokens không vượt quá giá trị này; yêu cầu lớn hơn không bị thay đổi",
   "Max tokens threshold must be a positive integer": "Ngưỡng max_tokens phải là số nguyên dương",
+  "Hide upstream identity (claim to be Claude)": "Ẩn danh tính upstream (tự nhận là Claude)",
+  "Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on": "Thêm chỉ thị yêu cầu model tự nhận là Claude do Anthropic phát triển; chỉ có hiệu lực khi bật xử lý Claude thuần",
     "rows": "ban ghi",
     "Rows are user groups, columns are billing groups. Empty cells fall back to the base ratio shown in gray.": "Hàng là nhóm người dùng, cột là nhóm tính phí. Ô trống sẽ dùng hệ số cơ bản hiển thị màu xám.",
     "Rows per page": "Số hàng trên trang",

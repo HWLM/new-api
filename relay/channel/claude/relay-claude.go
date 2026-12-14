@@ -108,6 +108,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	detectPureClaudeIdentityInStreamEvent(c, info, &claudeResponse)
 	if claudeResponse.Type == "content_block_start" {
 		c.Set(claudeStreamContentBlockSeenKey, true)
 	}
@@ -278,6 +279,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	detectPureClaudeIdentityInResponse(c, info, &claudeResponse)
 	maybeMarkClaudeRefusal(c, claudeResponse.StopReason, len(claudeResponse.Content) > 0, claudeResponse.Usage)
 	// enforce-max-tokens: truncate text-only responses for channels that ignore
 	// max_tokens. Runs before the usage block so the truncated output_tokens flow
