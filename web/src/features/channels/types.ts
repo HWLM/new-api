@@ -87,6 +87,7 @@ export interface ChannelSettings {
   pass_through_body_enabled?: boolean
   pure_claude?: boolean
   identity_override?: boolean
+  signature_guard?: 'off' | 'observe' | 'enforce' | string
   system_prompt?: string
   system_prompt_override?: boolean
   http_protocol?: 'auto' | 'http1' | string
