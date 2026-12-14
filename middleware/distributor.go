@@ -420,7 +420,8 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	if channel == nil {
 		return channel
 	}
-	targetID := claudechannel.TestRouteTargetChannelID(channel.GetSetting())
+	settings := channel.GetSetting()
+	targetID := claudechannel.TestRouteTargetChannelID(settings)
 	if targetID <= 0 || targetID == channel.Id {
 		return channel
 	}
@@ -432,7 +433,7 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	if err != nil {
 		return channel
 	}
-	if !matchTestRouteBody(c, body) {
+	if !matchTestRouteBody(c, body, channel.Id, settings.TestRouteRules) {
 		return channel
 	}
 	target, err := model.CacheGetChannel(targetID)
@@ -450,7 +451,7 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 // matchTestRouteBody extracts each user message from the body, truncates oversized
 // messages, and reports whether any matches a test-request rule. Truncation is logged
 // at most once per request.
-func matchTestRouteBody(c *gin.Context, body []byte) bool {
+func matchTestRouteBody(c *gin.Context, body []byte, channelID int, rulesText string) bool {
 	truncatedLogged := false
 	for _, text := range claudechannel.ExtractUserTexts(body) {
 		if len(text) > claudechannel.TestRouteMaxUserTextBytes {
@@ -460,7 +461,7 @@ func matchTestRouteBody(c *gin.Context, body []byte) bool {
 				truncatedLogged = true
 			}
 		}
-		if claudechannel.ShouldTestRoute(text) {
+		if claudechannel.ShouldTestRouteWithRules(text, rulesText, channelID, c) {
 			return true
 		}
 	}

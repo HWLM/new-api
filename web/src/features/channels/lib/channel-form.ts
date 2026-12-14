@@ -40,6 +40,10 @@ import {
   isPositiveInteger,
   normalizeEnforceMaxTokensThreshold,
 } from './enforce-max-tokens'
+import {
+  DEFAULT_TEST_ROUTE_RULES,
+  normalizeTestRouteRulesForStorage,
+} from './test-route-rules'
 
 // ============================================================================
 // Form Validation Schema
@@ -291,6 +295,7 @@ export const channelFormSchema = z
     enforce_max_tokens_threshold: z.number().optional(),
     test_route_enabled: z.boolean().optional(),
     test_route_channel_id: z.number().int().optional(),
+    test_route_rules: z.string().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
     // Type-specific settings (stored in settings JSON)
@@ -551,6 +556,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   enforce_max_tokens_threshold: ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
   test_route_enabled: false,
   test_route_channel_id: 0,
+  test_route_rules: DEFAULT_TEST_ROUTE_RULES,
   system_prompt: '',
   system_prompt_override: false,
   // Type-specific settings
@@ -618,6 +624,7 @@ export function transformChannelToFormDefaults(
       ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
     test_route_enabled: false,
     test_route_channel_id: 0,
+    test_route_rules: DEFAULT_TEST_ROUTE_RULES,
     system_prompt: '',
     system_prompt_override: false,
   }
@@ -651,6 +658,11 @@ export function transformChannelToFormDefaults(
           ),
         test_route_enabled: parsed.test_route_enabled || false,
         test_route_channel_id: parsed.test_route_channel_id || 0,
+        test_route_rules:
+          typeof parsed.test_route_rules === 'string' &&
+          parsed.test_route_rules.length > 0
+            ? parsed.test_route_rules
+            : DEFAULT_TEST_ROUTE_RULES,
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
       }
@@ -885,6 +897,9 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.enforce_max_tokens_threshold,
     test_route_enabled: formData.test_route_enabled || false,
     test_route_channel_id: formData.test_route_channel_id || 0,
+    test_route_rules: normalizeTestRouteRulesForStorage(
+      formData.test_route_rules ?? ''
+    ),
     system_prompt: formData.system_prompt || '',
     system_prompt_override: formData.system_prompt_override || false,
   }

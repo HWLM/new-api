@@ -135,6 +135,7 @@ import {
   getChannels,
   getGroups,
   getPrefillGroups,
+  matchTestRouteRules,
   refreshCodexCredential,
 } from '../../api'
 import {
@@ -169,6 +170,10 @@ import {
   hasAdvancedSettingsErrors,
 } from '../../lib'
 import { ENFORCE_MAX_TOKENS_DEFAULT_LIMIT } from '../../lib/enforce-max-tokens'
+import {
+  DEFAULT_TEST_ROUTE_RULES,
+  isDefaultTestRouteRules,
+} from '../../lib/test-route-rules'
 import {
   collectInvalidStatusCodeEntries,
   collectNewDisallowedStatusCodeRedirects,
@@ -634,6 +639,11 @@ export function ChannelMutateDrawer({
   )
   const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
   const [fetchModelsDialogOpen, setFetchModelsDialogOpen] = useState(false)
+  const [testRouteProbeText, setTestRouteProbeText] = useState('')
+  const [testRouteProbeResult, setTestRouteProbeResult] = useState<string | null>(
+    null
+  )
+  const [testRouteProbeLoading, setTestRouteProbeLoading] = useState(false)
   const [channelKey, setChannelKey] = useState<string | null>(null)
   const [isChannelKeyLoading, setIsChannelKeyLoading] = useState(false)
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
@@ -776,6 +786,7 @@ export function ChannelMutateDrawer({
   const currentSignatureGuard = form.watch('signature_guard')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentTestRouteEnabled = form.watch('test_route_enabled')
+  const currentTestRouteRules = form.watch('test_route_rules')
   const currentDisableTaskPollingSleep = form.watch(
     'disable_task_polling_sleep'
   )
@@ -1666,6 +1677,37 @@ export function ChannelMutateDrawer({
   const isSubmitting = channelMutation.isPending
 
   // Submit handler
+  const handleTestRouteProbe = useCallback(async () => {
+    if (!testRouteProbeText.trim()) {
+      setTestRouteProbeResult(t('Please enter a test message'))
+      return
+    }
+    setTestRouteProbeLoading(true)
+    try {
+      const result = await matchTestRouteRules(
+        currentTestRouteRules ?? '',
+        testRouteProbeText
+      )
+      if (result.error) {
+        setTestRouteProbeResult(
+          t('Rule error: {{error}}', { error: result.error })
+        )
+      } else if (result.hit) {
+        setTestRouteProbeResult(
+          t('Matched: line {{line}}', { line: result.line })
+        )
+      } else {
+        setTestRouteProbeResult(t('No match'))
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : t('Operation failed')
+      setTestRouteProbeResult(t('Rule error: {{error}}', { error: message }))
+    } finally {
+      setTestRouteProbeLoading(false)
+    }
+  }, [currentTestRouteRules, testRouteProbeText, t])
+
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
       // Validate key is required when creating
@@ -1761,6 +1803,35 @@ export function ChannelMutateDrawer({
             data.models = formatModelsArray(updatedModels)
             form.setValue('models', data.models)
           }
+        }
+      }
+
+      // Validate custom test-request detection rules against the Go RE2 parser
+      // (default rules are known-valid and skip the round trip).
+      const testRouteRules = data.test_route_rules ?? ''
+      if (!isDefaultTestRouteRules(testRouteRules)) {
+        try {
+          const validation = await matchTestRouteRules(testRouteRules, '')
+          if (validation.error) {
+            form.setError('test_route_rules', {
+              type: 'manual',
+              message: validation.error,
+            })
+            toast.error(validation.error)
+            return
+          }
+          form.clearErrors('test_route_rules')
+        } catch (error) {
+          const message =
+            error instanceof Error
+              ? error.message
+              : t('Failed to validate recognition rules')
+          form.setError('test_route_rules', {
+            type: 'manual',
+            message,
+          })
+          toast.error(message)
+          return
         }
       }
 
@@ -4135,6 +4206,86 @@ export function ChannelMutateDrawer({
                                   </FormItem>
                                 )}
                               />
+
+                              <FormField
+                                control={form.control}
+                                name='test_route_rules'
+                                render={({ field }) => (
+                                  <FormItem className='mt-4'>
+                                    <FormLabel>{t('Recognition rules')}</FormLabel>
+                                    <FormControl>
+                                      <Textarea
+                                        rows={10}
+                                        className='font-mono text-xs'
+                                        {...field}
+                                        value={field.value ?? ''}
+                                      />
+                                    </FormControl>
+                                    <FormDescription>
+                                      {t(
+                                        'One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use " ;; " inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.'
+                                      )}
+                                    </FormDescription>
+                                    <FormMessage />
+                                    <div className='flex justify-end'>
+                                      <Button
+                                        type='button'
+                                        variant='outline'
+                                        size='sm'
+                                        onClick={() => {
+                                          form.setValue(
+                                            'test_route_rules',
+                                            DEFAULT_TEST_ROUTE_RULES,
+                                            {
+                                              shouldDirty: true,
+                                              shouldValidate: true,
+                                            }
+                                          )
+                                          form.clearErrors('test_route_rules')
+                                          setTestRouteProbeResult(null)
+                                        }}
+                                      >
+                                        {t('Restore default rules')}
+                                      </Button>
+                                    </div>
+                                  </FormItem>
+                                )}
+                              />
+
+                              <div className='mt-4 space-y-2'>
+                                <p className='text-sm font-medium'>
+                                  {t('Test message')}
+                                </p>
+                                <Textarea
+                                  rows={3}
+                                  value={testRouteProbeText}
+                                  onChange={(e) =>
+                                    setTestRouteProbeText(e.target.value)
+                                  }
+                                  placeholder={t(
+                                    'Paste a message to test against the rules above'
+                                  )}
+                                />
+                                <div className='flex items-center gap-2'>
+                                  <Button
+                                    type='button'
+                                    variant='outline'
+                                    size='sm'
+                                    onClick={handleTestRouteProbe}
+                                    disabled={testRouteProbeLoading}
+                                  >
+                                    {testRouteProbeLoading && (
+                                      <Loader2 className='h-3.5 w-3.5 animate-spin' />
+                                    )}
+                                    {t('Test')}
+                                  </Button>
+                                  {testRouteProbeResult && (
+                                    <span className='text-muted-foreground text-xs'>
+                                      {testRouteProbeResult}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
                             </div>
                           </div>
 

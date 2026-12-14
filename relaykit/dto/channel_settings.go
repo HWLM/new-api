@@ -48,6 +48,11 @@ type ChannelSettings struct {
 	// TestRouteChannelId is the target channel id for redirected test requests. Must
 	// be greater than 0 when TestRouteEnabled is on, otherwise the redirect is ignored.
 	TestRouteChannelId int `json:"test_route_channel_id,omitempty"`
+	// TestRouteRules overrides the built-in test-request detection rules for this
+	// channel. Empty string means use the default rules; otherwise it is multi-line
+	// rule text (one Go RE2 regexp per line, "#" comments, or minN: multi-condition
+	// lines). See relay/channel/claude/pure_claude_test_route.go.
+	TestRouteRules string `json:"test_route_rules,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`
