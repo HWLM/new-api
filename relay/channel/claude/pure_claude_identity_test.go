@@ -287,7 +287,7 @@ func TestPureClaudeIdentityStreamDetectionAcrossChunks(t *testing.T) {
 	assert.Contains(t, logText, "WARN")
 	assert.Contains(t, logText, "channel_id=42")
 	assert.Contains(t, logText, "model=claude-opus-4-8")
-	assert.Contains(t, logText, "Ki-ro")
+	assert.Contains(t, logText, "Kiro, your assistant.")
 	assert.Equal(t, 1, strings.Count(logText, "pure_claude identity override"))
 
 	// Further chunks do not duplicate the warning.
@@ -296,4 +296,31 @@ func TestPureClaudeIdentityStreamDetectionAcrossChunks(t *testing.T) {
 		Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: identityStrPtr(" Kiro")},
 	})
 	assert.Equal(t, 1, strings.Count(logBuffer.String(), "pure_claude identity override"))
+}
+
+// TestPureClaudeIdentityStreamDetectionAcrossHyphenatedChunks covers a
+// hyphenated "Ki-ro" variant split across two text deltas.
+func TestPureClaudeIdentityStreamDetectionAcrossHyphenatedChunks(t *testing.T) {
+	logBuffer := capturePureClaudeWarnLog(t)
+	c := identityContext()
+	info := identityInfo(true, true)
+	resetPureClaudeIdentityDetector(c, info)
+
+	detectPureClaudeIdentityInStreamEvent(c, info, &dto.ClaudeResponse{
+		Type:  "content_block_delta",
+		Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: identityStrPtr("I am Ki-")},
+	})
+	assert.Empty(t, logBuffer.String())
+
+	detectPureClaudeIdentityInStreamEvent(c, info, &dto.ClaudeResponse{
+		Type:  "content_block_delta",
+		Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: identityStrPtr("ro speaking.")},
+	})
+
+	logText := logBuffer.String()
+	assert.Contains(t, logText, "WARN")
+	assert.Contains(t, logText, "channel_id=42")
+	assert.Contains(t, logText, "model=claude-opus-4-8")
+	assert.Contains(t, logText, "Ki-ro speaking.")
+	assert.Equal(t, 1, strings.Count(logText, "pure_claude identity override"))
 }
