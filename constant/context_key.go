@@ -133,6 +133,12 @@ const (
 	// emitted its terminal events; the stream scanner should stop reading upstream.
 	ContextKeyEnforceMaxTokensStopped ContextKey = "enforce_max_tokens_stopped"
 
+	// ContextKeyPureClaudeJSONSchema stores the JSON Schema (map[string]any) extracted
+	// from the caller's output_config.format when the pure_claude structured-output
+	// fallback triggers. The request phase writes it; the response phase reads it to
+	// validate and reshape the upstream output.
+	ContextKeyPureClaudeJSONSchema ContextKey = "pure_claude_json_schema"
+
 	// ContextKeyFileSourcesToCleanup stores file sources that need cleanup when request ends
 	ContextKeyFileSourcesToCleanup ContextKey = "file_sources_to_cleanup"
 

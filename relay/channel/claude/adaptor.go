@@ -28,6 +28,7 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
 	if info != nil && info.ChannelSetting.PureClaude {
 		ApplyPureClaudeTransforms(request)
+		applyPureClaudeJSONSchema(c, request)
 	}
 	return request, nil
 }
