@@ -126,6 +126,13 @@ const (
 
 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"
 
+	// ContextKeyCallerMaxTokens records the caller's explicit max_tokens (if any),
+	// captured before any default is applied, for the enforce-max-tokens truncation.
+	ContextKeyCallerMaxTokens ContextKey = "caller_max_tokens"
+	// ContextKeyEnforceMaxTokensStopped marks that the enforce-max-tokens truncation
+	// emitted its terminal events; the stream scanner should stop reading upstream.
+	ContextKeyEnforceMaxTokensStopped ContextKey = "enforce_max_tokens_stopped"
+
 	// ContextKeyFileSourcesToCleanup stores file sources that need cleanup when request ends
 	ContextKeyFileSourcesToCleanup ContextKey = "file_sources_to_cleanup"
 

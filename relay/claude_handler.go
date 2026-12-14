@@ -36,6 +36,12 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewError(fmt.Errorf("failed to copy request to ClaudeRequest: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
+	// 记录调用方显式传的 max_tokens（未传则为 0），供 enforce-max-tokens 截断用。
+	// 必须在应用默认 max_tokens 之前记录，否则无法区分「调用方传了短预算」和「没传」。
+	if request.MaxTokens != nil && *request.MaxTokens > 0 {
+		common.SetContextKey(c, constant.ContextKeyCallerMaxTokens, int(*request.MaxTokens))
+	}
+
 	err = helper.ModelMappedHelper(c, info, request)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())

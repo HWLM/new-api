@@ -1,0 +1,203 @@
+package claude
+
+import (
+	"github.com/gin-gonic/gin"
+
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relay/helper"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
+)
+
+// enforceMaxTokensTrackerKey is the gin context key for the streaming truncation
+// state. Only created when the channel enables enforce-max-tokens.
+const enforceMaxTokensTrackerKey = "enforce_max_tokens_tracker"
+
+// enforceMaxTokensTarget returns the caller's max_tokens to enforce, or 0 when
+// the feature should not apply: switch off, caller sent no max_tokens, or the
+// caller's max_tokens exceeds the channel threshold.
+func enforceMaxTokensTarget(c *gin.Context, info *relaycommon.RelayInfo) int {
+	if info == nil || info.ChannelMeta == nil || !info.ChannelSetting.EnforceMaxTokens {
+		return 0
+	}
+	caller := common.GetContextKeyInt(c, constant.ContextKeyCallerMaxTokens)
+	if caller <= 0 {
+		return 0
+	}
+	if caller > info.ChannelSetting.GetEnforceMaxTokensThreshold() {
+		return 0
+	}
+	return caller
+}
+
+// enforceMaxTokensTracker holds streaming state so output text can be truncated
+// to the caller's max_tokens once the estimated token count crosses it.
+type enforceMaxTokensTracker struct {
+	target       int    // max_tokens to enforce
+	model        string // for local token estimation
+	emitted      string // text already forwarded to the client
+	disabled     bool   // saw a thinking/tool block; abort truncation
+	truncated    bool   // already emitted the terminal truncation events
+	outputTokens int    // estimated output tokens after truncation
+}
+
+func (t *enforceMaxTokensTracker) estimate(text string) int {
+	return service.EstimateTokenByModel(t.model, text)
+}
+
+// getOrCreateEnforceTracker returns the tracker for this stream, or nil when the
+// feature does not apply to this request.
+func getOrCreateEnforceTracker(c *gin.Context, info *relaycommon.RelayInfo) *enforceMaxTokensTracker {
+	if v, ok := c.Get(enforceMaxTokensTrackerKey); ok {
+		if t, ok := v.(*enforceMaxTokensTracker); ok {
+			return t
+		}
+	}
+	target := enforceMaxTokensTarget(c, info)
+	if target <= 0 {
+		return nil
+	}
+	t := &enforceMaxTokensTracker{target: target, model: info.GetUpstreamModelName()}
+	c.Set(enforceMaxTokensTrackerKey, t)
+	return t
+}
+
+// truncateTextToTokens returns the longest rune-boundary prefix of text whose
+// estimated token count is <= maxTokens, via binary search over rune length.
+func truncateTextToTokens(text string, maxTokens int, model string) string {
+	if text == "" || maxTokens <= 0 {
+		return ""
+	}
+	if service.EstimateTokenByModel(model, text) <= maxTokens {
+		return text
+	}
+	runes := []rune(text)
+	lo, hi := 0, len(runes)
+	for lo+1 < hi {
+		mid := (lo + hi) / 2
+		if service.EstimateTokenByModel(model, string(runes[:mid])) <= maxTokens {
+			lo = mid
+		} else {
+			hi = mid
+		}
+	}
+	return string(runes[:lo])
+}
+
+// enforceStreamStep processes one Claude stream event. It returns true when the
+// event was fully forwarded (or swallowed) here and the caller must skip the
+// normal forwarding path. When truncation triggers it emits the terminal
+// content_block_stop / message_delta / message_stop and marks the context so the
+// scanner stops reading the upstream body.
+//
+// When the feature does not apply, or the event is not a text delta, it returns
+// false and the caller forwards normally.
+func enforceStreamStep(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo, claudeResponse *dto.ClaudeResponse) bool {
+	tracker := getOrCreateEnforceTracker(c, info)
+	if tracker == nil || tracker.disabled || tracker.truncated {
+		return false
+	}
+
+	switch claudeResponse.Type {
+	case "content_block_start":
+		// Only text blocks may be truncated. A thinking/tool block aborts
+		// truncation for the whole stream (a truncated tool call would be broken).
+		if claudeResponse.ContentBlock != nil && claudeResponse.ContentBlock.Type != dto.ContentTypeText {
+			tracker.disabled = true
+		}
+		return false
+
+	case "content_block_delta":
+		if claudeResponse.Delta == nil {
+			return false
+		}
+		if claudeResponse.Delta.Type != "text_delta" || claudeResponse.Delta.Text == nil {
+			// thinking_delta / input_json_delta / anything non-text: abort truncation.
+			tracker.disabled = true
+			return false
+		}
+		deltaText := *claudeResponse.Delta.Text
+		accumulated := tracker.emitted + deltaText
+		if tracker.estimate(accumulated) <= tracker.target {
+			tracker.emitted = accumulated
+			return false
+		}
+
+		// Budget crossed. Emit the longest in-budget prefix of THIS delta, then
+		// synthesize the terminal events and stop the stream.
+		truncated := truncateTextToTokens(accumulated, tracker.target, tracker.model)
+		remainder := truncated[len(tracker.emitted):]
+		tracker.emitted = truncated
+		tracker.truncated = true
+		tracker.outputTokens = tracker.estimate(truncated)
+
+		// Update the shared response info for billing/fallback.
+		claudeInfo.ResponseText.WriteString(remainder)
+		claudeInfo.Usage.CompletionTokens = tracker.outputTokens
+		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
+		claudeInfo.Done = true
+
+		if remainder != "" {
+			truncatedResp := *claudeResponse
+			truncatedText := remainder
+			truncatedResp.Delta = &dto.ClaudeMediaMessage{Type: "text_delta", Text: &truncatedText}
+			truncatedData, err := common.Marshal(truncatedResp)
+			if err == nil {
+				helper.ClaudeChunkData(c, truncatedResp, string(truncatedData))
+			}
+		}
+
+		// Synthesize the terminal events.
+		stopReason := "max_tokens"
+		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "content_block_stop", Index: claudeResponse.Index})
+		_ = helper.ClaudeData(c, dto.ClaudeResponse{
+			Type:  "message_delta",
+			Delta: &dto.ClaudeMediaMessage{StopReason: &stopReason},
+			Usage: &dto.ClaudeUsage{
+				InputTokens:  claudeInfo.Usage.PromptTokens,
+				OutputTokens: tracker.outputTokens,
+			},
+		})
+		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "message_stop"})
+
+		// Signal ClaudeStreamHandler to stop reading the upstream body.
+		common.SetContextKey(c, constant.ContextKeyEnforceMaxTokensStopped, true)
+		return true
+	}
+
+	return false
+}
+
+// enforceNonStream truncates a full (non-streaming) Claude response in place when
+// every content block is text and the estimated output exceeds the target. It
+// returns true when the response was rewritten (stop_reason and usage updated).
+func enforceNonStream(c *gin.Context, info *relaycommon.RelayInfo, claudeResponse *dto.ClaudeResponse) bool {
+	if claudeResponse == nil {
+		return false
+	}
+	target := enforceMaxTokensTarget(c, info)
+	if target <= 0 {
+		return false
+	}
+	model := info.GetUpstreamModelName()
+	var total string
+	for _, block := range claudeResponse.Content {
+		if block.Type != dto.ContentTypeText || block.Text == nil {
+			// Any thinking/tool block: do not truncate (would break tool calls).
+			return false
+		}
+		total += *block.Text
+	}
+	if service.EstimateTokenByModel(model, total) <= target {
+		return false
+	}
+	truncated := truncateTextToTokens(total, target, model)
+	claudeResponse.Content = []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &truncated}}
+	claudeResponse.StopReason = "max_tokens"
+	if claudeResponse.Usage != nil {
+		claudeResponse.Usage.OutputTokens = service.EstimateTokenByModel(model, truncated)
+	}
+	return true
+}

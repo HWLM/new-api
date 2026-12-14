@@ -22,6 +22,13 @@ type ChannelSettings struct {
 	// to adaptive + output_config.effort, and PDF document blocks flattened to
 	// text. Off by default; when off the request is forwarded untouched.
 	PureClaude bool `json:"pure_claude,omitempty"`
+	// EnforceMaxTokens truncates upstream output to the caller's max_tokens on
+	// channels that do not respect it. Off by default. Only applies when the
+	// caller's max_tokens is at most EnforceMaxTokensThreshold.
+	EnforceMaxTokens bool `json:"enforce_max_tokens,omitempty"`
+	// EnforceMaxTokensThreshold is the max_tokens ceiling below which truncation
+	// applies; requests with a larger max_tokens are left untouched. Default 64.
+	EnforceMaxTokensThreshold int `json:"enforce_max_tokens_threshold,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`
@@ -34,7 +41,21 @@ const (
 	HTTPProtocolAuto         = "auto"
 	HTTPProtocolHTTP1        = "http1"
 	MaxHTTP2ConnectionShards = 8
+
+	// defaultEnforceMaxTokensThreshold is the max_tokens ceiling below which the
+	// enforce-max-tokens truncation applies, when the channel leaves the
+	// threshold unset (zero).
+	defaultEnforceMaxTokensThreshold = 64
 )
+
+// GetEnforceMaxTokensThreshold returns the channel's truncation threshold, or
+// the default (64) when unset or non-positive.
+func (s *ChannelSettings) GetEnforceMaxTokensThreshold() int {
+	if s == nil || s.EnforceMaxTokensThreshold <= 0 {
+		return defaultEnforceMaxTokensThreshold
+	}
+	return s.EnforceMaxTokensThreshold
+}
 
 // ValidateHTTPTransport validates save-time HTTP transport channel settings.
 func (s *ChannelSettings) ValidateHTTPTransport() error {

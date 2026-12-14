@@ -118,6 +118,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 		maybeMarkClaudeRefusal(c, *claudeResponse.Delta.StopReason, streamHasContent, claudeResponse.Usage)
 	}
+	if info.RelayFormat == types.RelayFormatClaude && enforceStreamStep(c, info, claudeInfo, &claudeResponse) {
+		// Truncation emitted its terminal events (and marked the context so the
+		// stream scanner stops reading upstream). Skip normal forwarding.
+		return nil
+	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
 
@@ -223,6 +228,10 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		err = HandleStreamResponseData(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
+		} else if common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped) {
+			// enforce-max-tokens truncated the output and emitted the terminal
+			// events; stop reading the upstream body normally (no error).
+			sr.Stop(nil)
 		}
 	})
 	if err != nil {
@@ -255,6 +264,10 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
 	maybeMarkClaudeRefusal(c, claudeResponse.StopReason, len(claudeResponse.Content) > 0, claudeResponse.Usage)
+	// enforce-max-tokens: truncate text-only responses for channels that ignore
+	// max_tokens. Runs before the usage block so the truncated output_tokens flow
+	// into billing.
+	truncated := enforceNonStream(c, info, &claudeResponse)
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
 	}
@@ -279,7 +292,14 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	case types.RelayFormatClaude:
-		responseData = data
+		if truncated {
+			responseData, err = common.Marshal(&claudeResponse)
+			if err != nil {
+				return types.NewError(err, types.ErrorCodeBadResponseBody)
+			}
+		} else {
+			responseData = data
+		}
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {
