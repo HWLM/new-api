@@ -281,10 +281,14 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	maybeMarkClaudeRefusal(c, claudeResponse.StopReason, len(claudeResponse.Content) > 0, claudeResponse.Usage)
 	// enforce-max-tokens: truncate text-only responses for channels that ignore
 	// max_tokens. Runs before the usage block so the truncated output_tokens flow
-	// into billing.
-	truncated := enforceNonStream(c, info, &claudeResponse)
-	// pure_claude structured-output fallback: validate and reshape after truncation,
-	// so a truncated response is validated on its final text.
+	// into billing. Structured output disables truncation: a truncated JSON would be
+	// invalid, so when the schema fallback triggered we skip truncation entirely.
+	_, schemaTriggered := pureClaudeJSONSchemaFromContext(c)
+	truncated := false
+	if !schemaTriggered {
+		truncated = enforceNonStream(c, info, &claudeResponse)
+	}
+	// pure_claude structured-output fallback: validate and reshape.
 	schemaRewritten, schemaErr := pureClaudeEnforceJSONSchemaNonStream(c, &claudeResponse)
 	if schemaErr != nil {
 		return schemaErr

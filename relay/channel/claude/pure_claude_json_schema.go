@@ -31,8 +31,17 @@ const (
 	pureClaudeJSONSchemaMaxBufferBytes = 8 << 20 // 8 MiB
 
 	// pureClaudeJSONSchemaInstruction is appended to the system prompt (as a text
-	// block) to ask the model to emit only the JSON object conforming to the schema.
+	// block) as a fallback when the request already carries its own tools.
 	pureClaudeJSONSchemaInstruction = "You must respond with a single JSON object that strictly conforms to the following JSON Schema. Output only the JSON object: no Markdown code fences, no explanation, and no text before or after it.\n\nJSON Schema:\n%s"
+
+	// pureClaudeJSONSchemaToolName is the fixed internal tool name used to ask the
+	// model for a structured result. The channel (Kiro) proved far more reliable at
+	// emitting schema-conforming JSON through a forced tool call than through a
+	// prompt, so this is the primary path.
+	pureClaudeJSONSchemaToolName = "submit_result"
+
+	// pureClaudeJSONSchemaToolDescription is the tool description sent upstream.
+	pureClaudeJSONSchemaToolDescription = "Submit the final structured result, conforming to the required JSON Schema."
 
 	// pureClaudeJSONSchemaInvalidMessage is the fixed, Chinese error message returned
 	// to the caller when the upstream output does not conform. It never contains the
@@ -99,11 +108,18 @@ func appendPureClaudeSystemText(request *dto.ClaudeRequest, text string) {
 	request.System = append(request.ParseSystem(), block)
 }
 
-// applyPureClaudeJSONSchema rewrites the request for the structured-output fallback:
-// it keeps output_config untouched and appends a text block to the system prompt that
-// instructs the model to emit only JSON conforming to the schema. It also stashes the
-// schema in the gin context so the response phase can validate and reshape the output.
-// It returns true when the fallback triggered.
+// pureClaudeHasTools reports whether the request already carries tools, in which case
+// the fallback must not inject its own forced tool (it would block the caller's tools).
+func pureClaudeHasTools(request *dto.ClaudeRequest) bool {
+	return request != nil && len(request.GetTools()) > 0
+}
+
+// applyPureClaudeJSONSchema rewrites the request for the structured-output fallback.
+// It keeps output_config untouched and asks the model for a schema-conforming JSON
+// result: by default it injects a forced tool whose input_schema is the caller's
+// schema; when the request already has tools it falls back to a system prompt
+// instruction. It stashes the schema in the gin context so the response phase can
+// validate and reshape the output. It returns true when the fallback triggered.
 func applyPureClaudeJSONSchema(c *gin.Context, request *dto.ClaudeRequest) bool {
 	if request == nil {
 		return false
@@ -112,11 +128,22 @@ func applyPureClaudeJSONSchema(c *gin.Context, request *dto.ClaudeRequest) bool 
 	if !ok {
 		return false
 	}
-	instruction := pureClaudeJSONSchemaInstructionText(schema)
-	if instruction == "" {
-		return false
+	if pureClaudeHasTools(request) {
+		// Existing tools: forcing our injected tool would prevent the model from
+		// calling the caller's own tools, so fall back to the prompt approach.
+		instruction := pureClaudeJSONSchemaInstructionText(schema)
+		if instruction == "" {
+			return false
+		}
+		appendPureClaudeSystemText(request, instruction)
+	} else {
+		request.AddTool(dto.Tool{
+			Name:        pureClaudeJSONSchemaToolName,
+			Description: pureClaudeJSONSchemaToolDescription,
+			InputSchema: schema,
+		})
+		request.ToolChoice = map[string]any{"type": "tool", "name": pureClaudeJSONSchemaToolName}
 	}
-	appendPureClaudeSystemText(request, instruction)
 	common.SetContextKey(c, constant.ContextKeyPureClaudeJSONSchema, schema)
 	return true
 }
@@ -377,12 +404,13 @@ func pureClaudeJSONSchemaInvalid(c *gin.Context, reason, upstreamText string) *t
 }
 
 // pureClaudeRewriteClaudeResponseForSchema replaces the response content with a single
-// text block carrying the compact JSON.
+// text block carrying the compact JSON, and normalizes the stop reason to end_turn.
 func pureClaudeRewriteClaudeResponseForSchema(claudeResponse *dto.ClaudeResponse, compactJSON string) {
 	claudeResponse.Content = []dto.ClaudeMediaMessage{{
 		Type: dto.ContentTypeText,
 		Text: &compactJSON,
 	}}
+	claudeResponse.StopReason = "end_turn"
 }
 
 // pureClaudeAddJSONSchemaNullFields adds container/stop_details/diagnostics=null to a
@@ -403,37 +431,66 @@ func pureClaudeAddJSONSchemaNullFields(data []byte) ([]byte, error) {
 	return []byte(str), nil
 }
 
-// pureClaudeCollectResponseText concatenates the text blocks of a full response, and
-// reports whether any tool_use block is present.
-func pureClaudeCollectResponseText(claudeResponse *dto.ClaudeResponse) (string, bool) {
+// pureClaudeCollectText concatenates the text blocks of a full response (thinking
+// blocks are skipped: they are not part of the validated output).
+func pureClaudeCollectText(claudeResponse *dto.ClaudeResponse) string {
 	var builder strings.Builder
-	hasTool := false
 	for _, block := range claudeResponse.Content {
-		switch block.Type {
-		case dto.ContentTypeText:
-			if block.Text != nil {
-				builder.WriteString(*block.Text)
-			}
-		case "tool_use":
-			hasTool = true
+		if block.Type == dto.ContentTypeText && block.Text != nil {
+			builder.WriteString(*block.Text)
 		}
 	}
-	return builder.String(), hasTool
+	return builder.String()
+}
+
+// pureClaudeFindToolUseInput returns the input of the injected tool_use block, if the
+// response called it.
+func pureClaudeFindToolUseInput(claudeResponse *dto.ClaudeResponse) (any, bool) {
+	if claudeResponse == nil {
+		return nil, false
+	}
+	for _, block := range claudeResponse.Content {
+		if block.Type == "tool_use" && block.Name == pureClaudeJSONSchemaToolName {
+			return block.Input, true
+		}
+	}
+	return nil, false
+}
+
+// compactJSONValue marshals a parsed JSON value into compact JSON.
+func compactJSONValue(v any) (string, error) {
+	b, err := json.Marshal(v)
+	if err != nil {
+		return "", err
+	}
+	return string(b), nil
 }
 
 // pureClaudeEnforceJSONSchemaNonStream validates a full (non-streaming) Claude
-// response against the schema stored in context, then reshapes it. It runs after
-// enforceNonStream so a truncated response is validated on its final text. It returns
-// true when it rewrote the response, and an error when the output is invalid.
+// response against the schema stored in context, then reshapes it. It prefers the
+// injected tool_use input and falls back to extracting JSON from text blocks. It
+// returns true when it rewrote the response, and an error when the output is invalid.
 func pureClaudeEnforceJSONSchemaNonStream(c *gin.Context, claudeResponse *dto.ClaudeResponse) (bool, *types.NewAPIError) {
 	schema, ok := pureClaudeJSONSchemaFromContext(c)
 	if !ok || claudeResponse == nil {
 		return false, nil
 	}
-	text, hasTool := pureClaudeCollectResponseText(claudeResponse)
-	if hasTool {
-		return false, pureClaudeJSONSchemaInvalid(c, "response contains a tool_use block", text)
+
+	// Preferred path: the injected tool_use block.
+	if input, found := pureClaudeFindToolUseInput(claudeResponse); found {
+		compact, err := compactJSONValue(input)
+		if err != nil {
+			return false, pureClaudeJSONSchemaInvalid(c, "tool_use input is not valid JSON: "+err.Error(), "")
+		}
+		if err := validateJSONAgainstSchema(input, schema); err != nil {
+			return false, pureClaudeJSONSchemaInvalid(c, err.Error(), compact)
+		}
+		pureClaudeRewriteClaudeResponseForSchema(claudeResponse, compact)
+		return true, nil
 	}
+
+	// Fallback: extract JSON from text blocks.
+	text := pureClaudeCollectText(claudeResponse)
 	compact, value, ok := extractCompactJSON(text)
 	if !ok {
 		return false, pureClaudeJSONSchemaInvalid(c, "no JSON object found in response", text)
@@ -446,18 +503,17 @@ func pureClaudeEnforceJSONSchemaNonStream(c *gin.Context, claudeResponse *dto.Cl
 }
 
 // pureClaudeStreamReduction is the collapsed, format-independent view of a buffered
-// Claude stream, ready for truncation, validation, and canonical replay.
+// Claude stream, ready for validation and canonical replay.
 type pureClaudeStreamReduction struct {
 	id            string
 	model         string
 	text          string
-	stopReason    string
+	toolUseName   string
+	toolInput     string
 	inputTokens   int
 	outputTokens  int
 	cacheRead     int
 	cacheCreation int
-	sawThinking   bool
-	sawToolUse    bool
 	thinking      []claudeEmitEvent
 }
 
@@ -468,27 +524,8 @@ type claudeEmitEvent struct {
 	data string
 }
 
-// applyEnforceMaxTokens truncates the reduced text to the caller's max_tokens when the
-// enforce-max-tokens feature also triggered, so validation sees the final truncated
-// text. Truncation is abandoned (matching enforceStreamStep) when any thinking block
-// was seen.
-func (r *pureClaudeStreamReduction) applyEnforceMaxTokens(c *gin.Context, info *relaycommon.RelayInfo) {
-	target := enforceMaxTokensTarget(c, info)
-	if target <= 0 || r.sawThinking || r.sawToolUse || r.text == "" {
-		return
-	}
-	model := info.GetUpstreamModelName()
-	if service.EstimateTokenByModel(model, r.text) <= target {
-		return
-	}
-	r.text = truncateTextToTokens(r.text, target, model)
-	r.stopReason = "max_tokens"
-	r.outputTokens = service.EstimateTokenByModel(model, r.text)
-}
-
 // reduceClaudeStream parses buffered SSE events into a single reduction. Unparseable
-// events are skipped; a tool_use block is recorded but never fails here (validation
-// decides).
+// events are skipped; the text and the (first) tool_use input are accumulated.
 func reduceClaudeStream(events []string) *pureClaudeStreamReduction {
 	r := &pureClaudeStreamReduction{}
 	pendingThinking := false
@@ -517,14 +554,20 @@ func reduceClaudeStream(events []string) *pureClaudeStreamReduction {
 				pendingThinking = false
 			case "thinking":
 				pendingThinking = true
-				r.sawThinking = true
 				r.thinking = append(r.thinking, claudeEmitEvent{resp: ev, data: data})
 			case "tool_use":
 				pendingThinking = false
-				r.sawToolUse = true
+				if r.toolUseName == "" {
+					r.toolUseName = ev.ContentBlock.Name
+					// Some upstreams put the whole input inline in the start block.
+					if ev.ContentBlock.Input != nil {
+						if b, err := json.Marshal(ev.ContentBlock.Input); err == nil && string(b) != "{}" && string(b) != "null" {
+							r.toolInput = string(b)
+						}
+					}
+				}
 			default:
 				pendingThinking = false
-				r.sawToolUse = true
 			}
 		case "content_block_delta":
 			if ev.Delta == nil {
@@ -536,10 +579,11 @@ func reduceClaudeStream(events []string) *pureClaudeStreamReduction {
 					r.text += *ev.Delta.Text
 				}
 			case "input_json_delta":
-				r.sawToolUse = true
+				if ev.Delta.PartialJson != nil {
+					r.toolInput += *ev.Delta.PartialJson
+				}
 			default:
 				// thinking_delta / signature_delta and other non-text deltas.
-				r.sawThinking = true
 				r.thinking = append(r.thinking, claudeEmitEvent{resp: ev, data: data})
 			}
 		case "content_block_stop":
@@ -548,9 +592,6 @@ func reduceClaudeStream(events []string) *pureClaudeStreamReduction {
 			}
 			pendingThinking = false
 		case "message_delta":
-			if ev.Delta != nil && ev.Delta.StopReason != nil {
-				r.stopReason = *ev.Delta.StopReason
-			}
 			if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
 				r.outputTokens = ev.Usage.OutputTokens
 			}
@@ -623,10 +664,11 @@ func populateClaudeInfoForJSONSchemaStream(info *relaycommon.RelayInfo, claudeIn
 	claudeInfo.Done = true
 }
 
-// pureClaudeStreamWithJSONSchema buffers the whole upstream stream, applies the
-// enforce-max-tokens truncation when it also triggered, validates the final text
-// against the schema, then either replays a canonical stream (pass) or returns a 502
-// error (fail). It writes nothing to the client until validation completes.
+// pureClaudeStreamWithJSONSchema buffers the whole upstream stream, validates the
+// final result against the schema, then either replays a canonical stream (pass) or
+// returns a 502 error (fail). It writes nothing to the client until validation
+// completes. Structured output disables enforce-max-tokens truncation: a truncated
+// JSON would be invalid, so this path never truncates.
 func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) *types.NewAPIError {
 	schema, ok := pureClaudeJSONSchemaFromContext(c)
 	if !ok {
@@ -640,17 +682,31 @@ func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *r
 	}
 
 	reduced := reduceClaudeStream(events)
-	if reduced.sawToolUse {
-		return pureClaudeJSONSchemaInvalid(c, "response contains a tool_use block", reduced.text)
-	}
-	reduced.applyEnforceMaxTokens(c, info)
 
-	compact, value, ok := extractCompactJSON(reduced.text)
-	if !ok {
-		return pureClaudeJSONSchemaInvalid(c, "no JSON object found in response", reduced.text)
-	}
-	if err := validateJSONAgainstSchema(value, schema); err != nil {
-		return pureClaudeJSONSchemaInvalid(c, err.Error(), reduced.text)
+	var compact string
+	if reduced.toolUseName == pureClaudeJSONSchemaToolName && reduced.toolInput != "" {
+		var value any
+		if err := json.Unmarshal([]byte(reduced.toolInput), &value); err != nil {
+			return pureClaudeJSONSchemaInvalid(c, "tool_use input is not valid JSON: "+err.Error(), reduced.toolInput)
+		}
+		compactJSON, err := compactJSONValue(value)
+		if err != nil {
+			return pureClaudeJSONSchemaInvalid(c, "tool_use input is not valid JSON: "+err.Error(), reduced.toolInput)
+		}
+		if err := validateJSONAgainstSchema(value, schema); err != nil {
+			return pureClaudeJSONSchemaInvalid(c, err.Error(), compactJSON)
+		}
+		compact = compactJSON
+	} else {
+		var value any
+		var ok bool
+		compact, value, ok = extractCompactJSON(reduced.text)
+		if !ok {
+			return pureClaudeJSONSchemaInvalid(c, "no JSON object found in response", reduced.text)
+		}
+		if err := validateJSONAgainstSchema(value, schema); err != nil {
+			return pureClaudeJSONSchemaInvalid(c, err.Error(), reduced.text)
+		}
 	}
 
 	populateClaudeInfoForJSONSchemaStream(info, claudeInfo, reduced)
@@ -746,11 +802,8 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 		return err
 	}
 
-	// message_delta
-	stopReason := r.stopReason
-	if stopReason == "" {
-		stopReason = "end_turn"
-	}
+	// message_delta (structured output is never truncated, so always end_turn)
+	stopReason := "end_turn"
 	if err := emit(claudeEmitEvent{resp: dto.ClaudeResponse{
 		Type:  "message_delta",
 		Delta: &dto.ClaudeMediaMessage{StopReason: &stopReason},

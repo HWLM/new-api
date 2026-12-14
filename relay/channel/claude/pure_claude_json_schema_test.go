@@ -94,7 +94,7 @@ func TestPureClaudeExtractJSONSchema(t *testing.T) {
 	}
 }
 
-func TestApplyPureClaudeJSONSchemaNoSystem(t *testing.T) {
+func TestApplyPureClaudeJSONSchemaInjectsTool(t *testing.T) {
 	c, _ := testSchemaContext()
 	req := &dto.ClaudeRequest{
 		Model:        "claude-test",
@@ -102,27 +102,35 @@ func TestApplyPureClaudeJSONSchemaNoSystem(t *testing.T) {
 	}
 	originalCfg := string(req.OutputConfig)
 
-	ok := applyPureClaudeJSONSchema(c, req)
-	require.True(t, ok)
+	require.True(t, applyPureClaudeJSONSchema(c, req))
 
-	blocks, ok2 := req.System.([]dto.ClaudeMediaMessage)
-	require.True(t, ok2)
-	require.Len(t, blocks, 1)
-	assert.Equal(t, dto.ContentTypeText, blocks[0].Type)
-	assert.Contains(t, blocks[0].GetText(), "JSON Schema")
-	// output_config must be preserved unchanged.
+	// Tool path: no system text added, output_config preserved.
+	assert.Nil(t, req.System)
 	assert.Equal(t, originalCfg, string(req.OutputConfig))
+	// One tool injected with the schema as input_schema, and forced tool_choice.
+	tools := req.GetTools()
+	require.Len(t, tools, 1)
+	tool, ok := tools[0].(dto.Tool)
+	require.True(t, ok)
+	assert.Equal(t, pureClaudeJSONSchemaToolName, tool.Name)
+	assert.Equal(t, "object", tool.InputSchema["type"])
+	assert.Equal(t, map[string]any{"type": "tool", "name": pureClaudeJSONSchemaToolName}, req.ToolChoice)
 }
 
-func TestApplyPureClaudeJSONSchemaWithStringSystem(t *testing.T) {
+func TestApplyPureClaudeJSONSchemaFallsBackToPromptWithTools(t *testing.T) {
 	c, _ := testSchemaContext()
 	req := &dto.ClaudeRequest{
 		Model:        "claude-test",
 		System:       "you are helpful",
 		OutputConfig: testOutputConfig(testJSONSchema()),
 	}
+	req.AddTool(dto.Tool{Name: "existing_tool", InputSchema: map[string]any{"type": "object"}})
 
 	require.True(t, applyPureClaudeJSONSchema(c, req))
+
+	// Fallback: no forced tool_choice, no injected tool; system gets the instruction.
+	assert.Nil(t, req.ToolChoice)
+	assert.Len(t, req.GetTools(), 1)
 
 	blocks, ok := req.System.([]dto.ClaudeMediaMessage)
 	require.True(t, ok)
@@ -236,17 +244,38 @@ func TestPureClaudeEnforceJSONSchemaNonStreamInvalid(t *testing.T) {
 	assert.NotContains(t, err.Error(), "自由格式")
 }
 
-func TestPureClaudeEnforceJSONSchemaNonStreamToolUse(t *testing.T) {
+func TestPureClaudeEnforceJSONSchemaNonStreamToolUsePass(t *testing.T) {
 	c, _ := testSchemaContext()
-	text := `{"customer":"张三"}`
+	resp := &dto.ClaudeResponse{
+		Type: "message",
+		Content: []dto.ClaudeMediaMessage{
+			{Type: "tool_use", Name: pureClaudeJSONSchemaToolName, Input: map[string]any{
+				"customer": "张三",
+				"items":    []any{map[string]any{"name": "苹果", "quantity": float64(2)}},
+			}},
+		},
+		StopReason: "tool_use",
+	}
+
+	rewritten, err := pureClaudeEnforceJSONSchemaNonStream(c, resp)
+	require.NoError(t, err)
+	assert.True(t, rewritten)
+	require.Len(t, resp.Content, 1)
+	assert.Equal(t, dto.ContentTypeText, resp.Content[0].Type)
+	assert.Equal(t, "end_turn", resp.StopReason)
+	assert.JSONEq(t, `{"customer":"张三","items":[{"name":"苹果","quantity":2}]}`, resp.Content[0].GetText())
+}
+
+func TestPureClaudeEnforceJSONSchemaNonStreamUnexpectedToolUse(t *testing.T) {
+	c, _ := testSchemaContext()
 	resp := &dto.ClaudeResponse{
 		Type: "message",
 		Content: []dto.ClaudeMediaMessage{
 			{Type: "tool_use", Name: "lookup", Input: map[string]any{"q": "x"}},
-			{Type: dto.ContentTypeText, Text: &text},
 		},
 	}
 
+	// No injected tool_use → falls back to text extraction; there is no text.
 	rewritten, err := pureClaudeEnforceJSONSchemaNonStream(c, resp)
 	require.Error(t, err)
 	assert.False(t, rewritten)
@@ -256,6 +285,46 @@ func TestPureClaudeAddJSONSchemaNullFields(t *testing.T) {
 	out, err := pureClaudeAddJSONSchemaNullFields([]byte(`{"type":"message","content":[]}`))
 	require.NoError(t, err)
 	assert.JSONEq(t, `{"type":"message","content":[],"container":null,"stop_details":null,"diagnostics":null}`, string(out))
+}
+
+func TestHandleClaudeResponseDataSchemaDisablesTruncation(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	// Structured output triggers.
+	common.SetContextKey(c, constant.ContextKeyPureClaudeJSONSchema, testJSONSchema())
+	// enforce-max-tokens would truncate to 5 tokens if it ran.
+	common.SetContextKey(c, constant.ContextKeyCallerMaxTokens, 5)
+
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "claude-opus-4-8",
+			ChannelSetting: dto.ChannelSettings{
+				EnforceMaxTokens:          true,
+				EnforceMaxTokensThreshold: 64,
+			},
+		},
+		RelayFormat: types.RelayFormatClaude,
+	}
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	longText := `{"customer":"张三张三张三张三张三张三张三张三张三张三","items":[{"name":"苹果","quantity":2}]}`
+	resp := dto.ClaudeResponse{
+		Type:      "message",
+		Content:   []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &longText}},
+		StopReason: "end_turn",
+		Usage:      &dto.ClaudeUsage{InputTokens: 20, OutputTokens: 30},
+	}
+	body, _ := common.Marshal(resp)
+
+	require.Nil(t, HandleClaudeResponseData(c, info, claudeInfo, nil, body))
+
+	// Not truncated: the full JSON is preserved and stop_reason stays end_turn.
+	out := w.Body.String()
+	assert.Contains(t, out, `"customer":"张三张三张三张三张三张三张三张三张三张三"`)
+	assert.Contains(t, out, `"stop_reason":"end_turn"`)
+	assert.NotContains(t, out, `"stop_reason":"max_tokens"`)
 }
 
 func TestReduceClaudeStream(t *testing.T) {
@@ -273,19 +342,22 @@ func TestReduceClaudeStream(t *testing.T) {
 	assert.Equal(t, "claude-test", r.model)
 	assert.Equal(t, 100, r.inputTokens)
 	assert.Equal(t, 12, r.outputTokens)
-	assert.Equal(t, "end_turn", r.stopReason)
 	assert.Equal(t, `{"customer":"张三","items":[]}`, r.text)
-	assert.False(t, r.sawToolUse)
-	assert.False(t, r.sawThinking)
+	assert.Equal(t, "", r.toolUseName)
 }
 
 func TestReduceClaudeStreamToolUse(t *testing.T) {
 	events := []string{
 		`{"type":"message_start","message":{"id":"msg_1","model":"claude-test","usage":{"input_tokens":10}}}`,
-		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"lookup","input":{}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"submit_result","input":{}}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"customer\":\"张三\",\"items\":[]}"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":20}}`,
 	}
 	r := reduceClaudeStream(events)
-	assert.True(t, r.sawToolUse)
+	assert.Equal(t, pureClaudeJSONSchemaToolName, r.toolUseName)
+	assert.Equal(t, `{"customer":"张三","items":[]}`, r.toolInput)
+	assert.Equal(t, 20, r.outputTokens)
 }
 
 func TestReplayCanonicalClaudeStream(t *testing.T) {
@@ -298,7 +370,6 @@ func TestReplayCanonicalClaudeStream(t *testing.T) {
 	r := &pureClaudeStreamReduction{
 		id:           "msg_1",
 		model:        "claude-test",
-		stopReason:   "end_turn",
 		inputTokens:  100,
 		outputTokens: 12,
 	}
@@ -366,6 +437,35 @@ func TestPureClaudeStreamWithJSONSchemaPass(t *testing.T) {
 	assert.Contains(t, body, `"container":null`)
 	assert.Contains(t, body, `"customer":"张三"`)
 	// Completion tokens were populated for billing.
+	assert.Equal(t, 30, claudeInfo.Usage.CompletionTokens)
+}
+
+func TestPureClaudeStreamWithJSONSchemaToolUsePass(t *testing.T) {
+	c, w := testSchemaContext()
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{},
+		RelayFormat: types.RelayFormatClaude,
+	}
+	claudeInfo := &ClaudeResponseInfo{ResponseId: "x", Usage: &dto.Usage{}}
+	resp := &http.Response{
+		StatusCode: http.StatusOK,
+		Body: io.NopCloser(strings.NewReader(sseBody(
+			`{"type":"message_start","message":{"id":"msg_1","model":"claude-test","usage":{"input_tokens":10}}}`,
+			`{"type":"content_block_start","index":0,"content_block":{"type":"tool_use","id":"t1","name":"submit_result","input":{}}}`,
+			`{"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":"{\"customer\":\"张三\",\"items\":[{\"name\":\"苹果\",\"quantity\":2}]}"}}`,
+			`{"type":"content_block_stop","index":0}`,
+			`{"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":30}}`,
+			`{"type":"message_stop"}`,
+		))),
+	}
+
+	require.NoError(t, pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo))
+	body := w.Body.String()
+	assert.Contains(t, body, `"container":null`)
+	assert.Contains(t, body, `"customer":"张三"`)
+	// The replayed message_delta must report end_turn, not tool_use.
+	assert.Contains(t, body, `"stop_reason":"end_turn"`)
+	assert.NotContains(t, body, `"stop_reason":"tool_use"`)
 	assert.Equal(t, 30, claudeInfo.Usage.CompletionTokens)
 }
 
