@@ -17,6 +17,7 @@ import (
 	"gorm.io/driver/mysql"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/schema"
 )
 
 var commonGroupCol string
@@ -477,7 +478,103 @@ func migrateLOGDB() error {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		return migrateClickHouseLogDB()
 	}
-	return LOG_DB.AutoMigrate(&Log{})
+	return migrateLogTableCheckOnly()
+}
+
+// migrateLogTableCheckOnly 对已存在的 logs 表只做检测，不修改表结构、不创建索引。
+// 线上 logs 表很大，AutoMigrate 发出的 ALTER TABLE / CREATE INDEX 都需要
+// ACCESS EXCLUSIVE 锁或阻塞写入。模型与线上不一致的地方只记录日志，
+// 由运维在低峰期手工处理。表不存在时仍走 AutoMigrate，全新库会连同索引一次建好。
+func migrateLogTableCheckOnly() error {
+	if !LOG_DB.Migrator().HasTable(&Log{}) {
+		return LOG_DB.AutoMigrate(&Log{})
+	}
+
+	stmt := &gorm.Statement{DB: LOG_DB}
+	if err := stmt.Parse(&Log{}); err != nil {
+		return err
+	}
+
+	columnTypes, err := LOG_DB.Migrator().ColumnTypes(&Log{})
+	if err != nil {
+		return err
+	}
+
+	existingColumns := make(map[string]gorm.ColumnType, len(columnTypes))
+	for _, columnType := range columnTypes {
+		existingColumns[columnType.Name()] = columnType
+	}
+
+	for _, dbName := range stmt.Schema.DBNames {
+		foundColumn := existingColumns[dbName]
+
+		if foundColumn == nil {
+			common.SysError("logs table is missing column " + dbName + "; add it manually during off-peak hours")
+			continue
+		}
+
+		field := stmt.Schema.FieldsByDBName[dbName]
+		if err := logLogColumnDrift(field, foundColumn); err != nil {
+			return err
+		}
+	}
+
+	migrator := LOG_DB.Migrator()
+	for _, index := range stmt.Schema.ParseIndexes() {
+		if !migrator.HasIndex(&Log{}, index.Name) {
+			common.SysError("logs table is missing index " + index.Name + "; create it manually with CREATE INDEX CONCURRENTLY during off-peak hours")
+		}
+	}
+	return nil
+}
+
+// logLogColumnDrift reports, without altering anything, whether a logs column
+// differs from the model definition in a way AutoMigrate would have changed.
+func logLogColumnDrift(field *schema.Field, columnType gorm.ColumnType) error {
+	alter, err := columnNeedsAlter(field, columnType)
+	if err != nil {
+		return err
+	}
+	if alter {
+		common.SysError("logs table column " + field.DBName + " differs from the model definition; align it manually during off-peak hours")
+	}
+	return nil
+}
+
+// columnNeedsAlter mirrors the type, size, nullability and default-value checks
+// of gorm MigrateColumn and reports whether it would issue an ALTER COLUMN.
+func columnNeedsAlter(field *schema.Field, columnType gorm.ColumnType) (bool, error) {
+	fullDataType := strings.TrimSpace(strings.ToLower(LOG_DB.Migrator().FullDataTypeOf(field).SQL))
+	realDataType := strings.ToLower(columnType.DatabaseTypeName())
+	if !field.PrimaryKey && !strings.HasPrefix(fullDataType, realDataType) {
+		return true, nil
+	}
+
+	if fullDataType != realDataType {
+		if length, ok := columnType.Length(); ok && length > 0 && field.Size > 0 && length != int64(field.Size) {
+			return true, nil
+		}
+	}
+
+	if nullable, ok := columnType.Nullable(); ok && nullable == field.NotNull && !field.PrimaryKey && nullable {
+		return true, nil
+	}
+
+	if !field.PrimaryKey {
+		// A model default of NULL means "no default", the same as a column
+		// without one; gorm's own check treats these two spellings as equal.
+		hasDefault := field.HasDefaultValue && !strings.EqualFold(field.DefaultValue, "NULL") &&
+			(field.DefaultValueInterface != nil || field.DefaultValue != "")
+		dv, dvNotNull := columnType.DefaultValue()
+		if dvNotNull != hasDefault {
+			return true, nil
+		}
+		if field.GORMDataType != schema.Time && hasDefault && dvNotNull && dv != field.DefaultValue {
+			return true, nil
+		}
+	}
+
+	return false, nil
 }
 
 func migrateClickHouseLogDB() error {
