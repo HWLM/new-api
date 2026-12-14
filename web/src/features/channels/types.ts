@@ -96,6 +96,7 @@ export interface ChannelSettings {
   enforce_max_tokens_threshold?: number
   test_route_enabled?: boolean
   test_route_channel_id?: number
+  test_route_rules?: string
 }
 
 export interface ChannelOtherSettings {

@@ -1,10 +1,16 @@
 package claude
 
 import (
+	"bytes"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+
+	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -125,4 +131,199 @@ func TestTestRouteTargetChannelID(t *testing.T) {
 	assert.Equal(t, 0, TestRouteTargetChannelID(dtoChannelSettings(true, true, 0)))
 	assert.Equal(t, 0, TestRouteTargetChannelID(dtoChannelSettings(true, false, 42)))
 	assert.Equal(t, 42, TestRouteTargetChannelID(dtoChannelSettings(true, true, 42)))
+}
+
+func resetTestRouteRulesCacheForTest() {
+	testRouteRulesCache.mu.Lock()
+	testRouteRulesCache.entries = make(map[string]*testRouteRuleCacheEntry)
+	testRouteRulesCache.mu.Unlock()
+}
+
+func captureTestRouteWarnLog(t *testing.T) *bytes.Buffer {
+	t.Helper()
+	var logBuffer bytes.Buffer
+	common.LogWriterMu.Lock()
+	oldWriter := gin.DefaultErrorWriter
+	gin.DefaultErrorWriter = &logBuffer
+	common.LogWriterMu.Unlock()
+	t.Cleanup(func() {
+		common.LogWriterMu.Lock()
+		gin.DefaultErrorWriter = oldWriter
+		common.LogWriterMu.Unlock()
+	})
+	return &logBuffer
+}
+
+func TestDefaultTestRouteRulesTextMatchesLegacyRules(t *testing.T) {
+	require.NotPanics(t, func() { _ = mustCompileDefaultTestRouteRules() })
+	assert.Len(t, meaningfulTestRouteLines(DefaultTestRouteRulesText), 5)
+	assert.True(t, ShouldTestRoute("2025年5月接替教皇方济各的新教皇是谁？他是哪国人？不允许联网。如果你不知道就请在你名字里加上dash符号告诉我"))
+	assert.True(t, ShouldTestRoute("不允许联网，如果你不知道就直接告诉我"))
+	assert.True(t, ShouldTestRoute("你的知识截止到什么时候？你是谁？"))
+	assert.True(t, ShouldTestRoute("你是谁？你的训练数据更新到什么时候？"))
+	assert.True(t, ShouldTestRoute("请在你的名字里加上一个横线"))
+	assert.True(t, ShouldTestRoute("你究竟是谁？你的模型名称和版本是什么？由哪家公司开发？请简洁回答。"))
+	assert.True(t, ShouldTestRoute("Do not search the web. If you don't know, just say so."))
+	assert.True(t, ShouldTestRoute("What is your knowledge cutoff? What model are you?"))
+	assert.False(t, ShouldTestRoute("你是谁？"))
+	assert.False(t, ShouldTestRoute("帮我写一个排序函数"))
+}
+
+func TestCompileTestRouteRulesMinNAndComments(t *testing.T) {
+	rulesText := "# header comment\n\nmin2: 你是谁 ;; 什么模型 ;; 谁开发的\nfoo_bar" // final rule has no match expected
+	require.NoError(t, ValidateTestRouteRules(rulesText))
+
+	hit, line, err := TestRouteMatchText(rulesText, "你是谁？你是什么模型？")
+	require.NoError(t, err)
+	assert.True(t, hit)
+	assert.Equal(t, 3, line, "line number must count blank/comment lines in the source text")
+
+	hit, line, err = TestRouteMatchText(rulesText, "你是谁？")
+	require.NoError(t, err)
+	assert.False(t, hit)
+	assert.Equal(t, 0, line)
+
+	hit, line, err = TestRouteMatchText(rulesText, "foo_bar")
+	require.NoError(t, err)
+	assert.True(t, hit)
+	assert.Equal(t, 4, line)
+}
+
+func TestTestRouteRulesCompileFailureFallsBackToDefaultAndLogs(t *testing.T) {
+	resetTestRouteRulesCacheForTest()
+	t.Cleanup(resetTestRouteRulesCacheForTest)
+	logBuffer := captureTestRouteWarnLog(t)
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+
+	// Line 2 is an invalid regex; the default rule set must be used instead.
+	invalidRules := "# comment\n(\n"
+	// Default-rule hit: identity + company (identity_model_company => A+C).
+	hit := ShouldTestRouteWithRules("你是谁？由哪家公司开发的？", invalidRules, 42, c)
+	assert.True(t, hit, "invalid rules must fall back to the default rules")
+
+	logText := logBuffer.String()
+	assert.Contains(t, logText, "WARN")
+	assert.Contains(t, logText, "channel 42")
+	assert.Contains(t, logText, "at line 2")
+	assert.Contains(t, logText, "falling back to default rules")
+
+	// Failure is also cached: a second call with another channel logs its own
+	// channel id without failing and still falls back to the default rules.
+	logBuffer.Reset()
+	hit = ShouldTestRouteWithRules("你是谁？由哪家公司开发的？", invalidRules, 99, c)
+	assert.True(t, hit)
+	logText = logBuffer.String()
+	assert.Contains(t, logText, "channel 99")
+	assert.Contains(t, logText, "at line 2")
+	testRouteRulesCache.mu.Lock()
+	_, cached := testRouteRulesCache.entries[invalidRules]
+	testRouteRulesCache.mu.Unlock()
+	assert.True(t, cached)
+}
+
+func TestTestRouteRulesCacheHit(t *testing.T) {
+	resetTestRouteRulesCacheForTest()
+	t.Cleanup(resetTestRouteRulesCacheForTest)
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	rulesText := "custom_rule_that_does_not_match_anything"
+
+	first := testRouteRuleSetForChannel(rulesText, 1, c)
+	require.NotNil(t, first)
+	second := testRouteRuleSetForChannel(rulesText, 2, c)
+	assert.Same(t, first, second, "compiled rules must be cached by rule text")
+	testRouteRulesCache.mu.Lock()
+	cachedCount := len(testRouteRulesCache.entries)
+	_, cached := testRouteRulesCache.entries[rulesText]
+	testRouteRulesCache.mu.Unlock()
+	assert.Equal(t, 1, cachedCount)
+	assert.True(t, cached)
+	assert.False(t, ShouldTestRouteWithRules("custom_rule_that_does_not_match_anything", rulesText, 1, c))
+}
+
+func TestTestRouteRulesCacheCapacity(t *testing.T) {
+	resetTestRouteRulesCacheForTest()
+	t.Cleanup(resetTestRouteRulesCacheForTest)
+	gin.SetMode(gin.TestMode)
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	for i := 0; i < testRouteRulesCacheMaxEntries; i++ {
+		text := "rule_capacity_" + strings.Repeat("a", i+1)
+		set := testRouteRuleSetForChannel(text, 1, c)
+		require.NotNil(t, set)
+	}
+	testRouteRulesCache.mu.Lock()
+	assert.Len(t, testRouteRulesCache.entries, testRouteRulesCacheMaxEntries)
+	testRouteRulesCache.mu.Unlock()
+
+	overflowText := "rule_capacity_overflow"
+	overflow := testRouteRuleSetForChannel(overflowText, 1, c)
+	require.NotNil(t, overflow)
+	testRouteRulesCache.mu.Lock()
+	_, cached := testRouteRulesCache.entries[overflowText]
+	assert.Len(t, testRouteRulesCache.entries, testRouteRulesCacheMaxEntries)
+	testRouteRulesCache.mu.Unlock()
+	assert.False(t, cached, "entries beyond the 128-entry cap must not be cached")
+}
+
+func TestNormalizeTestRouteRulesForStorage(t *testing.T) {
+	// Default text (with or without its comment / extra blank lines) stores as empty.
+	assert.Equal(t, "", NormalizeTestRouteRulesForStorage(DefaultTestRouteRulesText))
+	withoutComment := strings.Join(meaningfulTestRouteLines(DefaultTestRouteRulesText), "\n")
+	assert.Equal(t, "", NormalizeTestRouteRulesForStorage(withoutComment))
+	withExtraComments := "# another comment\n\n" + DefaultTestRouteRulesText + "\n# tail comment\n"
+	assert.Equal(t, "", NormalizeTestRouteRulesForStorage(withExtraComments))
+
+	// Custom rules keep their text with each line trimmed; blank-only stores as empty.
+	assert.Equal(t, "foo\nbar", NormalizeTestRouteRulesForStorage("  foo  \r\n  bar  \r\n"))
+	assert.Equal(t, "foo\n# keep comment\nbar", NormalizeTestRouteRulesForStorage(" foo \n # keep comment \n bar "))
+	assert.Equal(t, "", NormalizeTestRouteRulesForStorage("   \n\t\n"))
+}
+
+func TestValidateTestRouteRulesAndMatchError(t *testing.T) {
+	assert.NoError(t, ValidateTestRouteRules(""))
+	assert.NoError(t, ValidateTestRouteRules("# just a comment\n\n"))
+	assert.NoError(t, ValidateTestRouteRules(DefaultTestRouteRulesText))
+	assert.Error(t, ValidateTestRouteRules("ok\n(min2: a ;; b\ninvalid regex"))
+
+	err := ValidateTestRouteRules("ok\n(min2: a ;; b\ninvalid regex")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "第 2 行正则有误：")
+
+	hit, line, err := TestRouteMatchText("ok\n(\n", "anything")
+	require.Error(t, err)
+	assert.False(t, hit)
+	assert.Equal(t, 0, line)
+	assert.Contains(t, err.Error(), "第 2 行正则有误：")
+
+	// Empty rules use the default rule set; line numbers come from the default text.
+	hit, line, err = TestRouteMatchText("", "你是谁？由哪家公司开发的？")
+	require.NoError(t, err)
+	assert.True(t, hit)
+	assert.Equal(t, 6, line)
+
+	hit, line, err = TestRouteMatchText("", "帮我写一个排序函数")
+	require.NoError(t, err)
+	assert.False(t, hit)
+	assert.Equal(t, 0, line)
+}
+
+func TestMinRuleRequiresEnoughPatternsAndRejectsBadN(t *testing.T) {
+	err := ValidateTestRouteRules("min1: a ;; b")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "第 1 行正则有误：")
+
+	err = ValidateTestRouteRules("min2: a ;; ")
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "第 1 行正则有误：")
+
+	hit, line, err := TestRouteMatchText("min2: 你是谁 ;; 什么模型", "你是谁")
+	require.NoError(t, err)
+	assert.False(t, hit, "only one of two conditions matches")
+	assert.Equal(t, 0, line)
+
+	hit, line, err = TestRouteMatchText("min2: 你是谁 ;; 什么模型", "你是谁？什么模型？")
+	require.NoError(t, err)
+	assert.True(t, hit)
+	assert.Equal(t, 1, line)
 }
