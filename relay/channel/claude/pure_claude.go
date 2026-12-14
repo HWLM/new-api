@@ -15,10 +15,13 @@ import (
 )
 
 const (
-	// pureClaudeMinMaxTokens is the max_tokens floor applied to requests on a
-	// channel with the pure_claude switch on: the upstream charges its internal
-	// reasoning against the caller's max_tokens, so a small budget truncates the
-	// visible answer mid-sentence.
+	// pureClaudeMinMaxTokens is the max_tokens floor applied to requests that
+	// WILL enable extended thinking on a channel with the pure_claude switch on:
+	// the upstream charges its internal reasoning against the caller's max_tokens,
+	// so a small budget truncates the visible answer mid-sentence. Requests
+	// without thinking (or with thinking disabled) pass max_tokens through
+	// untouched — their whole budget is visible output, and probes such as
+	// max_tokens=1 must stay small.
 	pureClaudeMinMaxTokens = 512
 	// pureClaudeDocumentTextLimit bounds how much extracted PDF text may replace
 	// a document block, so one attachment cannot blow up the context window.
@@ -38,6 +41,12 @@ func ApplyPureClaudeTransforms(request *dto.ClaudeRequest) {
 }
 
 func applyPureClaudeMaxTokens(request *dto.ClaudeRequest) {
+	// 下限只在「请求会启用思考」时应用：思考会占用 max_tokens 预算，太小会截断
+	// 可见正文。没传 thinking 或 thinking=disabled 的请求预算全给正文，原样透传
+	// （探测/测试类 max_tokens=1 的请求不应被放大）。
+	if !pureClaudeWillThink(request) {
+		return
+	}
 	floor := uint(pureClaudeMinMaxTokens)
 	if request.MaxTokens != nil && *request.MaxTokens < floor {
 		request.MaxTokens = &floor
@@ -45,6 +54,17 @@ func applyPureClaudeMaxTokens(request *dto.ClaudeRequest) {
 	if request.MaxTokensToSample != nil && *request.MaxTokensToSample < floor {
 		request.MaxTokensToSample = &floor
 	}
+}
+
+// pureClaudeWillThink reports whether the request will enable extended thinking
+// upstream. It reads the ORIGINAL thinking before applyPureClaudeThinking rewrites
+// enabled → adaptive, so the max_tokens floor decision is stable regardless of
+// transform order.
+func pureClaudeWillThink(request *dto.ClaudeRequest) bool {
+	if request == nil || request.Thinking == nil {
+		return false
+	}
+	return request.Thinking.Type == "enabled" || request.Thinking.Type == "adaptive"
 }
 
 // applyPureClaudeThinking translates Anthropic's budget-based thinking switch
