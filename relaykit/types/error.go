@@ -114,10 +114,14 @@ type NewAPIError struct {
 	// failure). It is NOT derived from an upstream error payload, so callers that
 	// sanitize upstream errors must leave it untouched.
 	localError bool
-	errorType  ErrorType
-	errorCode  ErrorCode
-	StatusCode int
-	Metadata   json.RawMessage
+	// requestIdInBody makes the relay error writer include the local request id as
+	// a top-level field in the client-facing error body and leave the message text
+	// untouched (no "(request id: ...)" suffix appended).
+	requestIdInBody bool
+	errorType       ErrorType
+	errorCode       ErrorCode
+	StatusCode      int
+	Metadata        json.RawMessage
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -150,6 +154,15 @@ func (e *NewAPIError) IsLocalError() bool {
 		return false
 	}
 	return e.localError
+}
+
+// IncludeRequestIdInBody reports whether the client-facing error body should
+// carry the local request id at the top level and keep the message text as-is.
+func (e *NewAPIError) IncludeRequestIdInBody() bool {
+	if e == nil {
+		return false
+	}
+	return e.requestIdInBody
 }
 
 func (e *NewAPIError) Error() string {
@@ -422,6 +435,15 @@ func ErrOptionWithSkipRetry() NewAPIErrorOptions {
 func ErrOptionWithLocalError() NewAPIErrorOptions {
 	return func(e *NewAPIError) {
 		e.localError = true
+	}
+}
+
+// ErrOptionWithRequestIdInBody marks an error whose client-facing body should
+// include the local request id as a top-level field; the message itself is not
+// rewritten with a request-id suffix.
+func ErrOptionWithRequestIdInBody() NewAPIErrorOptions {
+	return func(e *NewAPIError) {
+		e.requestIdInBody = true
 	}
 }
 

@@ -27,6 +27,12 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
 	if info != nil && info.ChannelSetting.PureClaude {
+		// Signature structure guard runs before the pure_claude transforms and the
+		// identity instruction; enforce mode stops the request here (never
+		// forwarded upstream).
+		if apiErr := checkPureClaudeSignatureGuard(c, info, request); apiErr != nil {
+			return nil, apiErr
+		}
 		ApplyPureClaudeTransforms(request)
 		applyPureClaudeJSONSchema(c, request)
 	}

@@ -173,6 +173,22 @@ func PureClaudePublicError(apiErr *types.NewAPIError, relayFormat types.RelayFor
 	}, status)
 }
 
+// ClaudeErrorResponseBody builds the client-facing JSON body for Claude-format
+// relay errors. It keeps the existing {"type":"error","error":...} envelope;
+// errors marked with ErrOptionWithRequestIdInBody (the signature-guard 400)
+// also carry the local request id at the top level.
+func ClaudeErrorResponseBody(apiErr *types.NewAPIError, requestId string) gin.H {
+	body := gin.H{"type": "error"}
+	if apiErr == nil {
+		return body
+	}
+	body["error"] = apiErr.ToClaudeError()
+	if apiErr.IncludeRequestIdInBody() {
+		body["request_id"] = requestId
+	}
+	return body
+}
+
 // PreparePureClaudeErrorResponse is the single entry point for the final
 // client-facing error write. On a pure_claude channel it:
 //   - removes the internal headers already queued on the client response, and

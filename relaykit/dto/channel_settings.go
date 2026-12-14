@@ -27,6 +27,13 @@ type ChannelSettings struct {
 	// proxy's own product identity. Only effective when PureClaude is also on.
 	// Off by default.
 	IdentityOverride bool `json:"identity_override,omitempty"`
+	// SignatureGuard checks the signature of thinking blocks echoed back in
+	// assistant messages before forwarding. Accepted values: "" / "off" (default,
+	// disabled), "observe" (log only), "enforce" (reject malformed signatures with
+	// HTTP 400 using the official error message). Only effective when PureClaude
+	// is on. Applies to Claude-format requests only; OpenAI-format requests are
+	// not checked.
+	SignatureGuard string `json:"signature_guard,omitempty"`
 	// EnforceMaxTokens truncates upstream output to the caller's max_tokens on
 	// channels that do not respect it. Off by default. Only applies when the
 	// caller's max_tokens is at most EnforceMaxTokensThreshold.

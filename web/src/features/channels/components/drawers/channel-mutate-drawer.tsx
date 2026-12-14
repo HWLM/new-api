@@ -295,6 +295,7 @@ const SENSITIVE_FORM_FIELDS = [
   'pass_through_body_enabled',
   'pure_claude',
   'identity_override',
+  'signature_guard',
   'enforce_max_tokens',
   'enforce_max_tokens_threshold',
   'system_prompt',
@@ -352,6 +353,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.pass_through_body_enabled ||
     values.pure_claude ||
     values.identity_override ||
+    (values.signature_guard && values.signature_guard !== 'off') ||
     values.enforce_max_tokens ||
     values.system_prompt_override ||
     (values.http_protocol && values.http_protocol !== 'auto') ||
@@ -771,6 +773,7 @@ export function ChannelMutateDrawer({
   const currentPassThroughBodyEnabled = form.watch('pass_through_body_enabled')
   const currentPureClaude = form.watch('pure_claude')
   const currentIdentityOverride = form.watch('identity_override')
+  const currentSignatureGuard = form.watch('signature_guard')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentTestRouteEnabled = form.watch('test_route_enabled')
   const currentDisableTaskPollingSleep = form.watch(
@@ -1059,6 +1062,7 @@ export function ChannelMutateDrawer({
     currentPassThroughBodyEnabled ||
     currentPureClaude ||
     currentIdentityOverride ||
+    (currentSignatureGuard && currentSignatureGuard !== 'off') ||
     currentDisableTaskPollingSleep ||
     currentProxy?.trim() ||
     currentSystemPrompt?.trim() ||
@@ -3988,6 +3992,73 @@ export function ChannelMutateDrawer({
                                 </FormItem>
                               )}
                             />
+
+                            <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
+                              <FormField
+                                control={form.control}
+                                name='signature_guard'
+                                render={({ field }) => (
+                                  <FormItem>
+                                    <FormLabel>
+                                      {t('Signature structure guard')}
+                                    </FormLabel>
+                                    <Select
+                                      items={[
+                                        {
+                                          value: 'off',
+                                          label: t('Signature guard: Off'),
+                                        },
+                                        {
+                                          value: 'observe',
+                                          label: t(
+                                            'Signature guard: Observe only'
+                                          ),
+                                        },
+                                        {
+                                          value: 'enforce',
+                                          label: t('Signature guard: Enforce'),
+                                        },
+                                      ]}
+                                      onValueChange={field.onChange}
+                                      value={field.value ?? 'off'}
+                                    >
+                                      <FormControl>
+                                        <SelectTrigger>
+                                          <SelectValue
+                                            placeholder={t(
+                                              'Select signature guard mode'
+                                            )}
+                                          />
+                                        </SelectTrigger>
+                                      </FormControl>
+                                      <SelectContent
+                                        alignItemWithTrigger={false}
+                                      >
+                                        <SelectGroup>
+                                          <SelectItem value='off'>
+                                            {t('Signature guard: Off')}
+                                          </SelectItem>
+                                          <SelectItem value='observe'>
+                                            {t(
+                                              'Signature guard: Observe only'
+                                            )}
+                                          </SelectItem>
+                                          <SelectItem value='enforce'>
+                                            {t('Signature guard: Enforce')}
+                                          </SelectItem>
+                                        </SelectGroup>
+                                      </SelectContent>
+                                    </Select>
+                                    <FormDescription>
+                                      {t(
+                                        'Check thinking block signatures before forwarding: Off disables checks, Observe only logs hits, Enforce rejects malformed signatures with HTTP 400; only effective when Pure Claude handling is on (Claude-format requests only)'
+                                      )}
+                                    </FormDescription>
+                                    <FormMessage />
+                                  </FormItem>
+                                )}
+                              />
+                            </div>
 
                             <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
                               <FormField

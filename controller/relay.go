@@ -102,17 +102,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			// pure_claude channels get a generic client-facing message with no
 			// upstream internals; every other channel keeps the existing message
 			// with the local request id appended.
-			if responseError == newAPIError {
+			if responseError == newAPIError && !newAPIError.IncludeRequestIdInBody() {
 				newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
 			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, responseError.ToOpenAIError())
 			case types.RelayFormatClaude:
-				c.JSON(responseError.StatusCode, gin.H{
-					"type":  "error",
-					"error": responseError.ToClaudeError(),
-				})
+				c.JSON(responseError.StatusCode, claude.ClaudeErrorResponseBody(responseError, requestId))
 			default:
 				c.JSON(responseError.StatusCode, gin.H{
 					"error": responseError.ToOpenAIError(),
