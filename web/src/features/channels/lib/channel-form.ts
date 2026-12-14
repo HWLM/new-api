@@ -287,6 +287,8 @@ export const channelFormSchema = z
     pure_claude: z.boolean().optional(),
     enforce_max_tokens: z.boolean().optional(),
     enforce_max_tokens_threshold: z.number().optional(),
+    test_route_enabled: z.boolean().optional(),
+    test_route_channel_id: z.number().int().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
     // Type-specific settings (stored in settings JSON)
@@ -486,6 +488,18 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_ENFORCE_MAX_TOKENS_THRESHOLD
       )
     }
+
+    // 测试类请求改路由：开关打开时必须选择目标渠道。
+    if (
+      data.test_route_enabled === true &&
+      (data.test_route_channel_id == null || data.test_route_channel_id <= 0)
+    ) {
+      addRequiredIssue(
+        ctx,
+        'test_route_channel_id',
+        ERROR_MESSAGES.INVALID_TEST_ROUTE_CHANNEL
+      )
+    }
   })
 
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
@@ -531,6 +545,8 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   pure_claude: false,
   enforce_max_tokens: ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
   enforce_max_tokens_threshold: ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
+  test_route_enabled: false,
+  test_route_channel_id: 0,
   system_prompt: '',
   system_prompt_override: false,
   // Type-specific settings
@@ -594,6 +610,8 @@ export function transformChannelToFormDefaults(
       ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
       ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
+    test_route_enabled: false,
+    test_route_channel_id: 0,
     system_prompt: '',
     system_prompt_override: false,
   }
@@ -619,6 +637,8 @@ export function transformChannelToFormDefaults(
           normalizeEnforceMaxTokensThreshold(
             parsed[ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]
           ),
+        test_route_enabled: parsed.test_route_enabled || false,
+        test_route_channel_id: parsed.test_route_channel_id || 0,
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
       }
@@ -849,6 +869,8 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.enforce_max_tokens === true,
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
       formData.enforce_max_tokens_threshold,
+    test_route_enabled: formData.test_route_enabled || false,
+    test_route_channel_id: formData.test_route_channel_id || 0,
     system_prompt: formData.system_prompt || '',
     system_prompt_override: formData.system_prompt_override || false,
   }

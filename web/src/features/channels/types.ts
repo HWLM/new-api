@@ -92,6 +92,8 @@ export interface ChannelSettings {
   http2_connection_shards?: number
   enforce_max_tokens?: boolean
   enforce_max_tokens_threshold?: number
+  test_route_enabled?: boolean
+  test_route_channel_id?: number
 }
 
 export interface ChannelOtherSettings {
