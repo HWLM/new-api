@@ -50,36 +50,57 @@ func TestConvertClaudeRequestPassesThroughWhenSwitchIsOff(t *testing.T) {
 
 func TestApplyPureClaudeMaxTokensFloor(t *testing.T) {
 	cases := []struct {
-		name     string
-		request  *uint
-		sample   *uint
-		wantMax  uint
-		wantNil  bool
-		wantSamp uint
+		name          string
+		thinking      *dto.Thinking
+		maxTokens     *uint
+		maxToSample   *uint
+		wantMaxTokens *uint
+		wantToSample  *uint
 	}{
-		{name: "small budget is raised", request: uintPtr(16), wantMax: pureClaudeMinMaxTokens},
-		{name: "large budget is kept", request: uintPtr(4096), wantMax: 4096},
-		{name: "absent budget stays absent", wantNil: true},
-		{name: "sample budget is raised", sample: uintPtr(64), wantNil: true, wantSamp: pureClaudeMinMaxTokens},
+		{name: "enabled raises small max_tokens", thinking: &dto.Thinking{Type: "enabled"}, maxTokens: uintPtr(16), wantMaxTokens: uintPtr(pureClaudeMinMaxTokens)},
+		{name: "adaptive raises small max_tokens", thinking: &dto.Thinking{Type: "adaptive"}, maxTokens: uintPtr(16), wantMaxTokens: uintPtr(pureClaudeMinMaxTokens)},
+		{name: "enabled keeps large max_tokens", thinking: &dto.Thinking{Type: "enabled"}, maxTokens: uintPtr(4096), wantMaxTokens: uintPtr(4096)},
+		{name: "no thinking passes max_tokens through", maxTokens: uintPtr(5), wantMaxTokens: uintPtr(5)},
+		{name: "disabled passes max_tokens through", thinking: &dto.Thinking{Type: "disabled"}, maxTokens: uintPtr(16), wantMaxTokens: uintPtr(16)},
+		{name: "enabled raises small max_tokens_to_sample", thinking: &dto.Thinking{Type: "enabled"}, maxToSample: uintPtr(64), wantToSample: uintPtr(pureClaudeMinMaxTokens)},
+		{name: "no thinking passes max_tokens_to_sample through", maxToSample: uintPtr(64), wantToSample: uintPtr(64)},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			request := &dto.ClaudeRequest{MaxTokens: tc.request, MaxTokensToSample: tc.sample}
+			request := &dto.ClaudeRequest{MaxTokens: tc.maxTokens, MaxTokensToSample: tc.maxToSample, Thinking: tc.thinking}
 
 			ApplyPureClaudeTransforms(request)
 
-			if tc.wantNil {
+			if tc.wantMaxTokens == nil {
 				assert.Nil(t, request.MaxTokens)
-				return
+			} else {
+				require.NotNil(t, request.MaxTokens)
+				assert.Equal(t, *tc.wantMaxTokens, *request.MaxTokens)
 			}
-			require.NotNil(t, request.MaxTokens)
-			assert.Equal(t, tc.wantMax, *request.MaxTokens)
-			if tc.wantSamp != 0 {
+			if tc.wantToSample == nil {
+				assert.Nil(t, request.MaxTokensToSample)
+			} else {
 				require.NotNil(t, request.MaxTokensToSample)
-				assert.Equal(t, tc.wantSamp, *request.MaxTokensToSample)
+				assert.Equal(t, *tc.wantToSample, *request.MaxTokensToSample)
 			}
 		})
 	}
+}
+
+func TestApplyPureClaudeTransformsPassesThroughMaxTokensWithoutThinking(t *testing.T) {
+	request := &dto.ClaudeRequest{
+		MaxTokens: uintPtr(5),
+		Messages:  []dto.ClaudeMessage{{Role: "user", Content: "请写一首完整的七言绝句。"}},
+	}
+
+	ApplyPureClaudeTransforms(request)
+
+	serialized, err := common.Marshal(request)
+	require.NoError(t, err)
+	var roundtrip dto.ClaudeRequest
+	require.NoError(t, common.UnmarshalJsonStr(string(serialized), &roundtrip))
+	require.NotNil(t, roundtrip.MaxTokens)
+	assert.Equal(t, uint(5), *roundtrip.MaxTokens)
 }
 
 func TestApplyPureClaudeThinkingMapping(t *testing.T) {
