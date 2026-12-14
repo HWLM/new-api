@@ -220,7 +220,7 @@ func TestPureClaudeEnforceJSONSchemaNonStreamRewrite(t *testing.T) {
 	}
 
 	rewritten, err := pureClaudeEnforceJSONSchemaNonStream(c, resp)
-	require.NoError(t, err)
+	require.Nil(t, err)
 	assert.True(t, rewritten)
 	require.Len(t, resp.Content, 1)
 	assert.Equal(t, dto.ContentTypeText, resp.Content[0].Type)
@@ -258,7 +258,7 @@ func TestPureClaudeEnforceJSONSchemaNonStreamToolUsePass(t *testing.T) {
 	}
 
 	rewritten, err := pureClaudeEnforceJSONSchemaNonStream(c, resp)
-	require.NoError(t, err)
+	require.Nil(t, err)
 	assert.True(t, rewritten)
 	require.Len(t, resp.Content, 1)
 	assert.Equal(t, dto.ContentTypeText, resp.Content[0].Type)
@@ -322,7 +322,9 @@ func TestHandleClaudeResponseDataSchemaDisablesTruncation(t *testing.T) {
 
 	// Not truncated: the full JSON is preserved and stop_reason stays end_turn.
 	out := w.Body.String()
-	assert.Contains(t, out, `"customer":"张三张三张三张三张三张三张三张三张三张三"`)
+	// The customer value is inside a JSON string in the response, so assert on the
+	// unescaped Chinese value (not the surrounding quotes).
+	assert.Contains(t, out, "张三张三张三张三张三张三张三张三张三张三")
 	assert.Contains(t, out, `"stop_reason":"end_turn"`)
 	assert.NotContains(t, out, `"stop_reason":"max_tokens"`)
 }
@@ -374,18 +376,31 @@ func TestReplayCanonicalClaudeStream(t *testing.T) {
 		outputTokens: 12,
 	}
 
-	require.NoError(t, replayCanonicalClaudeStream(c, info, r, compact))
+	require.Nil(t, replayCanonicalClaudeStream(c, info, r, compact))
 
 	body := w.Body.String()
 	assert.Contains(t, body, "event: message_start")
 	assert.Contains(t, body, "event: content_block_delta")
 	assert.Contains(t, body, "event: message_stop")
-	// message_start must carry the three null fields.
-	assert.Contains(t, body, `"container":null`)
-	assert.Contains(t, body, `"stop_details":null`)
-	assert.Contains(t, body, `"diagnostics":null`)
 	// content is the compact JSON.
 	assert.Contains(t, body, compact)
+
+	// message_start message object must mirror the non-stream message shape, with the
+	// three null fields inside the message (not at the event top level).
+	start := extractMessageStart(t, body)
+	msg, ok := start["message"].(map[string]any)
+	require.True(t, ok)
+	assert.Equal(t, []any{}, msg["content"])
+	assert.Nil(t, msg["stop_reason"])
+	assert.Nil(t, msg["stop_sequence"])
+	assert.Contains(t, msg, "usage")
+	for _, k := range []string{"container", "stop_details", "diagnostics"} {
+		v, present := msg[k]
+		assert.True(t, present, "message.%s should be present", k)
+		assert.Nil(t, v, "message.%s should be null", k)
+	}
+	// message_delta must carry the output token usage.
+	assert.Contains(t, body, `"output_tokens":12`)
 }
 
 func TestPureClaudeStreamWithJSONSchemaFailZeroBytes(t *testing.T) {
@@ -432,12 +447,16 @@ func TestPureClaudeStreamWithJSONSchemaPass(t *testing.T) {
 		))),
 	}
 
-	require.NoError(t, pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo))
+	require.Nil(t, pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo))
 	body := w.Body.String()
 	assert.Contains(t, body, `"container":null`)
 	assert.Contains(t, body, `"customer":"张三"`)
 	// Completion tokens were populated for billing.
 	assert.Equal(t, 30, claudeInfo.Usage.CompletionTokens)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage.ClaudeUsage)
+	assert.Equal(t, claudeInfo.Usage.CompletionTokens, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens)
+	assert.Greater(t, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens, 0)
 }
 
 func TestPureClaudeStreamWithJSONSchemaToolUsePass(t *testing.T) {
@@ -459,7 +478,7 @@ func TestPureClaudeStreamWithJSONSchemaToolUsePass(t *testing.T) {
 		))),
 	}
 
-	require.NoError(t, pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo))
+	require.Nil(t, pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo))
 	body := w.Body.String()
 	assert.Contains(t, body, `"container":null`)
 	assert.Contains(t, body, `"customer":"张三"`)
@@ -467,6 +486,25 @@ func TestPureClaudeStreamWithJSONSchemaToolUsePass(t *testing.T) {
 	assert.Contains(t, body, `"stop_reason":"end_turn"`)
 	assert.NotContains(t, body, `"stop_reason":"tool_use"`)
 	assert.Equal(t, 30, claudeInfo.Usage.CompletionTokens)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage.ClaudeUsage)
+	assert.Equal(t, claudeInfo.Usage.CompletionTokens, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens)
+	assert.Greater(t, claudeInfo.Usage.BillingUsage.ClaudeUsage.OutputTokens, 0)
+}
+
+func extractMessageStart(t *testing.T, body string) map[string]any {
+	t.Helper()
+	idx := strings.Index(body, "event: message_start")
+	require.GreaterOrEqual(t, idx, 0)
+	start := strings.Index(body[idx:], "data: {")
+	require.GreaterOrEqual(t, start, 0)
+	start += idx + len("data: ")
+	end := strings.Index(body[start:], "\n\n")
+	require.GreaterOrEqual(t, end, 0)
+	end += start
+	var ev map[string]any
+	require.NoError(t, json.Unmarshal([]byte(body[start:end]), &ev))
+	return ev
 }
 
 func stringPtr(s string) *string { return &s }

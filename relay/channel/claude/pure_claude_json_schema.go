@@ -431,6 +431,33 @@ func pureClaudeAddJSONSchemaNullFields(data []byte) ([]byte, error) {
 	return []byte(str), nil
 }
 
+// pureClaudeAddMessageStartFields fills the message object inside a message_start
+// event to mirror the non-stream message shape: content=[], stop_reason=null,
+// stop_sequence=null, plus the three null fields (container/stop_details/diagnostics).
+func pureClaudeAddMessageStartFields(data []byte) ([]byte, error) {
+	str := string(data)
+	var err error
+	if str, err = sjson.SetRaw(str, "message.content", "[]"); err != nil {
+		return data, err
+	}
+	if str, err = sjson.SetRaw(str, "message.stop_reason", "null"); err != nil {
+		return data, err
+	}
+	if str, err = sjson.SetRaw(str, "message.stop_sequence", "null"); err != nil {
+		return data, err
+	}
+	if str, err = sjson.SetRaw(str, "message.container", "null"); err != nil {
+		return data, err
+	}
+	if str, err = sjson.SetRaw(str, "message.stop_details", "null"); err != nil {
+		return data, err
+	}
+	if str, err = sjson.SetRaw(str, "message.diagnostics", "null"); err != nil {
+		return data, err
+	}
+	return []byte(str), nil
+}
+
 // pureClaudeCollectText concatenates the text blocks of a full response (thinking
 // blocks are skipped: they are not part of the validated output).
 func pureClaudeCollectText(claudeResponse *dto.ClaudeResponse) string {
@@ -505,16 +532,18 @@ func pureClaudeEnforceJSONSchemaNonStream(c *gin.Context, claudeResponse *dto.Cl
 // pureClaudeStreamReduction is the collapsed, format-independent view of a buffered
 // Claude stream, ready for validation and canonical replay.
 type pureClaudeStreamReduction struct {
-	id            string
-	model         string
-	text          string
-	toolUseName   string
-	toolInput     string
-	inputTokens   int
-	outputTokens  int
-	cacheRead     int
-	cacheCreation int
-	thinking      []claudeEmitEvent
+	id              string
+	model           string
+	text            string
+	toolUseName     string
+	toolInput       string
+	inputTokens     int
+	outputTokens    int
+	cacheRead       int
+	cacheCreation   int
+	cacheCreation5m int
+	cacheCreation1h int
+	thinking        []claudeEmitEvent
 }
 
 // claudeEmitEvent is one replayed SSE event: the parsed response (for its type) and
@@ -543,6 +572,8 @@ func reduceClaudeStream(events []string) *pureClaudeStreamReduction {
 					r.inputTokens = ev.Message.Usage.InputTokens
 					r.cacheRead = ev.Message.Usage.CacheReadInputTokens
 					r.cacheCreation = ev.Message.Usage.CacheCreationInputTokens
+					r.cacheCreation5m = ev.Message.Usage.GetCacheCreation5mTokens()
+					r.cacheCreation1h = ev.Message.Usage.GetCacheCreation1hTokens()
 				}
 			}
 		case "content_block_start":
@@ -654,6 +685,8 @@ func populateClaudeInfoForJSONSchemaStream(info *relaycommon.RelayInfo, claudeIn
 	claudeInfo.Usage.PromptTokens = r.inputTokens
 	claudeInfo.Usage.PromptTokensDetails.CachedTokens = r.cacheRead
 	claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens = r.cacheCreation
+	claudeInfo.Usage.ClaudeCacheCreation5mTokens = r.cacheCreation5m
+	claudeInfo.Usage.ClaudeCacheCreation1hTokens = r.cacheCreation1h
 	if r.outputTokens > 0 {
 		claudeInfo.Usage.CompletionTokens = r.outputTokens
 	} else {
@@ -661,7 +694,33 @@ func populateClaudeInfoForJSONSchemaStream(info *relaycommon.RelayInfo, claudeIn
 	}
 	claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
 	claudeInfo.Usage.UsageSemantic = "anthropic"
+	// Build the billing usage here so settlement records the actual output tokens;
+	// HandleStreamFinalResponse only rebuilds BillingUsage when it is nil, and its
+	// rebuild path does not carry output tokens.
+	claudeInfo.Usage.BillingUsage = pureClaudeBillingUsageFromSemantic(claudeInfo.Usage)
 	claudeInfo.Done = true
+}
+
+// pureClaudeBillingUsageFromSemantic builds a Claude billing usage from the semantic
+// usage, mirroring claudeBillingUsageFromSemanticUsage so the output token count is
+// preserved.
+func pureClaudeBillingUsageFromSemantic(usage *dto.Usage) *dto.BillingUsage {
+	if usage == nil {
+		return nil
+	}
+	claudeUsage := &dto.ClaudeUsage{
+		InputTokens:              usage.PromptTokens,
+		CacheCreationInputTokens: usage.PromptTokensDetails.CachedCreationTokens,
+		CacheReadInputTokens:     usage.PromptTokensDetails.CachedTokens,
+		OutputTokens:             usage.CompletionTokens,
+	}
+	if usage.ClaudeCacheCreation5mTokens > 0 || usage.ClaudeCacheCreation1hTokens > 0 {
+		claudeUsage.CacheCreation = &dto.ClaudeCacheCreationUsage{
+			Ephemeral5mInputTokens: usage.ClaudeCacheCreation5mTokens,
+			Ephemeral1hInputTokens: usage.ClaudeCacheCreation1hTokens,
+		}
+	}
+	return dto.NewClaudeMessagesBillingUsage(claudeUsage)
 }
 
 // pureClaudeStreamWithJSONSchema buffers the whole upstream stream, validates the
@@ -753,19 +812,26 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 		Role:  "assistant",
 		Model: r.model,
 	}
-	if r.inputTokens > 0 || r.cacheRead > 0 || r.cacheCreation > 0 {
-		msg.Usage = &dto.ClaudeUsage{
+	if r.inputTokens > 0 || r.cacheRead > 0 || r.cacheCreation > 0 || r.cacheCreation5m > 0 || r.cacheCreation1h > 0 {
+		usage := &dto.ClaudeUsage{
 			InputTokens:              r.inputTokens,
 			CacheReadInputTokens:     r.cacheRead,
 			CacheCreationInputTokens: r.cacheCreation,
 		}
+		if r.cacheCreation5m > 0 || r.cacheCreation1h > 0 {
+			usage.CacheCreation = &dto.ClaudeCacheCreationUsage{
+				Ephemeral5mInputTokens: r.cacheCreation5m,
+				Ephemeral1hInputTokens: r.cacheCreation1h,
+			}
+		}
+		msg.Usage = usage
 	}
 	startResp := dto.ClaudeResponse{Type: "message_start", Message: msg}
 	startData, err := common.Marshal(startResp)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
-	startData, err = pureClaudeAddJSONSchemaNullFields(startData)
+	startData, err = pureClaudeAddMessageStartFields(startData)
 	if err != nil {
 		return types.NewError(err, types.ErrorCodeBadResponseBody)
 	}
@@ -804,10 +870,14 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 
 	// message_delta (structured output is never truncated, so always end_turn)
 	stopReason := "end_turn"
-	if err := emit(claudeEmitEvent{resp: dto.ClaudeResponse{
+	deltaResp := dto.ClaudeResponse{
 		Type:  "message_delta",
 		Delta: &dto.ClaudeMediaMessage{StopReason: &stopReason},
-	}}); err != nil {
+	}
+	if r.outputTokens > 0 {
+		deltaResp.Usage = &dto.ClaudeUsage{OutputTokens: r.outputTokens}
+	}
+	if err := emit(claudeEmitEvent{resp: deltaResp}); err != nil {
 		return err
 	}
 
