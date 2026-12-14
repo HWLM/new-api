@@ -165,6 +165,15 @@ func (e *NewAPIError) IncludeRequestIdInBody() bool {
 	return e.requestIdInBody
 }
 
+// isLocalBodyError reports whether this is a locally generated error whose
+// client-facing message must be preserved verbatim (e.g. the signature-guard
+// 400 with messages.N.content.M: ... positions). MaskSensitiveInfo would
+// otherwise treat the dotted path as a domain name and mask it. Upstream
+// errors and other local errors are not affected.
+func (e *NewAPIError) isLocalBodyError() bool {
+	return e != nil && e.localError && e.requestIdInBody
+}
+
 func (e *NewAPIError) Error() string {
 	if e == nil {
 		return ""
@@ -246,7 +255,7 @@ func (e *NewAPIError) ToOpenAIError() OpenAIError {
 			Code:    e.errorCode,
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
+	if e.errorCode != ErrorCodeCountTokenFailed && !e.isLocalBodyError() {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message)
 	}
 	if result.Message == "" {
@@ -275,7 +284,7 @@ func (e *NewAPIError) ToClaudeError() ClaudeError {
 			Type:    string(e.errorType),
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
+	if e.errorCode != ErrorCodeCountTokenFailed && !e.isLocalBodyError() {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message)
 	}
 	if result.Message == "" {

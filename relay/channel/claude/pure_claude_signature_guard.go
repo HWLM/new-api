@@ -144,7 +144,9 @@ func pureClaudeSignatureBlockReason(block pureClaudeSignatureBlock) (string, int
 	}
 	signature := block.signature
 	if len(signature) > pureClaudeSignatureGuardMaxEncodedChars {
-		return pureClaudeSignatureGuardReasonNotBase64, len(signature)
+		// Oversized encoded input is rejected before decoding as a memory guard;
+		// report it as too_long (behaviour is the same 400 as not_base64).
+		return pureClaudeSignatureGuardReasonTooLong, len(signature)
 	}
 	decoded, err := base64.StdEncoding.DecodeString(signature)
 	if err != nil {

@@ -234,8 +234,32 @@ func TestPureClaudeSignatureGuardEncodedLengthLimit(t *testing.T) {
 		present:   true,
 		isString:  true,
 	})
-	assert.Equal(t, pureClaudeSignatureGuardReasonNotBase64, reason)
+	assert.Equal(t, pureClaudeSignatureGuardReasonTooLong, reason)
 	assert.Equal(t, pureClaudeSignatureGuardMaxEncodedChars+1, length)
+}
+
+// TestSignatureGuardMessagePreservedAndUpstreamStillMasked locks the masking
+// boundary: the local signature-guard message keeps messages.N.content.M
+// intact, while upstream-derived error messages still go through
+// MaskSensitiveInfo.
+func TestSignatureGuardMessagePreservedAndUpstreamStillMasked(t *testing.T) {
+	local := pureClaudeSignatureGuardError(1, 0)
+	localClaude := local.ToClaudeError()
+	assert.Equal(t, signatureGuardErrorMessage(1, 0), localClaude.Message)
+	localOpenAI := local.ToOpenAIError()
+	assert.Equal(t, signatureGuardErrorMessage(1, 0), localOpenAI.Message)
+
+	upstream := types.WithOpenAIError(types.OpenAIError{
+		Message: "dial upstream host api.example.com failed",
+		Type:    string(types.ErrorTypeUpstreamError),
+		Code:    string(types.ErrorCodeBadResponseStatusCode),
+	}, http.StatusBadGateway)
+	upstreamClaude := upstream.ToClaudeError()
+	assert.NotContains(t, upstreamClaude.Message, "api.example.com")
+	assert.Contains(t, upstreamClaude.Message, "***")
+	upstreamOpenAI := upstream.ToOpenAIError()
+	assert.NotContains(t, upstreamOpenAI.Message, "api.example.com")
+	assert.Contains(t, upstreamOpenAI.Message, "***")
 }
 
 // TestPureClaudeSignatureGuardValidSignaturesPass locks the accepting case:
