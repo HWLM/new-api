@@ -345,10 +345,12 @@ func TestDoResponseStripsInternalHeadersForPureClaude(t *testing.T) {
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		c.Writer.Header().Set("X-Oneapi-Request-Id", "local-request-id")
 		info := &relaycommon.RelayInfo{
-			ChannelMeta:       &relaycommon.ChannelMeta{ChannelSetting: dto.ChannelSettings{PureClaude: pureClaude}},
-			RelayFormat:       types.RelayFormatClaude,
-			IsStream:          false,
-			UpstreamModelName: "claude-x",
+			ChannelMeta: &relaycommon.ChannelMeta{
+				ChannelSetting:    dto.ChannelSettings{PureClaude: pureClaude},
+				UpstreamModelName: "claude-x",
+			},
+			RelayFormat: types.RelayFormatClaude,
+			IsStream:    false,
 		}
 		_, err := (&Adaptor{}).DoResponse(c, resp, info)
 		require.Nil(t, err)
