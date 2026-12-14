@@ -68,8 +68,9 @@ func pureClaudeContext(pureClaude bool) *gin.Context {
 }
 
 // TestStripPureClaudeInternalHeadersIsCaseInsensitive locks the exact header
-// list: the five upstream internal headers go away (in any casing, including
-// non-canonical map keys), while ordinary request-id headers stay.
+// list: the four upstream internal headers go away (in any casing, including
+// non-canonical map keys), while request-id headers (including
+// X-Oneapi-Request-Id) stay.
 func TestStripPureClaudeInternalHeadersIsCaseInsensitive(t *testing.T) {
 	header := pureClaudeHeaderFixture()
 	// Simulate a non-canonical key as well.
@@ -83,23 +84,25 @@ func TestStripPureClaudeInternalHeadersIsCaseInsensitive(t *testing.T) {
 		"X-Routing-Priority",
 		"X-Routing-Source",
 		"X-New-Api-Version",
-		"X-Oneapi-Request-Id",
 		"x-routing-group",
 		"x-new-api-version",
 	} {
 		assert.Empty(t, header.Values(name), "%s must be stripped", name)
 	}
+	assert.Equal(t, "internal-X-Oneapi-Request-Id", header.Get("X-Oneapi-Request-Id"))
 	assert.Equal(t, "req-1", header.Get("X-Request-Id"))
 	assert.Equal(t, "api-req-1", header.Get("X-Api-Request-Id"))
 	assert.Equal(t, "client-req-1", header.Get("X-Client-Request-Id"))
 	assert.Equal(t, "application/json", header.Get("Content-Type"))
 	assert.False(t, IsPureClaudeInternalResponseHeader("X-Request-Id"))
+	assert.False(t, IsPureClaudeInternalResponseHeader("X-Oneapi-Request-Id"))
 	assert.True(t, IsPureClaudeInternalResponseHeader("  x-routing-group "))
 }
 
 // TestApplyPureClaudeResponseSanitizationRespectsSwitch locks both directions:
 // switch off keeps upstream headers and the local request id header untouched;
-// switch on removes the five internal headers and keeps the ordinary ones.
+// switch on removes the four internal headers and keeps the ordinary ones,
+// including new-api's own X-Oneapi-Request-Id.
 func TestApplyPureClaudeResponseSanitizationRespectsSwitch(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
@@ -125,11 +128,12 @@ func TestApplyPureClaudeResponseSanitizationRespectsSwitch(t *testing.T) {
 		"X-Routing-Priority",
 		"X-Routing-Source",
 		"X-New-Api-Version",
-		"X-Oneapi-Request-Id",
 	} {
 		assert.Empty(t, resp.Header.Values(name), "%s must be stripped from upstream response", name)
 		assert.Empty(t, w.Header().Values(name), "%s must be stripped from client response", name)
 	}
+	assert.Equal(t, "internal-X-Oneapi-Request-Id", resp.Header.Get("X-Oneapi-Request-Id"))
+	assert.Equal(t, "local-request-id", w.Header().Get("X-Oneapi-Request-Id"))
 	assert.Equal(t, "req-1", resp.Header.Get("X-Request-Id"))
 	assert.Equal(t, "api-req-1", resp.Header.Get("X-Api-Request-Id"))
 	assert.Equal(t, "client-req-1", resp.Header.Get("X-Client-Request-Id"))
@@ -235,7 +239,7 @@ func TestPreparePureClaudeErrorResponseSanitizesUpstreamErrors(t *testing.T) {
 			payload, err := json.Marshal(gin.H{"type": "error", "error": claudeErr})
 			require.NoError(t, err)
 			assertNoUpstreamInternals(t, string(payload))
-			assert.Empty(t, c.Writer.Header().Values("X-Oneapi-Request-Id"))
+			assert.Equal(t, "local-request-id", c.Writer.Header().Get("X-Oneapi-Request-Id"))
 			assert.Empty(t, c.Writer.Header().Values("X-Routing-Group"))
 
 			// The original error is not mutated by sanitization.
@@ -275,11 +279,14 @@ func TestPreparePureClaudeErrorResponseRespectsSwitchAndLocalErrors(t *testing.T
 	localErr := types.NewErrorWithStatusCode(errors.New("分组 default 下模型 claude-x 的可用渠道不存在"), types.ErrorCodeGetChannelFailed, http.StatusInternalServerError)
 	onCtx := pureClaudeContext(true)
 	onCtx.Writer.Header().Set("X-Oneapi-Request-Id", "local-request-id")
+	onCtx.Writer.Header().Set("X-Routing-Group", "leaked")
 	localResult := PreparePureClaudeErrorResponse(onCtx, localErr, types.RelayFormatClaude)
 	assert.Same(t, localErr, localResult)
 	assert.Equal(t, localErr.Error(), localResult.Error())
-	// The internal response header is still stripped on a pure_claude channel.
-	assert.Empty(t, onCtx.Writer.Header().Values("X-Oneapi-Request-Id"))
+	// The internal response header is still stripped on a pure_claude channel,
+	// while new-api's own request-id header is preserved.
+	assert.Empty(t, onCtx.Writer.Header().Values("X-Routing-Group"))
+	assert.Equal(t, "local-request-id", onCtx.Writer.Header().Get("X-Oneapi-Request-Id"))
 }
 
 // TestPreparePureClaudeErrorResponseLogsOriginalError checks the admin log keeps
@@ -354,10 +361,10 @@ func TestDoResponseStripsInternalHeadersForPureClaude(t *testing.T) {
 		"X-Routing-Priority",
 		"X-Routing-Source",
 		"X-New-Api-Version",
-		"X-Oneapi-Request-Id",
 	} {
 		assert.Empty(t, on.Header().Values(name), "%s must be stripped for pure_claude", name)
 	}
+	assert.Equal(t, "local-request-id", on.Header().Get("X-Oneapi-Request-Id"))
 	assert.Equal(t, "req-1", on.Header().Get("X-Request-Id"))
 	assert.Equal(t, "api-req-1", on.Header().Get("X-Api-Request-Id"))
 	assert.Equal(t, "client-req-1", on.Header().Get("X-Client-Request-Id"))

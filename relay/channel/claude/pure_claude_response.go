@@ -22,12 +22,15 @@ import (
 //
 // Ordinary request-id headers (X-Request-Id, X-Api-Request-Id,
 // X-Client-Request-Id) are deliberately NOT in this list and stay untouched.
+// new-api's own X-Oneapi-Request-Id response header is also preserved on purpose:
+// it is written by middleware/request-id.go as a local request id, not upstream
+// internal information (the upstream's identically named header is already
+// filtered by the pre-existing ShouldCopyUpstreamHeader logic).
 var pureClaudeInternalResponseHeaders = []string{
 	"X-Routing-Group",
 	"X-Routing-Priority",
 	"X-Routing-Source",
 	"X-New-Api-Version",
-	"X-Oneapi-Request-Id",
 }
 
 // IsPureClaudeInternalResponseHeader reports whether name is one of the headers
@@ -58,9 +61,9 @@ func StripPureClaudeInternalHeaders(header http.Header) {
 
 // SanitizePureClaudeResponseHeaders strips upstream internal headers from the
 // upstream response (before the non-streaming path copies them to the client)
-// and removes any of those headers already placed on the client response by
-// middleware (new-api's own X-Oneapi-Request-Id is set on every response, so it
-// is removed here for pure_claude channels too).
+// and from headers already placed on the client response by middleware.
+// new-api's own X-Oneapi-Request-Id is NOT stripped: it is a local request id,
+// not upstream internal information.
 func SanitizePureClaudeResponseHeaders(c *gin.Context, resp *http.Response) {
 	if resp != nil {
 		StripPureClaudeInternalHeaders(resp.Header)
