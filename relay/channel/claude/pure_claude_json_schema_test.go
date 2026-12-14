@@ -209,6 +209,46 @@ func TestValidateJSONAgainstSchemaEnum(t *testing.T) {
 	assert.Error(t, validateJSONAgainstSchema(map[string]any{"mode": "c"}, schema))
 }
 
+func TestValidateJSONAgainstSchemaAdditionalProperties(t *testing.T) {
+	strict := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+		},
+		"additionalProperties": false,
+	}
+	assert.NoError(t, validateJSONAgainstSchema(map[string]any{"name": "苹果"}, strict))
+	assert.Error(t, validateJSONAgainstSchema(map[string]any{"name": "苹果", "extra": "x"}, strict))
+
+	// Unset additionalProperties → extra fields allowed.
+	permissive := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"name": map[string]any{"type": "string"},
+		},
+	}
+	assert.NoError(t, validateJSONAgainstSchema(map[string]any{"name": "苹果", "extra": "x"}, permissive))
+
+	// Recursively enforced on nested objects.
+	nested := map[string]any{
+		"type": "object",
+		"properties": map[string]any{
+			"items": map[string]any{
+				"type": "array",
+				"items": map[string]any{
+					"type": "object",
+					"properties": map[string]any{
+						"name": map[string]any{"type": "string"},
+					},
+					"additionalProperties": false,
+				},
+			},
+		},
+	}
+	assert.NoError(t, validateJSONAgainstSchema(map[string]any{"items": []any{map[string]any{"name": "苹果"}}}, nested))
+	assert.Error(t, validateJSONAgainstSchema(map[string]any{"items": []any{map[string]any{"name": "苹果", "qty": float64(2)}}}, nested))
+}
+
 func TestPureClaudeEnforceJSONSchemaNonStreamRewrite(t *testing.T) {
 	c, _ := testSchemaContext()
 	resp := &dto.ClaudeResponse{
@@ -382,8 +422,8 @@ func TestReplayCanonicalClaudeStream(t *testing.T) {
 	assert.Contains(t, body, "event: message_start")
 	assert.Contains(t, body, "event: content_block_delta")
 	assert.Contains(t, body, "event: message_stop")
-	// content is the compact JSON.
-	assert.Contains(t, body, compact)
+	// content is the compact JSON (parse the stream's text deltas and deep-compare).
+	assert.JSONEq(t, compact, extractStreamText(t, body))
 
 	// message_start message object must mirror the non-stream message shape, with the
 	// three null fields inside the message (not at the event top level).
@@ -450,7 +490,8 @@ func TestPureClaudeStreamWithJSONSchemaPass(t *testing.T) {
 	require.Nil(t, pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo))
 	body := w.Body.String()
 	assert.Contains(t, body, `"container":null`)
-	assert.Contains(t, body, `"customer":"张三"`)
+	// Content is the compact JSON (parse the stream's text deltas and deep-compare).
+	assert.JSONEq(t, `{"customer":"张三","items":[{"name":"苹果","quantity":2}]}`, extractStreamText(t, body))
 	// Completion tokens were populated for billing.
 	assert.Equal(t, 30, claudeInfo.Usage.CompletionTokens)
 	require.NotNil(t, claudeInfo.Usage.BillingUsage)
@@ -481,7 +522,8 @@ func TestPureClaudeStreamWithJSONSchemaToolUsePass(t *testing.T) {
 	require.Nil(t, pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo))
 	body := w.Body.String()
 	assert.Contains(t, body, `"container":null`)
-	assert.Contains(t, body, `"customer":"张三"`)
+	// Content is the compact JSON (parse the stream's text deltas and deep-compare).
+	assert.JSONEq(t, `{"customer":"张三","items":[{"name":"苹果","quantity":2}]}`, extractStreamText(t, body))
 	// The replayed message_delta must report end_turn, not tool_use.
 	assert.Contains(t, body, `"stop_reason":"end_turn"`)
 	assert.NotContains(t, body, `"stop_reason":"tool_use"`)
@@ -505,6 +547,28 @@ func extractMessageStart(t *testing.T, body string) map[string]any {
 	var ev map[string]any
 	require.NoError(t, json.Unmarshal([]byte(body[start:end]), &ev))
 	return ev
+}
+
+// extractStreamText concatenates the text of every content_block_delta/text_delta
+// event in an SSE body and returns the concatenated string (unparsed).
+func extractStreamText(t *testing.T, body string) string {
+	t.Helper()
+	var text strings.Builder
+	for _, line := range strings.Split(body, "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data: ")
+		var ev dto.ClaudeResponse
+		if err := json.Unmarshal([]byte(data), &ev); err != nil {
+			continue
+		}
+		if ev.Type == "content_block_delta" && ev.Delta != nil && ev.Delta.Type == "text_delta" && ev.Delta.Text != nil {
+			text.WriteString(*ev.Delta.Text)
+		}
+	}
+	return text.String()
 }
 
 func stringPtr(s string) *string { return &s }

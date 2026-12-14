@@ -271,7 +271,8 @@ func validateJSONObject(obj map[string]any, schema map[string]any, path string) 
 			}
 		}
 	}
-	if props, ok := schema["properties"].(map[string]any); ok {
+	props, hasProps := schema["properties"].(map[string]any)
+	if hasProps {
 		for key, sub := range props {
 			childSchema, ok := sub.(map[string]any)
 			if !ok {
@@ -283,6 +284,15 @@ func validateJSONObject(obj map[string]any, schema map[string]any, path string) 
 			}
 			if err := validateJSONValue(childValue, childSchema, joinPath(path, key)); err != nil {
 				return err
+			}
+		}
+	}
+	// additionalProperties: false rejects any field not declared in properties.
+	// Unset or true (or a schema) keeps the permissive behaviour.
+	if rejectExtra, ok := schema["additionalProperties"].(bool); ok && !rejectExtra {
+		for key := range obj {
+			if _, declared := props[key]; !declared {
+				return fmt.Errorf("%s unexpected field %q", pathLabel(path), key)
 			}
 		}
 	}
