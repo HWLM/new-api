@@ -126,6 +126,9 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
 	info.FinalRequestRelayFormat = types.RelayFormatClaude
+	// pure_claude channels: strip upstream internal response headers before the
+	// response is forwarded to the client. No-op when the switch is off.
+	ApplyPureClaudeResponseSanitization(c, resp, info)
 	if info.IsStream {
 		return ClaudeStreamHandler(c, resp, info)
 	} else {
