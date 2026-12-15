@@ -19,6 +19,8 @@ type DistillJevCall struct {
 	Id int64 `json:"id" gorm:"primaryKey;autoIncrement"`
 	// UserId 被检测的用户（不是操作者）。
 	UserId    int    `json:"user_id" gorm:"index:idx_distill_jev_calls_user_time,priority:1"`
+	// TokenId 被检测请求所用令牌（API key）的 id；0 = 老数据 / 无令牌维度。
+	TokenId   int    `json:"token_id" gorm:"default:0;index:idx_distill_jev_calls_token_time,priority:1"`
 	RequestId string `json:"request_id" gorm:"type:varchar(64);index"`
 	Model     string `json:"model" gorm:"type:varchar(128)"`
 	ChannelId int    `json:"channel_id"`
@@ -54,7 +56,7 @@ type DistillJevCall struct {
 	// 用不上 (user_id, created_at) 组合索引；过期清理也按它找行。
 	// 生产 PG 由 docs/migrations 用 CREATE INDEX CONCURRENTLY 预先建好（不锁表），
 	// 索引名与这里一致，AutoMigrate 发现已存在就不会再建。
-	CreatedAt time.Time `json:"created_at" gorm:"index:idx_distill_jev_calls_user_time,priority:2;index:idx_distill_jev_calls_created_at"`
+	CreatedAt time.Time `json:"created_at" gorm:"index:idx_distill_jev_calls_user_time,priority:2;index:idx_distill_jev_calls_created_at;index:idx_distill_jev_calls_token_time,priority:2"`
 }
 
 func (DistillJevCall) TableName() string {

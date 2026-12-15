@@ -108,6 +108,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	detectPureClaudeIdentityInStreamEvent(c, info, &claudeResponse)
 	if claudeResponse.Type == "content_block_start" {
 		c.Set(claudeStreamContentBlockSeenKey, true)
 	}
@@ -117,6 +118,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 		maybeMarkClaudeRefusal(c, *claudeResponse.Delta.StopReason, streamHasContent, claudeResponse.Usage)
+	}
+	if info.RelayFormat == types.RelayFormatClaude && enforceStreamStep(c, info, claudeInfo, &claudeResponse) {
+		// Truncation emitted its terminal events (and marked the context so the
+		// stream scanner stops reading upstream). Skip normal forwarding.
+		return nil
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
@@ -136,6 +142,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		countClaudeStreamBillableTools(c, info, &claudeResponse)
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
+		if enforceStreamStepOpenAI(c, info, claudeInfo, &claudeResponse) {
+			// Truncation emitted the truncated content chunk + finish chunk (and
+			// marked the context so the scanner stops reading upstream).
+			return nil
+		}
 		response := StreamResponseClaude2OpenAI(&claudeResponse)
 
 		if !FormatClaudeResponseInfo(&claudeResponse, response, claudeInfo) {
@@ -218,11 +229,25 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		ResponseText: strings.Builder{},
 		Usage:        &dto.Usage{},
 	}
+	// pure_claude structured-output fallback buffers the whole stream and replays it
+	// only after validation; route there before the streaming scanner writes anything
+	// so a failing output can return a clean 502 with zero bytes already sent.
+	if _, ok := pureClaudeJSONSchemaFromContext(c); ok {
+		if apiErr := pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo); apiErr != nil {
+			return nil, apiErr
+		}
+		HandleStreamFinalResponse(c, info, claudeInfo)
+		return claudeInfo.Usage, nil
+	}
 	var err *types.NewAPIError
 	helper.StreamScannerHandler(c, resp, info, func(data string, sr *helper.StreamResult) {
 		err = HandleStreamResponseData(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
+		} else if common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped) {
+			// enforce-max-tokens truncated the output and emitted the terminal
+			// events; stop reading the upstream body normally (no error).
+			sr.Stop(nil)
 		}
 	})
 	if err != nil {
@@ -254,7 +279,22 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	detectPureClaudeIdentityInResponse(c, info, &claudeResponse)
 	maybeMarkClaudeRefusal(c, claudeResponse.StopReason, len(claudeResponse.Content) > 0, claudeResponse.Usage)
+	// enforce-max-tokens: truncate text-only responses for channels that ignore
+	// max_tokens. Runs before the usage block so the truncated output_tokens flow
+	// into billing. Structured output disables truncation: a truncated JSON would be
+	// invalid, so when the schema fallback triggered we skip truncation entirely.
+	_, schemaTriggered := pureClaudeJSONSchemaFromContext(c)
+	truncated := false
+	if !schemaTriggered {
+		truncated = enforceNonStream(c, info, &claudeResponse)
+	}
+	// pure_claude structured-output fallback: validate and reshape.
+	schemaRewritten, schemaErr := pureClaudeEnforceJSONSchemaNonStream(c, &claudeResponse)
+	if schemaErr != nil {
+		return schemaErr
+	}
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
 	}
@@ -279,7 +319,20 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	case types.RelayFormatClaude:
-		responseData = data
+		if truncated || schemaRewritten {
+			responseData, err = common.Marshal(&claudeResponse)
+			if err != nil {
+				return types.NewError(err, types.ErrorCodeBadResponseBody)
+			}
+			if schemaRewritten {
+				responseData, err = pureClaudeAddJSONSchemaNullFields(responseData)
+				if err != nil {
+					return types.NewError(err, types.ErrorCodeBadResponseBody)
+				}
+			}
+		} else {
+			responseData = data
+		}
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {

@@ -251,6 +251,10 @@ export const ERROR_MESSAGES = {
     'HTTP/2 connection shards must be between 1 and 8',
   INVALID_HTTP1_WITH_SHARDS:
     'HTTP/2 connection shards must be 1 when HTTP/1.1 is selected',
+  INVALID_ENFORCE_MAX_TOKENS_THRESHOLD:
+    'Max tokens threshold must be a positive integer',
+  INVALID_TEST_ROUTE_CHANNEL:
+    'Select a target channel when test routing is enabled',
   CREATE_FAILED: 'Failed to create channel',
   UPDATE_FAILED: 'Failed to update channel',
   DELETE_FAILED: 'Failed to delete channel',

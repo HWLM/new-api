@@ -496,6 +496,10 @@ type DistillHitView struct {
 	Id         int64   `json:"id"`
 	UserId     int     `json:"user_id"`
 	Username   string  `json:"username"`
+	// TokenId 命中请求所用令牌（API key）的 id；0 = 老数据。
+	TokenId int `json:"token_id"`
+	// TokenName 令牌名快照（写入时定死）；老记录为空。
+	TokenName  string  `json:"token_name"`
 	RequestId  string  `json:"request_id"`
 	Model      string  `json:"model"`
 	ChannelId  int     `json:"channel_id"`
@@ -529,6 +533,9 @@ type DistillHitUserView struct {
 	RequestId string  `json:"request_id"`
 	Model     string  `json:"model"`
 	Score     float64 `json:"score"`
+	// TokenId / TokenName 同上：用户自己也看「哪个令牌被判定」。
+	TokenId   int    `json:"token_id"`
+	TokenName string `json:"token_name"`
 	// QuestionResults 用户自己也要看「命中了哪些题、各多少分」（规格 §18）。
 	// 只给题名与分数：真实题面（prompt）永远不出管理端。
 	QuestionResults []service.DistillQuestionResult `json:"question_results"`
@@ -610,6 +617,8 @@ func ListDistillHits(c *gin.Context) {
 				RequestId:       r.RequestId,
 				Model:           r.Model,
 				Score:           r.Score,
+				TokenId:         r.TokenId,
+				TokenName:       r.TokenName,
 				QuestionResults: distillHitQuestionResults(r),
 				DedupReused:     r.DedupReused,
 				SampledAt:       r.SampledAt.Format(time.RFC3339),
@@ -620,6 +629,8 @@ func ListDistillHits(c *gin.Context) {
 		view := DistillHitView{
 			Id:                   r.Id,
 			UserId:               r.UserId,
+			TokenId:              r.TokenId,
+			TokenName:            r.TokenName,
 			RequestId:            r.RequestId,
 			Model:                r.Model,
 			ChannelId:            r.ChannelId,

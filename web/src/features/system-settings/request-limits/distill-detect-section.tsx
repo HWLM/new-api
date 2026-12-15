@@ -463,7 +463,7 @@ export function DistillDetectSection() {
               min={0}
               max={100000}
               description={t(
-                'Users below this per-minute request count are never judged.'
+                'Tokens below this per-minute request count are never judged.'
               )}
             />
             <NumberField
@@ -488,7 +488,7 @@ export function DistillDetectSection() {
               min={1}
               max={3600}
               description={t(
-                'Judge the same user at most once per interval. 30 s = at most 2 per minute.'
+                'Judge the same token at most once per interval. 30 s = at most 2 per minute.'
               )}
             />
             <NumberField
@@ -524,7 +524,7 @@ export function DistillDetectSection() {
               max={2592000}
               step={60}
               description={t(
-                'How long a confirmed user is routed to the distillation fallback channel.'
+                'How long a confirmed token is routed to the distillation fallback channel.'
               )}
             />
             <NumberField
@@ -535,7 +535,7 @@ export function DistillDetectSection() {
               min={0}
               max={86400}
               description={t(
-                'Identical request text from the same user is scored only once within this window. 0 disables.'
+                'Identical request text from the same token is scored only once within this window. 0 disables.'
               )}
             />
           </div>
@@ -587,7 +587,7 @@ export function DistillDetectSection() {
                 </FormControl>
                 <FormDescription>
                   {t(
-                    'Global channel for confirmed distillation users, independent of the refusal-demotion fallback. When it is unset or unavailable, requests get 429 distill_fallback_unavailable.'
+                    'Global channel for confirmed distillation tokens, independent of the refusal-demotion fallback. When it is unset or unavailable, requests get 429 distill_fallback_unavailable.'
                   )}{' '}
                   {t('Detection channels cannot be selected as the fallback.')}
                 </FormDescription>
@@ -840,7 +840,7 @@ export function DistillDetectSection() {
             min={0}
             max={86400}
             description={t(
-              'Send at most one alert per user within this window. 0 disables throttling.'
+              'Send at most one alert per token within this window. 0 disables throttling.'
             )}
           />
           <div className='grid gap-4 md:grid-cols-2'>

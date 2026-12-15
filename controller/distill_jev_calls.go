@@ -26,6 +26,10 @@ type DistillJevCallView struct {
 	Id         int64    `json:"id"`
 	UserId     int      `json:"user_id"`
 	Username   string   `json:"username,omitempty"`
+	// TokenId 被检测请求所用令牌（API key）的 id；0 = 老数据。
+	TokenId int `json:"token_id"`
+	// TokenName 令牌名（实时反查）；查不到为空，前端显示 #id 或 -。
+	TokenName  string   `json:"token_name,omitempty"`
 	RequestId  string   `json:"request_id"`
 	Model      string   `json:"model"`
 	ChannelId  int      `json:"channel_id"`
@@ -158,6 +162,17 @@ func distillJevUsernames(userIDs []int) map[int]string {
 	return names
 }
 
+// distillJevTokenNames 一次查出这一页的令牌名；查询失败/已删令牌返回空，页面显示
+// #id 或 -。
+func distillJevTokenNames(tokenIDs []int) map[int]string {
+	names, err := model.GetTokenNamesByIds(tokenIDs)
+	if err != nil {
+		common.SysError("distill jev calls: load token names failed: " + err.Error())
+		return map[int]string{}
+	}
+	return names
+}
+
 func ListDistillJevCalls(c *gin.Context) {
 	page, _ := strconv.Atoi(c.DefaultQuery("p", "1"))
 	if page < 1 {
@@ -205,16 +220,23 @@ func ListDistillJevCalls(c *gin.Context) {
 	}
 
 	userIDs := make([]int, 0, len(rows))
+	tokenIDs := make([]int, 0, len(rows))
 	for _, r := range rows {
 		userIDs = append(userIDs, r.UserId)
+		if r.TokenId > 0 {
+			tokenIDs = append(tokenIDs, r.TokenId)
+		}
 	}
 	usernames := distillJevUsernames(userIDs)
+	tokenNames := distillJevTokenNames(tokenIDs)
 
 	items := make([]any, 0, len(rows))
 	for _, r := range rows {
 		view := DistillJevCallView{
 			Id:         r.Id,
 			UserId:     r.UserId,
+			TokenId:    r.TokenId,
+			TokenName:  tokenNames[r.TokenId],
 			RequestId:  r.RequestId,
 			Model:      r.Model,
 			ChannelId:  r.ChannelId,

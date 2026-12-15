@@ -85,10 +85,18 @@ export interface ChannelSettings {
   thinking_to_content?: boolean
   proxy?: string
   pass_through_body_enabled?: boolean
+  pure_claude?: boolean
+  identity_override?: boolean
+  signature_guard?: 'off' | 'observe' | 'enforce' | string
   system_prompt?: string
   system_prompt_override?: boolean
   http_protocol?: 'auto' | 'http1' | string
   http2_connection_shards?: number
+  enforce_max_tokens?: boolean
+  enforce_max_tokens_threshold?: number
+  test_route_enabled?: boolean
+  test_route_channel_id?: number
+  test_route_rules?: string
 }
 
 export interface ChannelOtherSettings {

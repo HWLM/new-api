@@ -112,10 +112,19 @@ type NewAPIError struct {
 	RelayError     any
 	skipRetry      bool
 	recordErrorLog *bool
-	errorType      ErrorType
-	errorCode      ErrorCode
-	StatusCode     int
-	Metadata       json.RawMessage
+	// localError marks an error that new-api generated itself even though it uses
+	// the OpenAI/Claude error envelope (for example a response validation
+	// failure). It is NOT derived from an upstream error payload, so callers that
+	// sanitize upstream errors must leave it untouched.
+	localError bool
+	// requestIdInBody makes the relay error writer include the local request id as
+	// a top-level field in the client-facing error body and leave the message text
+	// untouched (no "(request id: ...)" suffix appended).
+	requestIdInBody bool
+	errorType       ErrorType
+	errorCode       ErrorCode
+	StatusCode      int
+	Metadata        json.RawMessage
 }
 
 // Unwrap enables errors.Is / errors.As to work with NewAPIError by exposing the underlying error.
@@ -138,6 +147,34 @@ func (e *NewAPIError) GetErrorType() ErrorType {
 		return ""
 	}
 	return e.errorType
+}
+
+// IsLocalError reports whether the error was generated locally by new-api
+// (explicitly marked with ErrOptionWithLocalError) rather than derived from an
+// upstream error payload.
+func (e *NewAPIError) IsLocalError() bool {
+	if e == nil {
+		return false
+	}
+	return e.localError
+}
+
+// IncludeRequestIdInBody reports whether the client-facing error body should
+// carry the local request id at the top level and keep the message text as-is.
+func (e *NewAPIError) IncludeRequestIdInBody() bool {
+	if e == nil {
+		return false
+	}
+	return e.requestIdInBody
+}
+
+// isLocalBodyError reports whether this is a locally generated error whose
+// client-facing message must be preserved verbatim (e.g. the signature-guard
+// 400 with messages.N.content.M: ... positions). MaskSensitiveInfo would
+// otherwise treat the dotted path as a domain name and mask it. Upstream
+// errors and other local errors are not affected.
+func (e *NewAPIError) isLocalBodyError() bool {
+	return e != nil && e.localError && e.requestIdInBody
 }
 
 func (e *NewAPIError) Error() string {
@@ -221,7 +258,7 @@ func (e *NewAPIError) ToOpenAIError() OpenAIError {
 			Code:    e.errorCode,
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
+	if e.errorCode != ErrorCodeCountTokenFailed && !e.isLocalBodyError() {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message)
 	}
 	if result.Message == "" {
@@ -250,7 +287,7 @@ func (e *NewAPIError) ToClaudeError() ClaudeError {
 			Type:    string(e.errorType),
 		}
 	}
-	if e.errorCode != ErrorCodeCountTokenFailed {
+	if e.errorCode != ErrorCodeCountTokenFailed && !e.isLocalBodyError() {
 		result.Message = kitutil.MaskSensitiveInfo(result.Message)
 	}
 	if result.Message == "" {
@@ -401,6 +438,24 @@ func IsSkipRetryError(err *NewAPIError) bool {
 func ErrOptionWithSkipRetry() NewAPIErrorOptions {
 	return func(e *NewAPIError) {
 		e.skipRetry = true
+	}
+}
+
+// ErrOptionWithLocalError marks an error as generated locally by new-api even
+// when it uses the OpenAI/Claude error envelope. Upstream-error sanitization
+// must not replace such an error's message.
+func ErrOptionWithLocalError() NewAPIErrorOptions {
+	return func(e *NewAPIError) {
+		e.localError = true
+	}
+}
+
+// ErrOptionWithRequestIdInBody marks an error whose client-facing body should
+// include the local request id as a top-level field; the message itself is not
+// rewritten with a request-id suffix.
+func ErrOptionWithRequestIdInBody() NewAPIErrorOptions {
+	return func(e *NewAPIError) {
+		e.requestIdInBody = true
 	}
 }
 

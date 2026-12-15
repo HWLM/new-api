@@ -17,6 +17,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	perfmetrics "github.com/QuantumNous/new-api/pkg/perf_metrics"
 	"github.com/QuantumNous/new-api/relay"
+	"github.com/QuantumNous/new-api/relay/channel/claude"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	relayconstant "github.com/QuantumNous/new-api/relay/constant"
@@ -93,19 +94,26 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 	defer func() {
 		if newAPIError != nil {
+			// Log the ORIGINAL error (upstream message/code/status) before any
+			// client-facing sanitization; processChannelError has already
+			// recorded the original into the admin error log and retry decisions
+			// inside the loop used the original as well.
 			logger.LogError(c, fmt.Sprintf("relay error: %s", common.LocalLogPreview(newAPIError.Error())))
-			newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			responseError := claude.PreparePureClaudeErrorResponse(c, newAPIError, relayFormat)
+			// pure_claude channels get a generic client-facing message with no
+			// upstream internals; every other channel keeps the existing message
+			// with the local request id appended.
+			if responseError == newAPIError && !newAPIError.IncludeRequestIdInBody() {
+				newAPIError.SetMessage(common.MessageWithRequestId(newAPIError.Error(), requestId))
+			}
 			switch relayFormat {
 			case types.RelayFormatOpenAIRealtime:
-				helper.WssError(c, ws, newAPIError.ToOpenAIError())
+				helper.WssError(c, ws, responseError.ToOpenAIError())
 			case types.RelayFormatClaude:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"type":  "error",
-					"error": newAPIError.ToClaudeError(),
-				})
+				c.JSON(responseError.StatusCode, claude.ClaudeErrorResponseBody(responseError, requestId))
 			default:
-				c.JSON(newAPIError.StatusCode, gin.H{
-					"error": newAPIError.ToOpenAIError(),
+				c.JSON(responseError.StatusCode, gin.H{
+					"error": responseError.ToOpenAIError(),
 				})
 			}
 		}
@@ -282,6 +290,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
 
+		// pure_claude test route: the redirected target channel failed, send the
+		// request back to the original channel. This is not a regular retry, so it
+		// does not use up a retry attempt.
+		if middleware.ShouldFallbackToTestRouteOriginal(c, channel.Id, newAPIError) {
+			retryParam.ResetRetryNextTry()
+			continue
+		}
+
 		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
 			break
 		}
@@ -355,6 +371,13 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			AutoBan: &autoBanInt,
 		}, nil
 	}
+	// pure_claude test route fallback: the target channel failed, go back to the
+	// original channel for this attempt instead of a random one.
+	if fallbackID := middleware.TakeTestRouteFallbackChannelID(c); fallbackID > 0 {
+		if channel, fallbackErr := setupTestRouteFallbackChannel(c, info, fallbackID); channel != nil || fallbackErr != nil {
+			return channel, fallbackErr
+		}
+	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
 		// 授权/定价分组配置读不到是可重试的服务端故障：标成可重试，
@@ -385,6 +408,25 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	if newAPIError != nil {
 		return nil, newAPIError
 	}
+	return channel, nil
+}
+
+// setupTestRouteFallbackChannel re-selects the original channel of a redirected
+// test request after the target channel failed. The channel is set up exactly like
+// a regular retry (same context keys, so the original channel's own settings,
+// including pure_claude, apply). When the original channel is no longer enabled it
+// returns (nil, nil) so the caller falls through to the normal channel selection.
+func setupTestRouteFallbackChannel(c *gin.Context, info *relaycommon.RelayInfo, channelID int) (*model.Channel, *types.NewAPIError) {
+	channel, err := model.CacheGetChannel(channelID)
+	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
+		logger.LogInfo(c, fmt.Sprintf("test route: original channel %d is no longer available, selecting another channel", channelID))
+		return nil, nil
+	}
+	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
+	if apiErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName); apiErr != nil {
+		return nil, apiErr
+	}
+	logger.LogInfo(c, fmt.Sprintf("test route: retrying on original channel %d", channel.Id))
 	return channel, nil
 }
 
@@ -630,6 +672,14 @@ func RelayTask(c *gin.Context) {
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode))
+		}
+
+		// pure_claude test route: fall back to the original channel once when the
+		// redirected target channel failed (does not use up a retry attempt).
+		if !taskErr.LocalError && middleware.ShouldFallbackToTestRouteOriginal(c, channel.Id,
+			types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)) {
+			retryParam.ResetRetryNextTry()
+			continue
 		}
 
 		if !shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()) {

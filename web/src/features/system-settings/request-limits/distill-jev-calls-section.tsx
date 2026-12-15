@@ -650,6 +650,7 @@ export function DistillJevCallsSection() {
                       <TableHead className='w-8' />
                       <TableHead>{t('Time')}</TableHead>
                       <TableHead>{t('User')}</TableHead>
+                      <TableHead>{t('Token')}</TableHead>
                       <TableHead>{t('Request ID')}</TableHead>
                       <TableHead>{t('Model')}</TableHead>
                       <TableHead className='text-right'>RPM</TableHead>
@@ -882,6 +883,20 @@ function CallRow(props: { call: DistillJevCall }) {
           <span className='text-muted-foreground ml-1 text-xs'>
             #{call.user_id}
           </span>
+        </TableCell>
+        <TableCell className='whitespace-nowrap'>
+          {call.token_id > 0 ? (
+            <>
+              {call.token_name || `#${call.token_id}`}
+              {call.token_name ? (
+                <span className='text-muted-foreground ml-1 text-xs'>
+                  #{call.token_id}
+                </span>
+              ) : null}
+            </>
+          ) : (
+            '-'
+          )}
         </TableCell>
         <TableCell>
           {call.request_id ? (

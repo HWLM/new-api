@@ -127,6 +127,19 @@ const (
 
 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"
 
+	// ContextKeyCallerMaxTokens records the caller's explicit max_tokens (if any),
+	// captured before any default is applied, for the enforce-max-tokens truncation.
+	ContextKeyCallerMaxTokens ContextKey = "caller_max_tokens"
+	// ContextKeyEnforceMaxTokensStopped marks that the enforce-max-tokens truncation
+	// emitted its terminal events; the stream scanner should stop reading upstream.
+	ContextKeyEnforceMaxTokensStopped ContextKey = "enforce_max_tokens_stopped"
+
+	// ContextKeyPureClaudeJSONSchema stores the JSON Schema (map[string]any) extracted
+	// from the caller's output_config.format when the pure_claude structured-output
+	// fallback triggers. The request phase writes it; the response phase reads it to
+	// validate and reshape the upstream output.
+	ContextKeyPureClaudeJSONSchema ContextKey = "pure_claude_json_schema"
+
 	// ContextKeyFileSourcesToCleanup stores file sources that need cleanup when request ends
 	ContextKeyFileSourcesToCleanup ContextKey = "file_sources_to_cleanup"
 

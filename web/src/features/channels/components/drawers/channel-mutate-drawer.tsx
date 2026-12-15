@@ -135,6 +135,7 @@ import {
   getChannels,
   getGroups,
   getPrefillGroups,
+  matchTestRouteRules,
   refreshCodexCredential,
 } from '../../api'
 import {
@@ -168,6 +169,11 @@ import {
   validateModelMappingJson,
   hasAdvancedSettingsErrors,
 } from '../../lib'
+import { ENFORCE_MAX_TOKENS_DEFAULT_LIMIT } from '../../lib/enforce-max-tokens'
+import {
+  DEFAULT_TEST_ROUTE_RULES,
+  isDefaultTestRouteRules,
+} from '../../lib/test-route-rules'
 import {
   collectInvalidStatusCodeEntries,
   collectNewDisallowedStatusCodeRedirects,
@@ -292,6 +298,11 @@ const SENSITIVE_FORM_FIELDS = [
   'http_protocol',
   'http2_connection_shards',
   'pass_through_body_enabled',
+  'pure_claude',
+  'identity_override',
+  'signature_guard',
+  'enforce_max_tokens',
+  'enforce_max_tokens_threshold',
   'system_prompt',
   'system_prompt_override',
   'allow_service_tier',
@@ -345,6 +356,10 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.force_format ||
     values.thinking_to_content ||
     values.pass_through_body_enabled ||
+    values.pure_claude ||
+    values.identity_override ||
+    (values.signature_guard && values.signature_guard !== 'off') ||
+    values.enforce_max_tokens ||
     values.system_prompt_override ||
     (values.http_protocol && values.http_protocol !== 'auto') ||
     (values.http2_connection_shards != null &&
@@ -624,6 +639,11 @@ export function ChannelMutateDrawer({
   )
   const canRevealChannelKey = currentUser?.role === ROLE.SUPER_ADMIN
   const [fetchModelsDialogOpen, setFetchModelsDialogOpen] = useState(false)
+  const [testRouteProbeText, setTestRouteProbeText] = useState('')
+  const [testRouteProbeResult, setTestRouteProbeResult] = useState<string | null>(
+    null
+  )
+  const [testRouteProbeLoading, setTestRouteProbeLoading] = useState(false)
   const [channelKey, setChannelKey] = useState<string | null>(null)
   const [isChannelKeyLoading, setIsChannelKeyLoading] = useState(false)
   const [isCodexCredentialRefreshing, setIsCodexCredentialRefreshing] =
@@ -761,6 +781,12 @@ export function ChannelMutateDrawer({
   const currentForceFormat = form.watch('force_format')
   const currentThinkingToContent = form.watch('thinking_to_content')
   const currentPassThroughBodyEnabled = form.watch('pass_through_body_enabled')
+  const currentPureClaude = form.watch('pure_claude')
+  const currentIdentityOverride = form.watch('identity_override')
+  const currentSignatureGuard = form.watch('signature_guard')
+  const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
+  const currentTestRouteEnabled = form.watch('test_route_enabled')
+  const currentTestRouteRules = form.watch('test_route_rules')
   const currentDisableTaskPollingSleep = form.watch(
     'disable_task_polling_sleep'
   )
@@ -1045,6 +1071,9 @@ export function ChannelMutateDrawer({
     currentForceFormat ||
     currentThinkingToContent ||
     currentPassThroughBodyEnabled ||
+    currentPureClaude ||
+    currentIdentityOverride ||
+    (currentSignatureGuard && currentSignatureGuard !== 'off') ||
     currentDisableTaskPollingSleep ||
     currentProxy?.trim() ||
     currentSystemPrompt?.trim() ||
@@ -1648,6 +1677,37 @@ export function ChannelMutateDrawer({
   const isSubmitting = channelMutation.isPending
 
   // Submit handler
+  const handleTestRouteProbe = useCallback(async () => {
+    if (!testRouteProbeText.trim()) {
+      setTestRouteProbeResult(t('Please enter a test message'))
+      return
+    }
+    setTestRouteProbeLoading(true)
+    try {
+      const result = await matchTestRouteRules(
+        currentTestRouteRules ?? '',
+        testRouteProbeText
+      )
+      if (result.error) {
+        setTestRouteProbeResult(
+          t('Rule error: {{error}}', { error: result.error })
+        )
+      } else if (result.hit) {
+        setTestRouteProbeResult(
+          t('Matched: line {{line}}', { line: result.line })
+        )
+      } else {
+        setTestRouteProbeResult(t('No match'))
+      }
+    } catch (error) {
+      const message =
+        error instanceof Error ? error.message : t('Operation failed')
+      setTestRouteProbeResult(t('Rule error: {{error}}', { error: message }))
+    } finally {
+      setTestRouteProbeLoading(false)
+    }
+  }, [currentTestRouteRules, testRouteProbeText, t])
+
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
       // Validate key is required when creating
@@ -1743,6 +1803,35 @@ export function ChannelMutateDrawer({
             data.models = formatModelsArray(updatedModels)
             form.setValue('models', data.models)
           }
+        }
+      }
+
+      // Validate custom test-request detection rules against the Go RE2 parser
+      // (default rules are known-valid and skip the round trip).
+      const testRouteRules = data.test_route_rules ?? ''
+      if (!isDefaultTestRouteRules(testRouteRules)) {
+        try {
+          const validation = await matchTestRouteRules(testRouteRules, '')
+          if (validation.error) {
+            form.setError('test_route_rules', {
+              type: 'manual',
+              message: validation.error,
+            })
+            toast.error(validation.error)
+            return
+          }
+          form.clearErrors('test_route_rules')
+        } catch (error) {
+          const message =
+            error instanceof Error
+              ? error.message
+              : t('Failed to validate recognition rules')
+          form.setError('test_route_rules', {
+            type: 'manual',
+            message,
+          })
+          toast.error(message)
+          return
         }
       }
 
@@ -3858,6 +3947,346 @@ export function ChannelMutateDrawer({
                                 </FormItem>
                               )}
                             />
+
+                            <FormField
+                              control={form.control}
+                              name='pure_claude'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t('Pure Claude handling')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
+
+                            <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
+                              <FormField
+                                control={form.control}
+                                name='enforce_max_tokens'
+                                render={({ field }) => (
+                                  <FormItem className='flex items-center justify-between'>
+                                    <div className='space-y-0.5'>
+                                      <FormLabel>
+                                        {t('Enforce max tokens')}
+                                      </FormLabel>
+                                      <FormDescription>
+                                        {t(
+                                          'When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client'
+                                        )}
+                                      </FormDescription>
+                                    </div>
+                                    <FormControl>
+                                      <Switch
+                                        checked={field.value === true}
+                                        onCheckedChange={field.onChange}
+                                      />
+                                    </FormControl>
+                                  </FormItem>
+                                )}
+                              />
+
+                              <FormField
+                                control={form.control}
+                                name='enforce_max_tokens_threshold'
+                                render={({ field }) => (
+                                  <FormItem className='mt-4'>
+                                    <FormLabel>
+                                      {t('Max tokens threshold')}
+                                    </FormLabel>
+                                    <FormControl>
+                                      <Input
+                                        type='number'
+                                        min={1}
+                                        step={1}
+                                        placeholder={String(
+                                          ENFORCE_MAX_TOKENS_DEFAULT_LIMIT
+                                        )}
+                                        disabled={!currentEnforceMaxTokens}
+                                        value={field.value ?? ''}
+                                        onChange={(e) =>
+                                          field.onChange(
+                                            e.target.value === ''
+                                              ? undefined
+                                              : Number(e.target.value)
+                                          )
+                                        }
+                                      />
+                                    </FormControl>
+                                    <FormDescription>
+                                      {t(
+                                        'Only requests whose max_tokens does not exceed this value are truncated; larger requests are left untouched'
+                                      )}
+                                    </FormDescription>
+                                    <FormMessage />
+                                  </FormItem>
+                                )}
+                              />
+                            </div>
+
+                            <FormField
+                              control={form.control}
+                              name='identity_override'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t(
+                                        'Hide upstream identity (claim to be Claude)'
+                                      )}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Append an instruction telling the model to present itself as Claude made by Anthropic; only effective when Pure Claude handling is on'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
+
+                            <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
+                              <FormField
+                                control={form.control}
+                                name='signature_guard'
+                                render={({ field }) => (
+                                  <FormItem>
+                                    <FormLabel>
+                                      {t('Signature structure guard')}
+                                    </FormLabel>
+                                    <Select
+                                      items={[
+                                        {
+                                          value: 'off',
+                                          label: t('Signature guard: Off'),
+                                        },
+                                        {
+                                          value: 'observe',
+                                          label: t(
+                                            'Signature guard: Observe only'
+                                          ),
+                                        },
+                                        {
+                                          value: 'enforce',
+                                          label: t('Signature guard: Enforce'),
+                                        },
+                                      ]}
+                                      onValueChange={field.onChange}
+                                      value={field.value ?? 'off'}
+                                    >
+                                      <FormControl>
+                                        <SelectTrigger>
+                                          <SelectValue
+                                            placeholder={t(
+                                              'Select signature guard mode'
+                                            )}
+                                          />
+                                        </SelectTrigger>
+                                      </FormControl>
+                                      <SelectContent
+                                        alignItemWithTrigger={false}
+                                      >
+                                        <SelectGroup>
+                                          <SelectItem value='off'>
+                                            {t('Signature guard: Off')}
+                                          </SelectItem>
+                                          <SelectItem value='observe'>
+                                            {t(
+                                              'Signature guard: Observe only'
+                                            )}
+                                          </SelectItem>
+                                          <SelectItem value='enforce'>
+                                            {t('Signature guard: Enforce')}
+                                          </SelectItem>
+                                        </SelectGroup>
+                                      </SelectContent>
+                                    </Select>
+                                    <FormDescription>
+                                      {t(
+                                        'Check thinking block signatures before forwarding: Off disables checks, Observe only logs hits, Enforce rejects malformed signatures with HTTP 400; only effective when Pure Claude handling is on (Claude-format requests only)'
+                                      )}
+                                    </FormDescription>
+                                    <FormMessage />
+                                  </FormItem>
+                                )}
+                              />
+                            </div>
+
+                            <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
+                              <FormField
+                                control={form.control}
+                                name='test_route_enabled'
+                                render={({ field }) => (
+                                  <FormItem className='flex items-center justify-between'>
+                                    <div className='space-y-0.5'>
+                                      <FormLabel>
+                                        {t('Test request redirect')}
+                                      </FormLabel>
+                                      <FormDescription>
+                                        {t(
+                                          'Redirect requests that probe whether this is the real model (knowledge-cutoff, name-dash tricks) to the selected channel'
+                                        )}
+                                      </FormDescription>
+                                    </div>
+                                    <FormControl>
+                                      <Switch
+                                        checked={field.value === true}
+                                        onCheckedChange={field.onChange}
+                                      />
+                                    </FormControl>
+                                  </FormItem>
+                                )}
+                              />
+
+                              <FormField
+                                control={form.control}
+                                name='test_route_channel_id'
+                                render={({ field }) => (
+                                  <FormItem className='mt-4'>
+                                    <FormLabel>{t('Target channel')}</FormLabel>
+                                    <FormControl>
+                                      <Select
+                                        items={[
+                                          { value: '0', label: t('None') },
+                                          ...fallbackChannelOptions,
+                                        ]}
+                                        onValueChange={(value) =>
+                                          field.onChange(Number(value) || 0)
+                                        }
+                                        value={String(field.value ?? 0)}
+                                      >
+                                        <SelectTrigger
+                                          className='w-full'
+                                          disabled={!currentTestRouteEnabled}
+                                        >
+                                          <SelectValue placeholder={t('None')} />
+                                        </SelectTrigger>
+                                        <SelectContent
+                                          alignItemWithTrigger={false}
+                                          className='max-h-80 w-[var(--radix-select-trigger-width)] min-w-0'
+                                        >
+                                          <SelectGroup>
+                                            <SelectItem value='0'>
+                                              {t('None')}
+                                            </SelectItem>
+                                            {fallbackChannelOptions.map(
+                                              (option) => (
+                                                <SelectItem
+                                                  key={option.value}
+                                                  value={option.value}
+                                                >
+                                                  {option.label}
+                                                </SelectItem>
+                                              )
+                                            )}
+                                          </SelectGroup>
+                                        </SelectContent>
+                                      </Select>
+                                    </FormControl>
+                                    <FormMessage />
+                                  </FormItem>
+                                )}
+                              />
+
+                              <FormField
+                                control={form.control}
+                                name='test_route_rules'
+                                render={({ field }) => (
+                                  <FormItem className='mt-4'>
+                                    <FormLabel>{t('Recognition rules')}</FormLabel>
+                                    <FormControl>
+                                      <Textarea
+                                        rows={10}
+                                        className='font-mono text-xs'
+                                        {...field}
+                                        value={field.value ?? ''}
+                                      />
+                                    </FormControl>
+                                    <FormDescription>
+                                      {t(
+                                        'One rule per line, Go RE2 regex syntax. Use minN: regex1 ;; regex2 for a multi-condition rule (at least N matches, N 2-9). Do not use " ;; " inside a regex (the multi-condition separator, no escaping). Lines starting with # are comments. Up to 100 effective rules (comments and blank lines excluded) and 16KB total.'
+                                      )}
+                                    </FormDescription>
+                                    <FormMessage />
+                                    <div className='flex justify-end'>
+                                      <Button
+                                        type='button'
+                                        variant='outline'
+                                        size='sm'
+                                        onClick={() => {
+                                          form.setValue(
+                                            'test_route_rules',
+                                            DEFAULT_TEST_ROUTE_RULES,
+                                            {
+                                              shouldDirty: true,
+                                              shouldValidate: true,
+                                            }
+                                          )
+                                          form.clearErrors('test_route_rules')
+                                          setTestRouteProbeResult(null)
+                                        }}
+                                      >
+                                        {t('Restore default rules')}
+                                      </Button>
+                                    </div>
+                                  </FormItem>
+                                )}
+                              />
+
+                              <div className='mt-4 space-y-2'>
+                                <p className='text-sm font-medium'>
+                                  {t('Test message')}
+                                </p>
+                                <Textarea
+                                  rows={3}
+                                  value={testRouteProbeText}
+                                  onChange={(e) =>
+                                    setTestRouteProbeText(e.target.value)
+                                  }
+                                  placeholder={t(
+                                    'Paste a message to test against the rules above'
+                                  )}
+                                />
+                                <div className='flex items-center gap-2'>
+                                  <Button
+                                    type='button'
+                                    variant='outline'
+                                    size='sm'
+                                    onClick={handleTestRouteProbe}
+                                    disabled={testRouteProbeLoading}
+                                  >
+                                    {testRouteProbeLoading && (
+                                      <Loader2 className='h-3.5 w-3.5 animate-spin' />
+                                    )}
+                                    {t('Test')}
+                                  </Button>
+                                  {testRouteProbeResult && (
+                                    <span className='text-muted-foreground text-xs'>
+                                      {testRouteProbeResult}
+                                    </span>
+                                  )}
+                                </div>
+                              </div>
+                            </div>
                           </div>
 
                           <div

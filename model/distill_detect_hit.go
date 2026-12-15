@@ -17,6 +17,11 @@ import (
 type DistillDetectHit struct {
 	Id     int64 `json:"id" gorm:"primaryKey;autoIncrement"`
 	UserId int   `json:"user_id" gorm:"index:idx_distill_hits_user_time,priority:1"`
+	// TokenId 命中请求所用令牌（API key）的 id；0 = 老数据 / 无令牌维度。
+	TokenId int `json:"token_id" gorm:"default:0;index:idx_distill_hits_token_time,priority:1"`
+	// TokenName 令牌名**快照**：写入时定死，令牌改名/删除后仍显示判定当时
+	// 的名字（与 question_results 同一哲学）。
+	TokenName string `json:"token_name" gorm:"type:varchar(128);default:''"`
 	// RequestId 是运营拿去通知客户的编号，与响应头 X-Oneapi-Request-Id 同值。
 	RequestId string `json:"request_id" gorm:"type:varchar(64);index;not null"`
 	Model     string `json:"model" gorm:"type:varchar(128)"`
@@ -43,7 +48,7 @@ type DistillDetectHit struct {
 	// DocChars 实际送判定的正文字符数，用于核对采样是否生效。
 	DocChars int `json:"doc_chars"`
 	// SampledAt 判定发生的时刻。
-	SampledAt time.Time `json:"sampled_at" gorm:"index:idx_distill_hits_user_time,priority:2"`
+	SampledAt time.Time `json:"sampled_at" gorm:"index:idx_distill_hits_user_time,priority:2;index:idx_distill_hits_token_time,priority:2"`
 	// DemoteUntil 本轮降级到期时刻；仅在非观察模式且确认数达到阈值时写入，观察模式恒为空。
 	DemoteUntil *time.Time `json:"demote_until"`
 	// AlertSent 管理员侧告警（TG/企微）是否已发出；发送失败保持 false，运营可对照日志排查。

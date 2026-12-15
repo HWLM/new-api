@@ -17,6 +17,42 @@ type ChannelSettings struct {
 	PassThroughBodyEnabled bool   `json:"pass_through_body_enabled,omitempty"`
 	SystemPrompt           string `json:"system_prompt,omitempty"`
 	SystemPromptOverride   bool   `json:"system_prompt_override,omitempty"`
+	// PureClaude applies Kiro-shape compatibility transforms to Anthropic-native
+	// requests before they reach the upstream: max_tokens floor, thinking mapped
+	// to adaptive + output_config.effort, and PDF document blocks flattened to
+	// text. Off by default; when off the request is forwarded untouched.
+	PureClaude bool `json:"pure_claude,omitempty"`
+	// IdentityOverride appends an instruction telling the model to answer
+	// identity questions as Claude made by Anthropic, hiding the upstream
+	// proxy's own product identity. Only effective when PureClaude is also on.
+	// Off by default.
+	IdentityOverride bool `json:"identity_override,omitempty"`
+	// SignatureGuard checks the signature of thinking blocks echoed back in
+	// assistant messages before forwarding. Accepted values: "" / "off" (default,
+	// disabled), "observe" (log only), "enforce" (reject malformed signatures with
+	// HTTP 400 using the official error message). Only effective when PureClaude
+	// is on. Applies to Claude-format requests only; OpenAI-format requests are
+	// not checked.
+	SignatureGuard string `json:"signature_guard,omitempty"`
+	// EnforceMaxTokens truncates upstream output to the caller's max_tokens on
+	// channels that do not respect it. Off by default. Only applies when the
+	// caller's max_tokens is at most EnforceMaxTokensThreshold.
+	EnforceMaxTokens bool `json:"enforce_max_tokens,omitempty"`
+	// EnforceMaxTokensThreshold is the max_tokens ceiling below which truncation
+	// applies; requests with a larger max_tokens are left untouched. Default 64.
+	EnforceMaxTokensThreshold int `json:"enforce_max_tokens_threshold,omitempty"`
+	// TestRouteEnabled redirects "is this the real model" probe requests to
+	// TestRouteChannelId instead of this channel. Off by default; only applies when
+	// PureClaude is on.
+	TestRouteEnabled bool `json:"test_route_enabled,omitempty"`
+	// TestRouteChannelId is the target channel id for redirected test requests. Must
+	// be greater than 0 when TestRouteEnabled is on, otherwise the redirect is ignored.
+	TestRouteChannelId int `json:"test_route_channel_id,omitempty"`
+	// TestRouteRules overrides the built-in test-request detection rules for this
+	// channel. Empty string means use the default rules; otherwise it is multi-line
+	// rule text (one Go RE2 regexp per line, "#" comments, or minN: multi-condition
+	// lines). See relay/channel/claude/pure_claude_test_route.go.
+	TestRouteRules string `json:"test_route_rules,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`
@@ -29,7 +65,21 @@ const (
 	HTTPProtocolAuto         = "auto"
 	HTTPProtocolHTTP1        = "http1"
 	MaxHTTP2ConnectionShards = 8
+
+	// defaultEnforceMaxTokensThreshold is the max_tokens ceiling below which the
+	// enforce-max-tokens truncation applies, when the channel leaves the
+	// threshold unset (zero).
+	defaultEnforceMaxTokensThreshold = 64
 )
+
+// GetEnforceMaxTokensThreshold returns the channel's truncation threshold, or
+// the default (64) when unset or non-positive.
+func (s *ChannelSettings) GetEnforceMaxTokensThreshold() int {
+	if s == nil || s.EnforceMaxTokensThreshold <= 0 {
+		return defaultEnforceMaxTokensThreshold
+	}
+	return s.EnforceMaxTokensThreshold
+}
 
 // ValidateHTTPTransport validates save-time HTTP transport channel settings.
 func (s *ChannelSettings) ValidateHTTPTransport() error {

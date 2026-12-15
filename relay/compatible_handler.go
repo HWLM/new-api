@@ -35,6 +35,13 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		return types.NewError(fmt.Errorf("failed to copy request to GeneralOpenAIRequest: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
+	// 记录调用方显式传的 max_tokens（未传则为 0），供 enforce-max-tokens 截断用。
+	// OpenAI 格式（/v1/chat/completions）走这条路径，需在请求转换前记录，与
+	// Claude Messages 路径（ClaudeHelper）保持一致。
+	if request.MaxTokens != nil && *request.MaxTokens > 0 {
+		common.SetContextKey(c, constant.ContextKeyCallerMaxTokens, int(*request.MaxTokens))
+	}
+
 	if request.WebSearchOptions != nil {
 		c.Set("chat_completion_web_search_context_size", request.WebSearchOptions.SearchContextSize)
 	}

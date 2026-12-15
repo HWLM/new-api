@@ -634,6 +634,21 @@ export const getGroups = getUserGroups
 // ============================================================================
 
 /**
+ * Test a message against test-request detection rules (admin only, no channel state).
+ */
+export async function matchTestRouteRules(
+  rules: string,
+  text: string
+): Promise<{ hit: boolean; line: number; error: string }> {
+  const res = await api.post(
+    '/api/channel/test_route/match',
+    { rules, text },
+    channelActionConfig()
+  )
+  return res.data
+}
+
+/**
  * Get prefill groups for quick model selection
  */
 export async function getPrefillGroups(

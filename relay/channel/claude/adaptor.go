@@ -26,6 +26,19 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 }
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
+	if info != nil && info.ChannelSetting.PureClaude {
+		// Signature structure guard runs before the pure_claude transforms and the
+		// identity instruction; enforce mode stops the request here (never
+		// forwarded upstream).
+		if apiErr := checkPureClaudeSignatureGuard(c, info, request); apiErr != nil {
+			return nil, apiErr
+		}
+		ApplyPureClaudeTransforms(request)
+		applyPureClaudeJSONSchema(c, request)
+	}
+	// Runs after the structured-output fallback so the identity instruction is
+	// always the last system block.
+	ApplyPureClaudeIdentityOverride(request, info)
 	return request, nil
 }
 
@@ -100,6 +113,11 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 	if err != nil {
 		return nil, err
 	}
+	if converted, ok := result.Value.(*dto.ClaudeRequest); ok {
+		// OpenAI-format calls converted to Claude reach the same upstream; apply
+		// the identity instruction to the final Claude request as well.
+		ApplyPureClaudeIdentityOverride(converted, info)
+	}
 	return result.Value, nil
 }
 
@@ -123,6 +141,11 @@ func (a *Adaptor) DoRequest(c *gin.Context, info *relaycommon.RelayInfo, request
 
 func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) (usage any, err *types.NewAPIError) {
 	info.FinalRequestRelayFormat = types.RelayFormatClaude
+	// pure_claude channels: strip upstream internal response headers before the
+	// response is forwarded to the client. No-op when the switch is off.
+	ApplyPureClaudeResponseSanitization(c, resp, info)
+	// Start a fresh identity-override detection state for this response attempt.
+	resetPureClaudeIdentityDetector(c, info)
 	if info.IsStream {
 		return ClaudeStreamHandler(c, resp, info)
 	} else {
