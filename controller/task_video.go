@@ -15,6 +15,7 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 )
 
@@ -170,14 +171,30 @@ func updateVideoSingleTask(ctx context.Context, adaptor channel.TaskAdaptor, cha
 							}
 						}
 						if group != "" {
-							groupRatio := ratio_setting.GetGroupRatio(group)
-							userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
-
+							// 新任务使用提交时冻结的倍率（与 service.RecalculateTaskQuotaByTokens 同口径）：
+							// 提交后管理员改了倍率，结算也必须按预扣时的倍率算，不能现查。
+							// 没有 BillingContext 的历史任务才按当前配置回退：
+							// ⛔ 唯一取值函数：用户级倍率 → 分组默认倍率 → 兜底 1.0。
+							// 第二个参数必须是用户分组，不能拿计费分组充当（会影响专属倍率）。
 							var finalGroupRatio float64
-							if hasUserGroupRatio {
-								finalGroupRatio = userGroupRatio
+							billingContext := task.PrivateData.BillingContext
+							// 快照存在就按快照结算，含显式的 0（免费分组）：
+							// 提交后管理员改倍率或关掉「允许 0 倍率」都不能让已提交的任务改价。
+							// 只有早期任务（字段缺失，指针为 nil）才回退现查。
+							if billingContext != nil && billingContext.GroupRatio != nil {
+								finalGroupRatio = *billingContext.GroupRatio
 							} else {
-								finalGroupRatio = groupRatio
+								userGroup, userGroupErr := model.GetUserGroup(task.UserId, false)
+								if userGroupErr != nil || userGroup == "" {
+									userGroup = group
+								}
+								// 读库失败时不能拿 0 或 1.0 继续算：0 会把预扣全退，1.0 会少扣。
+								// 放弃本次重算、保留预扣，等下一轮或人工处理。
+								ratio, _, _, ratioErr := service.EffectiveGroupRatioDetailE(task.UserId, userGroup, group)
+								if ratioErr != nil {
+									return fmt.Errorf("视频任务 %s 倍率解析失败，跳过重算并保留预扣: %w", task.TaskID, ratioErr)
+								}
+								finalGroupRatio = ratio
 							}
 
 							// 计算实际应扣费额度: totalTokens * modelRatio * groupRatio（饱和转换，防止溢出成负数）

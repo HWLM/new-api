@@ -3,8 +3,10 @@ package middleware
 import (
 	"errors"
 	"fmt"
+	"maps"
 	"net"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -15,7 +17,6 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/service/authz"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/gin-gonic/gin"
 	"gorm.io/gorm"
@@ -455,25 +456,100 @@ func TokenAuth() func(c *gin.Context) {
 		userCache.WriteContext(c)
 
 		userGroup := userCache.Group
+		v4 := service.UsesV4Pricing(token.UserId, userGroup)
+		common.SetContextKey(c, constant.ContextKeyV4Pricing, v4)
+		var usableGroups map[string]string
+		if v4 {
+			// 授权表读取失败是可重试的服务端故障：回 403 会让客户端以为「没权限」
+			// 而不再重试，一次 DB 抖动就变成整节点 v4 用户不可用。
+			usable, loadErr := service.GetUserUsableGroupsForModeE(token.UserId, userGroup, userCache.Role, true)
+			if loadErr != nil {
+				common.SysError("load v4 usable groups failed: " + loadErr.Error())
+				abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgPricingGroupUnavailable))
+				return
+			}
+			usableGroups = usable
+		}
+		// 覆盖前的用户分组：解析令牌分组后 userGroup 会被改写成第一个可用分组，
+		// 默认定价分组的判定必须用原始值，否则结果取决于 map 遍历顺序。
+		originalUserGroup := userGroup
 		tokenGroups := token.GetGroups()
+		// FixedPricingGroups 只对 v4 有意义：回滚到旧路径后必须忽略它，
+		// 否则 v4 期间创建的占位令牌不再按可见集展开，权限与 HEAD 不一致。
+		//
+		// 注意（已确认的产品口径）：v4 下新建令牌一律带 FixedPricingGroups=true，
+		// 空分组令牌因此不会进入下面的覆盖分支——header 只服务于「令牌分组里写了
+		// 用户自己分组」的占位令牌，空分组令牌按「全部已授权分组 + 默认定价分组」
+		// 处理，不接受 header 选组。
+		legacyPlaceholder := false
+		if !v4 || !token.FixedPricingGroups {
+			// 空分组令牌在 v4 下也要走占位解析：它的「占位分组」就是默认分组，
+			// 默认分组没有该模型渠道时要能退到其余已授权分组（见
+			// TestV4BlankTokenFallsBackFromDefaultGroupWithoutChannel）。
+			legacyPlaceholder = (v4 && len(tokenGroups) == 0) ||
+				TokenSupportsGroupOverride(tokenGroups, originalUserGroup) ||
+				(v4 && token.LegacyGroupCandidates != nil)
+		}
+		overridden := false
+		overrideGroup := originalUserGroup
+		placeholder := originalUserGroup
+		if v4 && token.LegacyGroupPlaceholder != nil {
+			placeholder = *token.LegacyGroupPlaceholder
+			if placeholder != "" {
+				overrideGroup = placeholder
+			}
+		}
 		// X-Niu-Token-Group 仅供关联用户分组的 token 选择本次请求使用的令牌分组。
 		// 直接关联令牌分组的 token 忽略该 header；用户分组模式下，无效分组被过滤，
 		// 只要仍有一个有效分组，请求就继续使用剩余分组。
-		if TokenSupportsGroupOverride(tokenGroups, userGroup) {
-			if override, ok, err := ReadTokenGroupOverride(c); err != nil {
+		//
+		// ⛔ 不能直接用 legacyPlaceholder 当开关：空分组令牌也算占位令牌（它要靠占位解析
+		// 才能从默认分组回落到其余已授权分组，见 TestV4BlankTokenFallsBackFromDefaultGroupWithoutChannel），
+		// 但它并没有「写死的令牌分组」可供覆盖。header 只对真正写了用户分组的令牌，
+		// 或带冻结候选快照的旧令牌生效。
+		allowHeaderOverride := legacyPlaceholder &&
+			(TokenSupportsGroupOverride(tokenGroups, originalUserGroup) ||
+				(v4 && token.LegacyGroupCandidates != nil))
+		if allowHeaderOverride {
+			if override, ok, err := ReadTokenGroupOverride(c, v4); err != nil {
 				abortWithOpenAiMessage(c, http.StatusBadRequest, err.Error())
 				return
 			} else if ok {
-				usableOverrideGroups := service.GetUserUsableGroupsForDisplay(userGroup, userCache.Role)
-				for group := range usableOverrideGroups {
-					if !ratio_setting.ContainsGroupRatio(group) {
-						delete(usableOverrideGroups, group)
+				// v4 以授权集为准（不受展示开关影响）；旧路径保持原来的展示集语义。
+				var candidates map[string]string
+				if v4 {
+					candidates = maps.Clone(usableGroups)
+				} else {
+					candidates = service.GetUserUsableGroupsForMode(token.UserId, userGroup, userCache.Role, false)
+					// The resolver removes the legacy self-group placeholder.
+				}
+				for group := range candidates {
+					// 以分组是否仍可用于计费为准：v4 下这是 pricing_groups，
+					// 回滚模式仍是旧的 GroupRatio。用旧键判断会把 v4 独有分组全部滤掉。
+					usable, usableErr := service.CanUseBillingGroupE(candidates, group, v4)
+					if usableErr != nil {
+						// 读库失败不能静默删掉候选：那会把 header 覆盖变成「选到空集合」，
+						// 用户收到的是误导性的 403。
+						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, usableErr.Error())
+						return
+					}
+					if !usable {
+						delete(candidates, group)
 					}
 				}
-				tokenGroups, err = ResolveTokenGroupOverride(tokenGroups, override, userGroup, usableOverrideGroups)
-				if err != nil {
-					abortWithOpenAiMessage(c, http.StatusForbidden, err.Error())
-					return
+				if len(tokenGroups) == 0 || TokenSupportsGroupOverride(tokenGroups, overrideGroup) || (v4 && placeholder == "" && token.LegacyGroupCandidates != nil) {
+					originalGroups := tokenGroups
+					if v4 && len(originalGroups) == 0 {
+						// 空令牌没有「关联分组」可供 ResolveTokenGroupOverride 判定，
+						// 用占位分组名构造一个等价输入，再按 header 覆盖。
+						originalGroups = []string{overrideGroup}
+					}
+					tokenGroups, err = ResolveTokenGroupOverride(originalGroups, override, overrideGroup, candidates, !v4)
+					if err != nil {
+						abortWithOpenAiMessage(c, http.StatusForbidden, err.Error())
+						return
+					}
+					overridden = true
 				}
 			}
 		}
@@ -481,35 +557,127 @@ func TokenAuth() func(c *gin.Context) {
 		// （另一道保护在 relay/channel/api_request.go 的 passthroughSkipHeaderNamesLower）。
 		c.Request.Header.Del(TokenGroupOverrideHeader)
 		resolvedTokenGroups := tokenGroups
+		defaultGroup := ""
+		if v4 && !overridden {
+			// 「没有显式选分组」的两种形态：空令牌，或旧占位令牌仍停在占位分组上。
+			// 判定收敛到 resolveDefaultPricingGroup，避免与它各写一套。
+			defaultCheckGroup := ""
+			if len(tokenGroups) == 0 {
+				defaultCheckGroup = originalUserGroup
+			} else if legacyPlaceholder && placeholder != "" {
+				defaultCheckGroup = placeholder
+			}
+			if defaultCheckGroup != "" {
+				var defaultErr error
+				defaultGroup, _, defaultErr = resolveDefaultPricingGroup(token.UserId, tokenGroups, defaultCheckGroup, userCache.Role, usableGroups)
+				if defaultErr != nil {
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, defaultErr.Error())
+					return
+				}
+			}
+		}
+		// 可见分组一次请求只解析一次：白名单校验、令牌分组展开、默认定价分组
+		// 三处都复用它，避免同一请求重复查库。
 		if len(tokenGroups) > 0 {
-			usableGroups := service.GetUserUsableGroups(userGroup, userCache.Role)
+			if usableGroups == nil {
+				usableGroups = service.GetUserUsableGroupsForMode(token.UserId, userGroup, userCache.Role, v4)
+			}
 			for _, g := range tokenGroups {
+				if v4 && legacyPlaceholder && !overridden {
+					// The snapshot resolver validates explicit groups and filters the expansion.
+					continue
+				}
 				if _, ok := usableGroups[g]; !ok {
 					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 					return
 				}
-				if g != userGroup && !ratio_setting.ContainsGroupRatio(g) && g != "auto" {
-					abortWithOpenAiMessage(c, http.StatusForbidden, fmt.Sprintf("分组 %s 已被弃用", g))
-					return
+				if (!legacyPlaceholder || v4 || g != userGroup) {
+					available, availableErr := service.IsBillingGroupAvailableE(g, v4)
+					if availableErr != nil {
+						// 读库失败不是「分组被弃用」：给 503 让客户端重试，别把它当成权限问题。
+						abortWithOpenAiMessage(c, http.StatusServiceUnavailable, availableErr.Error())
+						return
+					}
+					if !available {
+						abortWithOpenAiMessage(c, http.StatusForbidden, fmt.Sprintf("分组 %s 已被弃用", g))
+						return
+					}
 				}
 			}
-			var resolved bool
-			resolvedTokenGroups, resolved = service.ResolveTokenGroupsForUser(userGroup, tokenGroups, userCache.Role)
-			if !resolved {
-				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
-				return
-			}
-			for _, g := range resolvedTokenGroups {
-				if _, ok := usableGroups[g]; !ok || (!ratio_setting.ContainsGroupRatio(g) && g != "auto") {
+			if legacyPlaceholder && (!v4 || !overridden) {
+				var resolved bool
+				if v4 {
+					resolvedTokenGroups = service.ResolveV4LegacyTokenGroups(token, originalUserGroup, userCache.Role, usableGroups)
+					resolved = len(resolvedTokenGroups) > 0
+				} else {
+					resolvedTokenGroups, resolved = service.ResolveLegacyTokenGroups(userGroup, tokenGroups, userCache.Role)
+				}
+				// 旧占位令牌写的是用户分组，解析不出定价分组时说明它引用的分组已不可用。
+				// 这种情况必须直接拒绝：用默认定价分组兜底会绕过令牌级的分组限制，
+				// 让请求按另一个分组的渠道与倍率计费。
+				if !resolved {
 					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 					return
 				}
 			}
+			if v4 && !slices.Contains(tokenGroups, "auto") {
+				autoUsable, autoErr := service.CanUseBillingGroupE(usableGroups, "auto", v4)
+				if autoErr != nil {
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, autoErr.Error())
+					return
+				}
+				if !autoUsable {
+					resolvedTokenGroups = slices.DeleteFunc(resolvedTokenGroups, func(group string) bool { return group == "auto" })
+				}
+			}
+			for _, g := range resolvedTokenGroups {
+				usable, usableErr := service.CanUseBillingGroupE(usableGroups, g, v4)
+				if usableErr != nil {
+					abortWithOpenAiMessage(c, http.StatusServiceUnavailable, usableErr.Error())
+					return
+				}
+				if !usable {
+					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+					return
+				}
+			}
+			if len(resolvedTokenGroups) == 0 && defaultGroup == "" {
+				abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+				return
+			}
 			// 取列表中第一个分组作为本次请求的 usingGroup（用于 ratio/日志计算）。
 			// 实际渠道路由会按完整列表迭代（写入 ContextKeyTokenGroupList）。
-			userGroup = resolvedTokenGroups[0]
+			if len(resolvedTokenGroups) > 0 {
+				userGroup = resolvedTokenGroups[0]
+			}
 		}
-		common.SetContextKey(c, constant.ContextKeyUsingGroup, userGroup)
+		// v4：请求没有显式指定定价分组时，用管理员给该用户配置的默认定价分组兜底。
+		// 「没有显式指定」包括空分组令牌，以及只写了用户分组的旧占位令牌
+		// （header 覆盖过的请求以 header 为准，不再套默认）。
+		usingGroup := userGroup
+		if defaultGroup != "" {
+			usingGroup = defaultGroup
+			// 优先走默认定价分组；默认分组下没有该模型的可用渠道时，按顺序退到
+			// 其余候选分组（空令牌：全部已授权分组；占位令牌：原展开结果）。
+			// channel_select 逐组尝试，换组后 ResolveRelayGroupRatio 按实际分组重新计价并补齐预扣。
+			candidates := resolvedTokenGroups
+			if len(tokenGroups) == 0 {
+				candidates = service.AuthorizedBillingGroups(usableGroups, v4)
+			}
+			resolvedTokenGroups = []string{defaultGroup}
+			for _, group := range candidates {
+				if group != defaultGroup {
+					resolvedTokenGroups = append(resolvedTokenGroups, group)
+				}
+			}
+		} else if v4 && len(tokenGroups) == 0 {
+			resolvedTokenGroups = service.AuthorizedBillingGroups(usableGroups, v4)
+			usingGroup = ""
+			if len(resolvedTokenGroups) > 0 {
+				usingGroup = resolvedTokenGroups[0]
+			}
+		}
+		common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
 
 		err = SetupContextForToken(c, token, parts...)
 		if err != nil {
@@ -521,6 +689,43 @@ func TokenAuth() func(c *gin.Context) {
 		}
 		c.Next()
 	}
+}
+
+// resolveDefaultPricingGroup 判断本次请求是否用用户的默认定价分组兜底。
+//
+// originalUserGroup 必须是覆盖前的用户分组：auth 主流程解析令牌分组后会把
+// userGroup 改写成第一个可用分组，用改写后的值判断，命中与否会取决于 map 遍历顺序。
+// 令牌显式选了别的分组时以令牌为准，不做兜底。
+func resolveDefaultPricingGroup(userId int, tokenGroups []string, originalUserGroup string, userRole int, usableGroups map[string]string) (string, bool, error) {
+	if !service.UsesV4Pricing(userId, originalUserGroup) {
+		return "", false, nil
+	}
+	if !TokenUsesDefaultPricingGroup(tokenGroups, originalUserGroup) {
+		return "", false, nil
+	}
+	// 复用调用方已算好的可见集；令牌没有分组时可能为 nil，回退一次查询。
+	if usableGroups == nil {
+		usableGroups = service.GetUserUsableGroups(userId, originalUserGroup, userRole)
+	}
+	return authorizedDefaultPricingGroup(userId, usableGroups)
+}
+
+func authorizedDefaultPricingGroup(userId int, usableGroups map[string]string) (string, bool, error) {
+	defaultGroup, ok, err := model.GetDefaultUserPricingGroupE(userId)
+	if err != nil {
+		return "", false, fmt.Errorf("%w: %v", service.ErrPricingGroupsUnavailable, err)
+	}
+	if !ok {
+		return "", false, nil
+	}
+	usable, err := service.CanUseBillingGroupE(usableGroups, defaultGroup, true)
+	if err != nil {
+		return "", false, err
+	}
+	if !usable {
+		return "", false, nil
+	}
+	return defaultGroup, true, nil
 }
 
 func SetupContextForToken(c *gin.Context, token *model.Token, parts ...string) error {

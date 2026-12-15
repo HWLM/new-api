@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -9,10 +10,12 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/console_setting"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 
@@ -398,11 +401,61 @@ func UpdateOption(c *gin.Context) {
 			return
 		}
 	}
-	err = model.UpdateOption(option.Key, option.Value.(string))
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	value := option.Value.(string)
+	operator := model.PricingGroupAuditOperator{
+		Id: c.GetInt("id"), Username: c.GetString("username"),
 	}
+	// 旧分组配置（GroupRatio / GroupGroupRatio / 可见集等）在定价分组读取开启后
+	// 进入只读；未开启时与定价分组行、用户授权在同一事务里同步。
+	var handled bool
+	if option.Key == pricing_group_setting.PricingGroupV2ReadOption {
+		// 切到 v4 读路径前必须确认旧配置授权重建已完成：切读后旧配置冻结，
+		// 未完成的批次会被拒绝，用户停在旧授权上直接 403。
+		// ⛔ 检查与写开关必须在同一把迁移锁里完成（SetPricingGroupV2Read 内部持锁），
+		// 分开做会留窗口：检查通过之后若有旧配置保存排进后台重建，开关先被打开、
+		// 旧配置随即冻结，那一批必然失败，留下混合授权。
+		if err := service.SetPricingGroupV2Read(value == "true", operator); err != nil {
+			var blocked *service.PricingGroupCutoverBlockedError
+			if errors.As(err, &blocked) {
+				// 失败与「仍在进行」是两种状态，处置方式不同，不能共用一条文案。
+				if blocked.Pending {
+					c.JSON(http.StatusOK, gin.H{
+						"success": false,
+						"message": i18n.T(c, i18n.MsgPricingGroupLegacySyncPending),
+					})
+					return
+				}
+				common.SysError("refuse pricing group cutover, last legacy grant rebuild failed: " + blocked.LastError)
+				c.JSON(http.StatusOK, gin.H{
+					"success": false,
+					"message": i18n.T(c, i18n.MsgPricingGroupLegacySyncFailed),
+				})
+				return
+			}
+			// 读不到重建状态 = 状态未知：不能当成「已完成」放行切读。
+			if errors.Is(err, service.ErrPricingGroupsUnavailable) {
+				common.SysError("refuse pricing group cutover, cannot read legacy grant rebuild status: " + err.Error())
+				c.JSON(http.StatusServiceUnavailable, gin.H{
+					"success": false,
+					"message": i18n.T(c, i18n.MsgPricingGroupUnavailable),
+				})
+				return
+			}
+			common.ApiErrorMsg(c, pricingGroupErrorMessage(c, err))
+			return
+		}
+		handled = true
+	} else {
+		handled, err = service.UpdateLegacyPricingOption(option.Key, value, operator)
+		if err == nil && !handled {
+			err = model.UpdateOption(option.Key, value)
+		}
+		if err != nil {
+			common.ApiErrorMsg(c, pricingGroupErrorMessage(c, err))
+			return
+		}
+	}
+	_ = handled
 	// 出于安全考虑只记录被修改的配置项名称，不记录配置值（可能含密钥等敏感信息）。
 	recordManageAudit(c, "option.update", map[string]interface{}{
 		"key": option.Key,
@@ -410,5 +463,8 @@ func UpdateOption(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
+		// 旧配置保存会在后台重建用户授权：前端据此提示「重建中」，
+		// 否则管理员当场抽查会看到旧授权、误以为没保存。
+		"sync_pending": service.LegacyGrantSyncPending(),
 	})
 }

@@ -81,7 +81,11 @@ await i18n.use(initReactI18next).init({
 const reactTestGlobals = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean
 }
-reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
+// 多个测试文件会给同一个全局赋值：合并运行时若已定义成只读属性，
+// 直接赋值会抛 Attempted to assign to readonly property。先判断再写。
+if (!Object.hasOwn(globalThis, 'IS_REACT_ACT_ENVIRONMENT')) {
+  reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
+}
 
 const originalAdapter = api.defaults.adapter
 const createObjectURLDescriptor = Object.getOwnPropertyDescriptor(

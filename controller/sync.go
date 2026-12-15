@@ -143,7 +143,7 @@ func GetModelTablesForSync(c *gin.Context) {
 	}
 
 	var abilities []model.Ability
-	if err := model.DB.Unscoped().Order("channel_id ASC, model ASC, " + model.UsersGroupCol() + " ASC").Find(&abilities).Error; err != nil {
+	if err := model.DB.Unscoped().Where("model <> ''").Order("channel_id ASC, model ASC, " + model.UsersGroupCol() + " ASC").Find(&abilities).Error; err != nil {
 		common.ApiError(c, err)
 		return
 	}

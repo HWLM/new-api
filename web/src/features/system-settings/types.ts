@@ -37,6 +37,8 @@ export type UpdateOptionRequest = {
 export type UpdateOptionResponse = {
   success: boolean
   message: string
+  /** 旧分组配置保存后，用户授权在后台分批重建：为 true 时前端提示「重建中」。 */
+  sync_pending?: boolean
 }
 
 export type ConfirmPaymentComplianceResponse = {

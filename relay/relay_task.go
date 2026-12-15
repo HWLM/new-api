@@ -88,6 +88,50 @@ func ResolveOriginTask(c *gin.Context, info *relaycommon.RelayInfo) *dto.TaskErr
 	if ch.Status != common.ChannelStatusEnabled {
 		return service.TaskErrorWrapperLocal(errors.New("the channel of the origin task is disabled"), "task_channel_disable", http.StatusBadRequest)
 	}
+	if service.RequestUsesV4Pricing(c, info.UserId, info.UserGroup) {
+		// 授权/分组配置读不到是可重试的服务端故障：用带错误的形态，别让宽容版把
+		// 它降级成空集合，否则一次 DB 抖动会变成「没有权限」的 403 终态。
+		groups, groupsErr := service.ResolveTokenGroupListE(c, info.TokenGroup, info.UserGroup)
+		if groupsErr != nil {
+			return service.TaskErrorWrapper(groupsErr, "task_group_access_unavailable", http.StatusServiceUnavailable)
+		}
+		selectedGroup := ""
+		current := info.SelectedRoutingGroup(c)
+		// 优先复用请求已选分组：续期/轮询不应把计费分组改成列表里排前面的那个。
+		if current != "" {
+			for _, group := range groups {
+				if group != current {
+					continue
+				}
+				ok, err := model.IsChannelEnabledForGroupModelE(current, info.OriginModelName, ch.Id, true)
+				if err != nil {
+					return service.TaskErrorWrapper(err, "channel_check_failed", http.StatusInternalServerError)
+				}
+				if ok {
+					selectedGroup = current
+				}
+				break
+			}
+		}
+		if selectedGroup == "" {
+			for _, group := range groups {
+				ok, err := model.IsChannelEnabledForGroupModelE(group, info.OriginModelName, ch.Id, true)
+				if err != nil {
+					return service.TaskErrorWrapper(err, "channel_check_failed", http.StatusInternalServerError)
+				}
+				if ok {
+					selectedGroup = group
+					break
+				}
+			}
+		}
+		if selectedGroup == "" {
+			return service.TaskErrorWrapperLocal(errors.New("the origin task channel is not available in the authorized groups"), "task_group_access_denied", http.StatusForbidden)
+		}
+		if selectedGroup != current {
+			common.SetContextKey(c, constant.ContextKeyAutoGroup, selectedGroup)
+		}
+	}
 	info.LockedChannel = ch
 
 	if originTask.ChannelId != info.ChannelId {
@@ -190,6 +234,10 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	info.OriginModelName = modelName
 	priceData, err := helper.ModelPriceHelperPerCall(c, info)
 	if err != nil {
+		if errors.Is(err, service.ErrPricingGroupsUnavailable) {
+			// 定价分组/授权表读取失败：可重试，不能当成 400 让客户端放弃。
+			return nil, service.TaskErrorWrapper(err, "pricing_group_unavailable", http.StatusServiceUnavailable)
+		}
 		return nil, service.TaskErrorWrapper(err, "model_price_error", http.StatusBadRequest)
 	}
 	info.PriceData = priceData
@@ -219,6 +267,12 @@ func RelayTaskSubmit(c *gin.Context, info *relaycommon.RelayInfo) (*TaskSubmitRe
 	if info.Billing == nil && !info.PriceData.FreeModel {
 		info.ForcePreConsume = true
 		if apiErr := service.PreConsumeBilling(c, info.PriceData.Quota, info); apiErr != nil {
+			return nil, service.TaskErrorFromAPIError(apiErr)
+		}
+	}
+
+	if info.GroupRatioFrozen && info.Billing != nil && info.PriceData.Quota > info.Billing.GetPreConsumedQuota() {
+		if apiErr := service.ReserveTaskQuota(info); apiErr != nil {
 			return nil, service.TaskErrorFromAPIError(apiErr)
 		}
 	}

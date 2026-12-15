@@ -52,6 +52,11 @@ import {
   CollapsibleContent,
   CollapsibleTrigger,
 } from '@/components/ui/collapsible'
+import {
+  HoverCard,
+  HoverCardContent,
+  HoverCardTrigger,
+} from '@/components/ui/hover-card'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import {
@@ -69,11 +74,6 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
-import {
-  HoverCard,
-  HoverCardContent,
-  HoverCardTrigger,
-} from '@/components/ui/hover-card'
 
 import { safeJsonParse } from '../utils/json-parser'
 
@@ -632,6 +632,7 @@ function GroupPricingTable({
       topupGroupRatio,
       userGroupVisibleGroups
     )
+    // eslint-disable-next-line react/set-state-in-effect -- Sync the local draft with the external settings snapshot.
     setRows((currentRows) => {
       if (groupPricingSignature(currentRows) === incomingSignature) {
         return currentRows
@@ -643,12 +644,7 @@ function GroupPricingTable({
         userGroupVisibleGroups
       )
     })
-  }, [
-    groupRatio,
-    userUsableGroups,
-    topupGroupRatio,
-    userGroupVisibleGroups,
-  ])
+  }, [groupRatio, userUsableGroups, topupGroupRatio, userGroupVisibleGroups])
 
   const emitRows = useCallback(
     (nextRows: GroupPricingRow[]) => {
@@ -804,11 +800,7 @@ function GroupPricingTable({
             <Select
               value={groupFilter}
               onValueChange={(value) => {
-                if (
-                  value === 'all' ||
-                  value === 'user' ||
-                  value === 'model'
-                ) {
+                if (value === 'all' || value === 'user' || value === 'model') {
                   setGroupFilter(value)
                 }
               }}
@@ -1447,7 +1439,7 @@ function GroupOverrideDialog({
 
   useEffect(() => {
     if (!open) {
-      setTargetGroup(null)
+      // eslint-disable-next-line react/set-state-in-effect -- Reset editor state when its dialog closes.
       setRatio('')
       return
     }

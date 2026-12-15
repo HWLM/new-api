@@ -51,6 +51,7 @@ const (
 	ContextKeyUserStatus     ContextKey = "user_status"
 	ContextKeyUserEmail      ContextKey = "user_email"
 	ContextKeyUserGroup      ContextKey = "user_group"
+	ContextKeyV4Pricing      ContextKey = "v4_pricing"
 	ContextKeyUsingGroup     ContextKey = "group"
 	ContextKeyUserName       ContextKey = "username"
 	ContextKeyUserOverloaded ContextKey = "user_overloaded"

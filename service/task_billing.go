@@ -56,6 +56,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	if info.PriceData.GroupRatioInfo.HasSpecialRatio {
 		other["user_group_ratio"] = info.PriceData.GroupRatioInfo.GroupSpecialRatio
 	}
+	appendBillingSnapshotLogFields(c, info, other, info.PriceData.GroupRatioInfo.GroupRatio)
 	if info.IsModelMapped {
 		other["is_model_mapped"] = true
 		other["upstream_model_name"] = info.UpstreamModelName
@@ -167,7 +168,9 @@ func taskBillingOther(task *model.Task) map[string]interface{} {
 		if bc.ModelRatio > 0 {
 			other["model_ratio"] = bc.ModelRatio
 		}
-		other["group_ratio"] = bc.GroupRatio
+		if bc.GroupRatio != nil {
+			other["group_ratio"] = *bc.GroupRatio
+		}
 		if priceData := taskBillingContextPriceData(bc); priceData != nil {
 			for k, v := range priceData.OtherRatios() {
 				other[k] = v
@@ -414,10 +417,10 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	}
 
 	// 新任务使用提交时冻结的倍率，避免异步结算受到配置变更或多节点同步延迟影响。
-	// 没有 BillingContext 的历史任务保留原有实时倍率回退逻辑。
+	// 快照存在即按快照结算（含 0 的免费分组）；只有无快照的历史任务才回退实时倍率。
 	var finalGroupRatio float64
-	if billingContext := task.PrivateData.BillingContext; billingContext != nil {
-		finalGroupRatio = billingContext.GroupRatio
+	if billingContext := task.PrivateData.BillingContext; billingContext != nil && billingContext.GroupRatio != nil {
+		finalGroupRatio = *billingContext.GroupRatio
 	} else {
 		group := task.Group
 		if group == "" {
@@ -430,13 +433,23 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 			return
 		}
 
-		groupRatio := ratio_setting.GetGroupRatio(group)
-		userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
-		if hasUserGroupRatio {
-			finalGroupRatio = userGroupRatio
-		} else {
-			finalGroupRatio = groupRatio
+		// ⛔ 唯一取值函数：用户级倍率 → 分组默认倍率 → 兜底 1.0。
+		// 第二个参数必须是「用户分组」：用户分组专属倍率依赖它，不能拿计费分组充当
+		// （HEAD 用 (group, group) 取数，等于让用户分组专属倍率永远命中不到，
+		// 这里统一修正；关掉开关回滚后同样按正确口径计算）。
+		userGroup, userGroupErr := model.GetUserGroup(task.UserId, false)
+		if userGroupErr != nil || userGroup == "" {
+			userGroup = group
 		}
+		// 读库失败不能按 0 或 1.0 继续算：0 会把预扣全额退回去，1.0 会少扣。
+		// 这里直接放弃本次重算，保留预扣，等下一次重算或人工处理。
+		ratio, _, _, ratioErr := EffectiveGroupRatioDetailE(task.UserId, userGroup, group)
+		if ratioErr != nil {
+			common.SysError(fmt.Sprintf("recalculate task quota skipped (pricing group unavailable): task=%s user=%d group=%s: %v",
+				task.TaskID, task.UserId, group, ratioErr))
+			return
+		}
+		finalGroupRatio = ratio
 	}
 
 	// 计算 OtherRatios 乘积（视频折扣、时长等）

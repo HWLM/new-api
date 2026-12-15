@@ -29,7 +29,10 @@ type PriceData struct {
 	UsePrice             bool
 	Quota                int // 按次计费的最终额度（MJ / Task）
 	QuotaToPreConsume    int // 按量计费的预消耗额度
-	GroupRatioInfo       GroupRatioInfo
+	// QuotaToPreConsumeBeforeGroup 乘分组倍率之前的预扣基数。重试换到其他分组时
+	// 按「基数 × 新分组倍率」重算预扣；首个分组倍率为 0（免费）时也能换算。
+	QuotaToPreConsumeBeforeGroup float64
+	GroupRatioInfo               GroupRatioInfo
 }
 
 func (p *PriceData) AddOtherRatio(key string, ratio float64) {

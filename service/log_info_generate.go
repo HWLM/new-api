@@ -3,6 +3,7 @@ package service
 import (
 	"encoding/base64"
 	"fmt"
+	"math"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -224,6 +225,7 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	AppendChannelAffinityAdminInfo(ctx, adminInfo)
 
 	other["admin_info"] = adminInfo
+	appendBillingSnapshotLogFields(ctx, relayInfo, other, groupRatio)
 	appendRequestPath(ctx, relayInfo, other)
 	appendFallbackFromInfo(ctx, other)
 	appendDistillFallbackGroupInfo(ctx, other)
@@ -234,6 +236,106 @@ func GenerateTextOtherInfo(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, m
 	appendParamOverrideInfo(relayInfo, other)
 	appendStreamStatus(relayInfo, other)
 	return other
+}
+
+// ensureAdminInfo 返回 other["admin_info"] 这个 map，必要时创建。
+// admin_info 在非管理员的日志视图里会被整体剥离，运营类字段都放这里。
+func ensureAdminInfo(other map[string]interface{}) map[string]interface{} {
+	adminInfo, ok := other["admin_info"].(map[string]interface{})
+	if !ok || adminInfo == nil {
+		adminInfo = map[string]interface{}{}
+		other["admin_info"] = adminInfo
+	}
+	return adminInfo
+}
+
+func appendBillingSnapshotLogFields(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other map[string]interface{}, billedGroupRatio float64) {
+	// 倍率来源、用户级定价模式、切换来源属于运营信息，放 admin_info，
+	// 终端用户查看日志时会被整体剥离。
+	if relayInfo.GroupRatioSource != "" || relayInfo.GroupRatioMode != "" || relayInfo.GroupRatioSwitchedFrom != "" {
+		adminInfo := ensureAdminInfo(other)
+		if relayInfo.GroupRatioSource != "" {
+			adminInfo["ratio_source"] = relayInfo.GroupRatioSource
+		}
+		if relayInfo.GroupRatioMode != "" {
+			adminInfo["pricing_mode"] = relayInfo.GroupRatioMode
+		}
+		if relayInfo.GroupRatioSwitchedFrom != "" {
+			adminInfo["group_ratio_switched_from"] = relayInfo.GroupRatioSwitchedFrom
+		}
+	}
+	appendPricingConsistency(ctx, relayInfo, other, billedGroupRatio)
+}
+
+// pricingConsistencyTolerance 是一致性断言的浮点容差：倍率本身保留 4 位小数，
+// 1e-6 足以覆盖表示误差，又不会放过 0.0001 级别的真实偏差。
+const pricingConsistencyTolerance = 1e-6
+
+// appendPricingConsistency compares the resolved, reserved, settled and logged ratios.
+func appendPricingConsistency(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, other map[string]interface{}, billedGroupRatio float64) {
+	if relayInfo == nil || other == nil {
+		return
+	}
+	if relayInfo.PreConsumedQuotaSet {
+		other["pre_consumed_quota"] = relayInfo.PreConsumedQuota
+	}
+	if !relayInfo.GroupRatioResolved {
+		return
+	}
+	// 快照 / 预扣 / 结算倍率与切换来源都是运营信息：统一写进 admin_info，
+	// 非管理员查看日志时整体被剥离，不会把商业条款透给终端用户。
+	// 只把「本次实际扣减的额度」留在顶层，那不是倍率。
+	adminInfo := ensureAdminInfo(other)
+	adminInfo["group_ratio_snapshot"] = relayInfo.GroupRatioSnapshot
+	mismatch := math.Abs(relayInfo.GroupRatioSnapshot-billedGroupRatio) > pricingConsistencyTolerance
+	// 重试换分组后按新分组计价：预扣倍率仍是首个分组的值，属于预期差异，
+	// 只记录切换，不当成不一致。快照、结算、日志三者仍必须相等。
+	switched := relayInfo.GroupRatioSwitchedFrom != ""
+	stage := "unsettled"
+	if relayInfo.SettlementGroupRatio != nil {
+		stage = "settled"
+	}
+	if switched {
+		adminInfo["group_ratio_switched_from"] = relayInfo.GroupRatioSwitchedFrom
+	}
+	if ratio := relayInfo.PreConsumedGroupRatio; ratio != nil {
+		adminInfo["pre_consumed_group_ratio"] = *ratio
+		if relayInfo.GroupRatioFrozen && !switched {
+			mismatch = mismatch || math.Abs(relayInfo.GroupRatioSnapshot-*ratio) > pricingConsistencyTolerance
+		}
+	}
+	if ratio := relayInfo.SettlementGroupRatio; ratio != nil {
+		adminInfo["settlement_group_ratio"] = *ratio
+		mismatch = mismatch || math.Abs(relayInfo.GroupRatioSnapshot-*ratio) > pricingConsistencyTolerance
+	}
+	if !mismatch {
+		return
+	}
+
+	marker := map[string]interface{}{
+		"code":       "ratio_mismatch",
+		"stage":      stage,
+		"snapshot":   relayInfo.GroupRatioSnapshot,
+		"billed":     billedGroupRatio,
+		"source":     relayInfo.GroupRatioSource,
+		"mode":       relayInfo.GroupRatioMode,
+		"group":      relayInfo.UsingGroup,
+		"request_id": relayInfo.RequestId,
+	}
+	for _, key := range []string{"pre_consumed_group_ratio", "settlement_group_ratio"} {
+		if value, ok := adminInfo[key]; ok {
+			marker[key] = value
+		}
+	}
+	adminInfo["pricing_consistency"] = marker
+	msg := fmt.Sprintf("pricing consistency mismatch: request_id=%s user=%d group=%s snapshot=%v billed=%v source=%s",
+		relayInfo.RequestId, relayInfo.UserId, relayInfo.UsingGroup,
+		relayInfo.GroupRatioSnapshot, billedGroupRatio, relayInfo.GroupRatioSource)
+	if ctx != nil {
+		logger.LogWarn(ctx, msg)
+	} else {
+		common.SysError(msg)
+	}
 }
 
 func appendParamOverrideInfo(relayInfo *relaycommon.RelayInfo, other map[string]interface{}) {
@@ -415,6 +517,7 @@ func GenerateMjOtherInfo(relayInfo *relaycommon.RelayInfo, priceData hosttypes.P
 	if priceData.GroupRatioInfo.HasSpecialRatio {
 		other["user_group_ratio"] = priceData.GroupRatioInfo.GroupSpecialRatio
 	}
+	appendBillingSnapshotLogFields(nil, relayInfo, other, priceData.GroupRatioInfo.GroupRatio)
 	appendRequestPath(nil, relayInfo, other)
 	return other
 }

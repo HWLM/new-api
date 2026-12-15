@@ -206,6 +206,14 @@ func SetApiRouter(router *gin.Engine) {
 				adminRoute.POST("/topup/complete", controller.AdminCompleteTopUp)
 				adminRoute.GET("/search", controller.SearchUsers)
 				adminRoute.GET("/:id/quota-history", controller.GetUserQuotaHistory)
+				// 用户级可见分组与倍率。读取的是同样敏感的商业条款，
+				// 与写入口使用同一权限，避免只收回写权限后仍能读到倍率。
+				adminRoute.GET("/:id/pricing_groups", middleware.RequirePermission(authz.PricingGroupAuthorize), controller.GetUserPricingGroupsAdmin)
+				adminRoute.PUT("/:id/pricing_groups", middleware.RequirePermission(authz.PricingGroupAuthorize), controller.UpdateUserPricingGroupsAdmin)
+				// 按用户批量套用：把源用户的授权整表复制过来。
+				adminRoute.POST("/:id/pricing_groups/copy_from", middleware.RequirePermission(authz.PricingGroupAuthorize), controller.CopyUserPricingGroupsAdmin)
+				// 按用户分组批量套用：把源用户的授权套给指定用户分组下的全部用户。
+				adminRoute.POST("/batch_pricing_groups", middleware.RequirePermission(authz.PricingGroupAuthorize), controller.BatchCopyUserPricingGroupsAdmin)
 				adminRoute.GET("/:id/oauth/bindings", controller.GetUserOAuthBindingsByAdmin)
 				adminRoute.DELETE("/:id/oauth/bindings/:provider_id", controller.UnbindCustomOAuthByAdmin)
 				adminRoute.DELETE("/:id/bindings/:binding_type", controller.AdminClearUserBinding)
@@ -274,6 +282,7 @@ func SetApiRouter(router *gin.Engine) {
 		optionRoute.Use(middleware.RootAuth())
 		{
 			optionRoute.GET("/", controller.GetOptions)
+			optionRoute.PUT("/legacy-group-batch", controller.BatchUpdateLegacyGroupOptions)
 			optionRoute.PUT("/", controller.UpdateOption)
 			optionRoute.POST("/payment_compliance", controller.ConfirmPaymentCompliance)
 			optionRoute.GET("/channel_affinity_cache", controller.GetChannelAffinityCacheStats)
@@ -468,6 +477,28 @@ func SetApiRouter(router *gin.Engine) {
 		groupRoute.Use(middleware.AdminAuth())
 		{
 			groupRoute.GET("/", controller.GetGroups)
+			// 只读用户分组名：用户抽屉与用户列表筛选使用，不要求定价分组写权限。
+			groupRoute.GET("/user_groups", controller.GetUserGroupNames)
+		}
+
+		// 定价分组管理（管理员）
+		pricingGroupRoute := apiRouter.Group("/pricing_groups")
+		pricingGroupRoute.Use(middleware.AdminAuth())
+		{
+			pricingGroupRoute.GET("/", middleware.RequirePermission(authz.PricingGroupAuthorize), controller.GetPricingGroupsAdmin)
+			pricingGroupRoute.POST("/", middleware.RequirePermission(authz.PricingGroupWrite), controller.CreatePricingGroup)
+			pricingGroupRoute.PUT("/:id", middleware.RequirePermission(authz.PricingGroupWrite), controller.UpdatePricingGroup)
+			// 一次性实体化：把旧分组配置展开到定价分组与用户授权。
+			pricingGroupRoute.POST("/migrate", middleware.RequirePermission(authz.PricingGroupMigrate), controller.MigratePricingGroups)
+			// 管理用户分组默认可见模板。
+			pricingGroupRoute.GET("/user_group_defaults", middleware.RequirePermission(authz.PricingGroupWrite), controller.GetUserGroupPricingDefaults)
+			pricingGroupRoute.PUT("/user_group_defaults/:group", middleware.RequirePermission(authz.PricingGroupWrite), controller.UpdateUserGroupPricingDefaults)
+			pricingGroupRoute.DELETE("/user_group_defaults/:group", middleware.RequirePermission(authz.PricingGroupWrite), controller.DeleteUserGroup)
+			// 清理不再对应任何用户分组的充值倍率键：控制器内部再校验 root。
+			pricingGroupRoute.DELETE("/topup_orphans/:group", middleware.RequirePermission(authz.PricingGroupWrite), controller.ClearTopupOrphan)
+			// 旧配置里有、定价分组表里没有的分组名（只读清单）。
+			pricingGroupRoute.GET("/legacy_unmigrated", middleware.RequirePermission(authz.PricingGroupAuthorize), controller.GetLegacyUnmigratedGroups)
+			pricingGroupRoute.GET("/:id", middleware.RequirePermission(authz.PricingGroupAuthorize), controller.GetPricingGroupDetail)
 		}
 
 		prefillGroupRoute := apiRouter.Group("/prefill_group")

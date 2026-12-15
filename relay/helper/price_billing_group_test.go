@@ -52,7 +52,8 @@ func TestHandleGroupRatioMatchesTheGroupSettlementWouldResolve(t *testing.T) {
 	common.SetContextKey(ctx, constant.ContextKeyAutoGroup, "backup")
 
 	// 预扣侧。
-	preConsumed := HandleGroupRatio(ctx, info)
+	preConsumed, err := HandleGroupRatio(ctx, info)
+	require.NoError(t, err)
 	if preConsumed.GroupRatio != 3 {
 		t.Fatalf("pre-consume must use the fallback group ratio, got %v", preConsumed.GroupRatio)
 	}
@@ -76,7 +77,8 @@ func TestHandleGroupRatioKeepsTheRatioWhenTheGroupIsUnchanged(t *testing.T) {
 	info := &relaycommon.RelayInfo{UsingGroup: "default", UserGroup: "default"}
 	common.SetContextKey(ctx, constant.ContextKeyAutoGroup, "default")
 
-	got := HandleGroupRatio(ctx, info)
+	got, err := HandleGroupRatio(ctx, info)
+	require.NoError(t, err)
 	if got.GroupRatio != 1 {
 		t.Fatalf("an unchanged group must keep its ratio, got %v", got.GroupRatio)
 	}
@@ -97,7 +99,8 @@ func TestHandleGroupRatioRecomputesTheSpecialRatioForTheNewGroup(t *testing.T) {
 	info := &relaycommon.RelayInfo{UsingGroup: "default", UserGroup: "default"}
 	common.SetContextKey(ctx, constant.ContextKeyAutoGroup, "backup")
 
-	got := HandleGroupRatio(ctx, info)
+	got, err := HandleGroupRatio(ctx, info)
+	require.NoError(t, err)
 	if !got.HasSpecialRatio || got.GroupRatio != 0.5 {
 		t.Fatalf("the special ratio must be resolved for the new group, got %+v", got)
 	}
@@ -132,7 +135,8 @@ func TestDistillRedirectBillsAtTheFallbackGroupRatio(t *testing.T) {
 	common.SetContextKey(ctx, constant.ContextKeyDistillOriginGroup, "default")
 	common.SetContextKey(ctx, constant.ContextKeyDistillFallbackGroup, "backup")
 
-	priceData := HandleGroupRatio(ctx, info)
+	priceData, err := HandleGroupRatio(ctx, info)
+	require.NoError(t, err)
 	other := service.GenerateTextOtherInfo(ctx, info, 0.5, priceData.GroupRatio, 1, 0, 1, 0, -1)
 
 	// 使用日志的「分组」列。
@@ -171,7 +175,8 @@ func TestRefusalDemoteKeepsTheOriginalGroupRatio(t *testing.T) {
 	common.SetContextKey(ctx, constant.ContextKeyFallbackFromChannelId, 11)
 	common.SetContextKey(ctx, constant.ContextKeyFallbackFromGroup, "default")
 
-	priceData := HandleGroupRatio(ctx, info)
+	priceData, err := HandleGroupRatio(ctx, info)
+	require.NoError(t, err)
 	other := service.GenerateTextOtherInfo(ctx, info, 0.5, priceData.GroupRatio, 1, 0, 1, 0, -1)
 
 	// 使用日志的「分组」列必须还是原分组。

@@ -209,6 +209,33 @@ const (
 	MsgGroupIdMissing     = "group.id_missing"
 )
 
+// Pricing group related messages
+const (
+	MsgPricingGroupExists              = "pricing_group.exists"
+	MsgPricingGroupDuplicate           = "pricing_group.duplicate"
+	MsgPricingGroupDefaultMustVisible  = "pricing_group.default_must_be_visible"
+	MsgPricingGroupSingleDefault       = "pricing_group.single_default"
+	MsgPricingGroupDefaultRequired     = "pricing_group.default_required"
+	MsgPricingGroupNotExists           = "pricing_group.not_exists"
+	MsgPricingGroupNotSelectable       = "pricing_group.not_selectable"
+	MsgPricingGroupUnavailable         = "pricing_group.unavailable"
+	MsgPricingGroupLegacySyncPending   = "pricing_group.legacy_sync_pending"
+	MsgPricingGroupLegacySyncFailed    = "pricing_group.legacy_sync_failed"
+	MsgPricingGroupBelowCost           = "pricing_group.below_cost"
+	MsgTopupOrphanStillInUse           = "pricing_group.topup_orphan_in_use"
+	MsgPricingGroupAutoNotEnabled      = "pricing_group.auto_not_enabled"
+	MsgPricingGroupNameRequired        = "pricing_group.name_required"
+	MsgPricingGroupNameInvalid         = "pricing_group.name_invalid"
+	MsgPricingGroupStatusInvalid       = "pricing_group.status_invalid"
+	MsgPricingGroupRatioNotFinite      = "pricing_group.ratio_not_finite"
+	MsgPricingGroupRatioNegative       = "pricing_group.ratio_negative"
+	MsgPricingGroupRatioZeroNotAllowed = "pricing_group.ratio_zero_not_allowed"
+	MsgPricingGroupRatioOutOfRange     = "pricing_group.ratio_out_of_range"
+	MsgPricingGroupSpreadNotFinite     = "pricing_group.spread_not_finite"
+	MsgPricingGroupSpreadBelowZero     = "pricing_group.spread_below_zero"
+	MsgPricingGroupLegacyFrozen       = "pricing_group.legacy_frozen"
+)
+
 // Checkin related messages
 const (
 	MsgCheckinDisabled     = "checkin.disabled"
@@ -306,6 +333,17 @@ const (
 )
 
 // Model layer error messages (for translation in controller)
+const MsgPricingGroupBaseDecreaseInvalid = "pricing_group.base_decrease_invalid"
+
+const (
+	MsgPricingGroupTemplateUserGroupRequired = "pricing_group.template_user_group_required"
+	MsgPricingGroupTemplateGroupNotFound     = "pricing_group.template_group_not_found"
+	MsgPricingGroupTemplateGroupUnavailable  = "pricing_group.template_group_unavailable"
+	MsgPricingGroupCopyFromSelf              = "pricing_group.copy_from_self"
+	MsgPricingGroupCopySourceEmpty           = "pricing_group.copy_source_empty"
+	MsgPricingGroupBatchApplyFailed          = "pricing_group.batch_apply_failed"
+)
+
 const (
 	MsgRedeemFailed          = "redeem.failed"
 	MsgCreateDefaultTokenErr = "user.create_default_token_error"

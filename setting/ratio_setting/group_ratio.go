@@ -140,6 +140,12 @@ func GroupGroupRatio2JSONString() string {
 	return groupGroupRatioMap.MarshalJSONString()
 }
 
+// GetGroupGroupRatioAll 返回用户分组 → (定价分组 → 专属倍率) 的只读快照，
+// 供定价分组迁移一次性展开使用。
+func GetGroupGroupRatioAll() map[string]map[string]float64 {
+	return groupGroupRatioMap.ReadAll()
+}
+
 func UpdateGroupGroupRatioByJSONString(jsonStr string) error {
 	return types.LoadFromJsonString(groupGroupRatioMap, jsonStr)
 }

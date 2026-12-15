@@ -22,6 +22,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 
 	"github.com/QuantumNous/new-api/constant"
 
@@ -312,6 +313,10 @@ func Register(c *gin.Context) {
 		if setting.DefaultUseAutoGroup {
 			token.Group = "auto"
 		}
+		// 与 controller/token.go 的新建令牌口径保持一致：v4 读路径下创建的令牌
+		// 一律标记为「已显式选择定价分组」。否则注册默认令牌会被当成旧占位令牌，
+		// 走冻结的旧配置展开，而不是按当前授权计费。
+		token.FixedPricingGroups = pricing_group_setting.IsPricingGroupV2ReadEnabled()
 		if err := token.Insert(); err != nil {
 			common.ApiErrorI18n(c, i18n.MsgCreateDefaultTokenErr)
 			return
@@ -760,27 +765,50 @@ func GetUserModels(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	groups := service.GetUserUsableGroups(user.Group, user.Role)
+	groups := service.GetUserUsableGroups(user.Id, user.Group, user.Role)
 	group := c.Query("group")
 	var groupsToQuery []string
 	switch {
 	case group == "":
+		seen := make(map[string]struct{}, len(groups))
 		for g := range groups {
+			if _, ok := seen[g]; ok {
+				continue
+			}
+			seen[g] = struct{}{}
 			groupsToQuery = append(groupsToQuery, g)
+		}
+		// v4 的可见集里 auto 只保留自身，不展开出具体候选组。模型列表必须把
+		// 已授权 auto 的有效候选并进来，否则只授权 auto 的用户看到空列表。
+		// 这个展开只服务于模型查询，不会回流成用户可显式选组的权限。
+		if _, ok := groups["auto"]; ok {
+			for _, g := range service.GetUserAutoGroup(user.Id, user.Group, user.Role) {
+				if _, ok := seen[g]; ok {
+					continue
+				}
+				seen[g] = struct{}{}
+				groupsToQuery = append(groupsToQuery, g)
+			}
 		}
 	case group == "auto":
 		if _, ok := groups[group]; ok {
-			groupsToQuery = service.GetUserAutoGroup(user.Group, user.Role)
+			groupsToQuery = service.GetUserAutoGroup(user.Id, user.Group, user.Role)
 		}
 	default:
 		if _, ok := groups[group]; ok {
 			groupsToQuery = []string{group}
 		}
 	}
+	models := service.GetGroupsEnabledModels(groupsToQuery)
+	// v4：模型列表必须与路由口径一致（分组启用 + 渠道启用 + 非绑定行），
+	// 否则会列出停用分组/停用渠道的模型，用户选中后必然拿不到渠道。
+	if service.UsesV4Pricing(user.Id, user.Group) {
+		models = service.GetGroupsEnabledModelsV4(groupsToQuery)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
-		"data":    service.GetGroupsEnabledModels(groupsToQuery),
+		"data":    models,
 	})
 }
 
@@ -869,6 +897,10 @@ func UpdateUser(c *gin.Context) {
 	// 事务已 commit：立刻失效代理 token 的 Redis 缓存，让后续请求走 DB 拿到最新 group。
 	// 放在这里而不是靠后，避免下方 SetUserInviterId 失败短路时缓存残留旧 group。
 	model.InvalidateTokenCacheByKey(syncedAgentTokenKey)
+	// 分组变化可能在同一事务里补了定价授权：提交后失效定价缓存。
+	if updatedUser.Group != "" && updatedUser.Group != originUser.Group {
+		model.InvalidatePricingGroupCaches()
+	}
 
 	// Edit 不保存 inviter_id，独立更新；只在调用方明确传了 inviter_username 字段时才更新
 	if inviterId != originUser.InviterId {
@@ -1193,12 +1225,18 @@ func CreateUser(c *gin.Context) {
 		common.ApiErrorMsg(c, err.Error())
 		return
 	}
+	// 管理员建号时可直接指定用户分组；未指定则落到 default。
+	userGroup := strings.TrimSpace(user.Group)
+	if userGroup == "" {
+		userGroup = "default"
+	}
 	// Even for admin users, we cannot fully trust them!
 	cleanUser := model.User{
 		Username:           user.Username,
 		Password:           user.Password,
 		DisplayName:        user.DisplayName,
 		Role:               user.Role, // 保持管理员设置的角色
+		Group:              userGroup,
 		InviterId:          inviterId,
 		AllowOnlineTopup:   user.AllowOnlineTopup,
 		SettlementCurrency: user.SettlementCurrency,

@@ -1,8 +1,10 @@
 package service
 
 import (
+	"errors"
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/pkg/billingexpr"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -150,10 +152,50 @@ func PrepareTieredBillingForSelectedGroup(c *gin.Context, relayInfo *relaycommon
 		return PreConsumeBilling(c, snap.EstimatedQuotaAfterGroup, relayInfo)
 	}
 	if err := relayInfo.Billing.Reserve(snap.EstimatedQuotaAfterGroup); err != nil {
-		return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+		return reserveError(err)
 	}
 	relayInfo.FinalPreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()
 	return nil
+}
+
+// ReserveForSwitchedGroup 在 v4 重试换分组后，按「预扣基数 × 新分组倍率」补齐预扣，
+// 让预扣额度跟上实际计价分组。只补不退：换到更便宜的分组时由结算退差额。
+// 首个分组免费（倍率 0、未建预扣会话）时在这里新建预扣，避免结算时无校验地全额后扣。
+// 分段计费（tiered_expr）由 PrepareTieredBillingForSelectedGroup 处理，这里跳过。
+func ReserveForSwitchedGroup(c *gin.Context, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
+	if relayInfo == nil || relayInfo.GroupRatioSwitchedFrom == "" {
+		return nil
+	}
+	if snap := relayInfo.TieredBillingSnapshot; snap != nil && snap.BillingMode == "tiered_expr" {
+		return nil
+	}
+	base := relayInfo.PriceData.QuotaToPreConsumeBeforeGroup
+	newRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+	if base <= 0 || newRatio <= 0 {
+		return nil
+	}
+	target, err := common.QuotaFromFloatStrict(base * newRatio)
+	if err != nil {
+		return types.NewErrorWithStatusCode(err, types.ErrorCodeModelPriceError, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	if relayInfo.Billing == nil {
+		relayInfo.PriceData.FreeModel = false
+		return PreConsumeBilling(c, target, relayInfo)
+	}
+	if err := relayInfo.Billing.Reserve(target); err != nil {
+		return reserveError(err)
+	}
+	relayInfo.FinalPreConsumedQuota = relayInfo.Billing.GetPreConsumedQuota()
+	return nil
+}
+
+// reserveError 保留预扣失败的原始错误（例如额度不足 403），不要统一包装成 500。
+func reserveError(err error) *types.NewAPIError {
+	var apiErr *types.NewAPIError
+	if errors.As(err, &apiErr) {
+		return apiErr
+	}
+	return types.NewError(err, types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
 }
 
 // TryTieredSettle checks if the request uses tiered_expr billing and, if so,

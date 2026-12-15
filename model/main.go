@@ -316,6 +316,9 @@ func migrateDB() error {
 		&VipHourlyConsumption{},
 		&DailySummary{},
 		&CreditRecord{},
+		// 定价分组：分组配置与用户级授权/倍率覆盖。
+		&PricingGroup{},
+		&UserPricingGroup{},
 		&RequestAlertRule{},
 		&RequestAlertEvent{},
 		&RequestMetricsLog{},
@@ -339,6 +342,23 @@ func migrateDB() error {
 		return err
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
+		return err
+	}
+	if err := migrateUserPricingGroupVersions(DB); err != nil {
+		return err
+	}
+	if err := migrateUserGroupPricingTemplates(DB); err != nil {
+		return err
+	}
+	// 新增 user_selectable 列后，老分组统一置为「可选」，否则升级后全部变不可选。
+	if err := BackfillPricingGroupUserSelectable(); err != nil {
+		return err
+	}
+	if err := BackfillPricingGroupDefaults(); err != nil {
+		return err
+	}
+	// 新增 source 列在 SQLite/PG 上是 NULL，归一并保持与空串语义一致。
+	if err := NormalizeAbilitySource(); err != nil {
 		return err
 	}
 	if err := BackfillUserIsAgent(); err != nil {
@@ -427,6 +447,9 @@ func migrateDBFast() error {
 		{&BusinessCooperation{}, "BusinessCooperation"},
 		{&UpstreamBenchmarkRun{}, "UpstreamBenchmarkRun"},
 		{&UpstreamBenchmarkProfile{}, "UpstreamBenchmarkProfile"},
+		{&PricingGroup{}, "PricingGroup"},
+		{&UserPricingGroup{}, "UserPricingGroup"},
+		{&CreditRecord{}, "CreditRecord"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))
@@ -452,6 +475,21 @@ func migrateDBFast() error {
 		}
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
+		return err
+	}
+	if err := migrateUserPricingGroupVersions(DB); err != nil {
+		return err
+	}
+	if err := migrateUserGroupPricingTemplates(DB); err != nil {
+		return err
+	}
+	if err := BackfillPricingGroupUserSelectable(); err != nil {
+		return err
+	}
+	if err := BackfillPricingGroupDefaults(); err != nil {
+		return err
+	}
+	if err := NormalizeAbilitySource(); err != nil {
 		return err
 	}
 	if err := BackfillUserIsAgent(); err != nil {

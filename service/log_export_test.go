@@ -47,7 +47,7 @@ func TestBuildUsageLogExportArchiveBaseName(t *testing.T) {
 }
 
 func TestSanitizeFileNamePartKeepsOnlySafeCharacters(t *testing.T) {
-	assert.Equal(t, "mr_li_2026_07_08_to_2026_07_14_usage", sanitizeFileNamePart("mr li@2026/07/08_to:2026-07-14 usage"))
+	assert.Equal(t, "mr_li_2026_07_08_to_2026-07-14_usage", sanitizeFileNamePart("mr li@2026/07/08_to:2026-07-14 usage"))
 	assert.Equal(t, "abc-123_def", sanitizeFileNamePart("abc-123@def"))
 	assert.Equal(t, "", sanitizeFileNamePart("   "))
 }

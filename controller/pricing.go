@@ -1,7 +1,11 @@
 package controller
 
 import (
+	"maps"
+	"slices"
+
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
@@ -10,7 +14,7 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string) []model.Pricing {
+func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string]string, v4 bool, autoCandidates ...string) []model.Pricing {
 	if len(pricing) == 0 {
 		return pricing
 	}
@@ -18,6 +22,39 @@ func filterPricingByUsableGroups(pricing []model.Pricing, usableGroup map[string
 		return []model.Pricing{}
 	}
 
+	if v4 {
+		groupNames := slices.Collect(maps.Keys(usableGroup))
+		groupNames = slices.DeleteFunc(groupNames, func(name string) bool { return name == "auto" })
+		if _, hasAuto := usableGroup["auto"]; hasAuto {
+			// Expanded groups scope only the price catalog; explicit grants stay unchanged.
+			groupNames = append(groupNames, autoCandidates...)
+			slices.Sort(groupNames)
+			groupNames = slices.Compact(groupNames)
+		}
+		groupsByModel, endpointsByModel, err := model.GetRoutablePricingCatalog(groupNames)
+		if err != nil {
+			common.SysError("load routable pricing catalog: " + err.Error())
+			return []model.Pricing{}
+		}
+		filtered := make([]model.Pricing, 0, len(pricing))
+		for _, item := range pricing {
+			groups := groupsByModel[item.ModelName]
+			if len(groups) == 0 {
+				continue
+			}
+			slices.Sort(groups)
+			item.EnableGroup = groups
+			item.SupportedEndpointTypes = endpointsByModel[item.ModelName]
+			for _, name := range slices.Sorted(maps.Keys(item.CustomEndpoints)) {
+				endpoint := constant.EndpointType(name)
+				if !slices.Contains(item.SupportedEndpointTypes, endpoint) {
+					item.SupportedEndpointTypes = append(item.SupportedEndpointTypes, endpoint)
+				}
+			}
+			filtered = append(filtered, item)
+		}
+		return filtered
+	}
 	filtered := make([]model.Pricing, 0, len(pricing))
 	for _, item := range pricing {
 		if common.StringsContains(item.EnableGroup, "all") {
@@ -44,10 +81,12 @@ func GetPricing(c *gin.Context) {
 		groupRatio[s] = f
 	}
 	var group string
+	userIdValue := 0
 	userRole := common.RoleGuestUser
 	topupGroupRatio := 1.0
 	if exists {
-		user, err := model.GetUserCache(userId.(int))
+		userIdValue = userId.(int)
+		user, err := model.GetUserCache(userIdValue)
 		if err == nil {
 			group = user.Group
 			userRole = user.Role
@@ -57,10 +96,32 @@ func GetPricing(c *gin.Context) {
 		}
 	}
 
-	usableGroup = service.GetUserUsableGroups(group, userRole)
-	displayUsableGroup = service.GetUserUsableGroupsForDisplay(group, userRole)
+	usableGroup = service.GetUserUsableGroups(userIdValue, group, userRole)
+	displayUsableGroup = service.GetUserUsableGroupsForDisplay(userIdValue, group, userRole)
+	supportedEndpoints := model.GetSupportedEndpointMap()
+	// auto 授权不展开进可见集，候选单独算：模型目录与倍率表都要用它补齐。
+	var autoCandidates []string
 	if userRole < common.RoleRootUser {
-		pricing = filterPricingByUsableGroups(pricing, usableGroup)
+		v4 := service.UsesV4Pricing(userIdValue, group)
+		if v4 {
+			usableGroup = displayUsableGroup
+			autoCandidates = service.GetUserAutoGroupForMode(userIdValue, group, userRole, true)
+		}
+		pricing = filterPricingByUsableGroups(pricing, usableGroup, v4, autoCandidates...)
+		if v4 {
+			scopedEndpoints := make(map[string]common.EndpointInfo)
+			for _, item := range pricing {
+				for _, endpoint := range item.SupportedEndpointTypes {
+					if info, ok := common.GetDefaultEndpointInfo(endpoint); ok {
+						scopedEndpoints[string(endpoint)] = info
+					}
+				}
+			}
+			for _, item := range pricing {
+				maps.Copy(scopedEndpoints, item.CustomEndpoints)
+			}
+			supportedEndpoints = scopedEndpoints
+		}
 	}
 	// check groupRatio contains displayUsableGroup
 	for group := range ratio_setting.GetGroupRatioCopy() {
@@ -68,13 +129,30 @@ func GetPricing(c *gin.Context) {
 			delete(groupRatio, group)
 		}
 	}
-	if group != "" {
-		for g := range displayUsableGroup {
-			ratio, ok := ratio_setting.GetGroupGroupRatio(group, g)
-			if ok {
-				groupRatio[g] = ratio
-			}
+	v4Pricing := service.UsesV4Pricing(userIdValue, group)
+	for g := range displayUsableGroup {
+		if g == "auto" {
+			continue
 		}
+		// 旧路径（含回滚态）与改造前一致：只展示 GroupRatio 里仍存在的分组。
+		if !v4Pricing && !ratio_setting.ContainsGroupRatio(g) {
+			continue
+		}
+		// 展示倍率与结算倍率同源（v4）：直接取唯一取值函数，不在这里算第二遍。
+		ratio, _ := service.EffectiveGroupRatio(userIdValue, group, g)
+		groupRatio[g] = ratio
+	}
+	// auto 候选组的模型已经展开进目录，倍率也必须补齐：否则前端拿不到倍率会按 1
+	// 展示，与实际结算用 EffectiveGroupRatio 算出的价格不一致。
+	for _, g := range autoCandidates {
+		if g == "auto" {
+			continue
+		}
+		if _, ok := groupRatio[g]; ok {
+			continue
+		}
+		ratio, _ := service.EffectiveGroupRatio(userIdValue, group, g)
+		groupRatio[g] = ratio
 	}
 
 	var pricingData interface{} = pricing
@@ -91,8 +169,8 @@ func GetPricing(c *gin.Context) {
 		"vendors":                         model.GetVendors(),
 		"group_ratio":                     groupRatio,
 		"usable_group":                    displayUsableGroup,
-		"supported_endpoint":              model.GetSupportedEndpointMap(),
-		"auto_groups":                     service.GetUserAutoGroup(group, userRole),
+		"supported_endpoint":              supportedEndpoints,
+		"auto_groups":                     service.GetUserAutoGroup(userIdValue, group, userRole),
 		"topup_group_ratio":               topupGroupRatio,
 		"consume_usd_exchange_rate":       operation_setting.GetConsumeUSDExchangeRate(),
 		"pricing_discount_column_enabled": common.PricingDiscountColumnEnabled,

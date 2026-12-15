@@ -12,8 +12,10 @@ import (
 	"github.com/QuantumNous/new-api/relay/channel/task/taskcommon"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/billing_setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	hosttypes "github.com/QuantumNous/new-api/types"
 
@@ -48,37 +50,41 @@ const defaultTieredPreConsumeMaxTokens = 8192
 // ⛔ 分组统一走 relayInfo.ResolveUsingGroup：预扣、结算、日志三处必须同源。
 // 早期这里单独读 ctx 里的 "auto_group"，与结算侧各写一遍，正是
 // 「预扣按新分组、结算按老分组」那类问题的温床。
-func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) hosttypes.GroupRatioInfo {
+// HandleGroupRatio 返回本次请求的倍率快照。定价分组表读取失败时返回错误：
+// 计费不能按兜底 1.0 继续，否则 DB 抖动会直接算错账。
+func HandleGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) (hosttypes.GroupRatioInfo, error) {
 	groupRatioInfo := hosttypes.GroupRatioInfo{
 		GroupRatio:        1.0, // default ratio
 		GroupSpecialRatio: -1,
 	}
 
-	resolved := relayInfo.ResolveUsingGroup(ctx)
-	if resolved != "" && resolved != relayInfo.UsingGroup {
-		logger.LogDebug(ctx, "final group: %s", resolved)
-		relayInfo.UsingGroup = resolved
+	ratio, source, err := service.ResolveRelayGroupRatio(ctx, relayInfo)
+	if err != nil {
+		return groupRatioInfo, err
 	}
 
-	// check user group special ratio
-	userGroupRatio, ok := ratio_setting.GetGroupGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup)
-	if ok {
-		// user group special ratio
-		groupRatioInfo.GroupSpecialRatio = userGroupRatio
-		groupRatioInfo.GroupRatio = userGroupRatio
+	groupRatioInfo.GroupRatio = ratio
+	if relayInfo.GroupRatioFrozen {
+		if source == pricing_group_setting.RatioSourceUser {
+			groupRatioInfo.GroupSpecialRatio = ratio
+			groupRatioInfo.HasSpecialRatio = true
+		}
+	} else if _, ok := ratio_setting.GetGroupGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup); ok {
+		// 回滚模式保持旧语义：用户分组专属倍率仍记为 special。
+		groupRatioInfo.GroupSpecialRatio = ratio
 		groupRatioInfo.HasSpecialRatio = true
-	} else {
-		// normal group ratio
-		groupRatioInfo.GroupRatio = ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
 	}
 
-	return groupRatioInfo
+	return groupRatioInfo, nil
 }
 
 func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens int, meta *types.TokenCountMeta) (hosttypes.PriceData, error) {
 	modelPrice, usePrice := ratio_setting.GetModelPrice(info.OriginModelName, false)
 
-	groupRatioInfo := HandleGroupRatio(c, info)
+	groupRatioInfo, ratioErr := HandleGroupRatio(c, info)
+	if ratioErr != nil {
+		return hosttypes.PriceData{}, ratioErr
+	}
 
 	// Check if this model uses tiered_expr billing
 	if billing_setting.GetBillingMode(info.OriginModelName) == billing_setting.BillingModeTieredExpr {
@@ -86,6 +92,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 	}
 
 	var preConsumedQuota int
+	var preConsumeBeforeGroup float64
 	var modelRatio float64
 	var completionRatio float64
 	var cacheRatio float64
@@ -128,6 +135,7 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 			return hosttypes.PriceData{}, err
 		}
 		preConsumedQuota = quota
+		preConsumeBeforeGroup = float64(preConsumedTokens) * modelRatio
 	} else {
 		if meta.ImagePriceRatio != 0 {
 			modelPrice = modelPrice * meta.ImagePriceRatio
@@ -169,10 +177,12 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 		CacheCreation1hRatio: cacheCreationRatio1h,
 		QuotaToPreConsume:    preConsumedQuota,
 	}
+	priceData.QuotaToPreConsumeBeforeGroup = preConsumeBeforeGroup
 	if usePrice {
 		for name, ratio := range meta.BillingRatios {
 			priceData.AddOtherRatio(name, ratio)
 		}
+		priceData.QuotaToPreConsumeBeforeGroup = priceData.ApplyOtherRatiosToFloat(modelPrice * common.QuotaPerUnit)
 		quotaToPreConsume := priceData.ApplyOtherRatiosToFloat(modelPrice * common.QuotaPerUnit * groupRatioInfo.GroupRatio)
 		quota, err := common.QuotaFromFloatStrict(quotaToPreConsume)
 		if err != nil {
@@ -190,7 +200,10 @@ func ModelPriceHelper(c *gin.Context, info *relaycommon.RelayInfo, promptTokens 
 
 // ModelPriceHelperPerCall 按次/按量计费的 PriceHelper (MJ、Task)
 func ModelPriceHelperPerCall(c *gin.Context, info *relaycommon.RelayInfo) (hosttypes.PriceData, error) {
-	groupRatioInfo := HandleGroupRatio(c, info)
+	groupRatioInfo, ratioErr := HandleGroupRatio(c, info)
+	if ratioErr != nil {
+		return hosttypes.PriceData{}, ratioErr
+	}
 
 	// tiered_expr 完全接管：EstimateBilling / AdjustBillingRatiosOnComplete
 	// 的 OtherRatios 会在 RelayTaskSubmit 里被短路，避免与表达式重复计费。

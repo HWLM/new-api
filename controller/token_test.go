@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -80,8 +81,8 @@ type legacyToken struct {
 	ExpiredTime        int64  `gorm:"bigint;default:-1"`
 	RemainQuota        int    `gorm:"default:0"`
 	UnlimitedQuota     bool
-	DailyQuota         int            `gorm:"default:0"`
-	WeeklyQuota        int            `gorm:"default:0"`
+	DailyQuota         int `gorm:"default:0"`
+	WeeklyQuota        int `gorm:"default:0"`
 	ModelLimitsEnabled bool
 	ModelLimits        string  `gorm:"type:text"`
 	AllowIps           *string `gorm:"default:''"`
@@ -123,8 +124,16 @@ func openTokenControllerTestDB(t *testing.T) *gorm.DB {
 func migrateTokenControllerTestDB(t *testing.T, db *gorm.DB) {
 	t.Helper()
 
-	if err := db.AutoMigrate(&model.Token{}); err != nil {
+	if err := db.AutoMigrate(&model.Token{}, &model.User{}, &model.Log{}); err != nil {
 		t.Fatalf("failed to migrate token table: %v", err)
+	}
+	// 列名引用是包级状态：单独运行本文件时没有别的测试帮忙初始化，
+	// 查询就会拼出 `WHERE  = ?`。这里显式初始化，测试不再依赖执行顺序。
+	model.InitColumnRefs()
+	// 令牌分组校验（validateAndNormalizeTokenGroups）读用户分组；固定一个
+	// default 分组用户，让令牌 group=default 在旧分组语义下合法。
+	if err := db.Create(&model.User{Id: 1, Username: "token-test", Group: "default"}).Error; err != nil {
+		t.Fatalf("failed to seed user: %v", err)
 	}
 }
 
@@ -670,6 +679,17 @@ func TestGetTokenUsageReturnsDailyAndWeeklyQuotaAndUsage(t *testing.T) {
 		t.Fatalf("failed to create token: %v", err)
 	}
 
+	// weekly 窗口是自然周（周一 00:00 起）。第二条日志放在「本周起点 + 1 小时」，
+	// 不要用 now-2d：周一周二时它落在上一周，用例会周期性变红。
+	nowTime := time.Unix(now, 0)
+	dayStart := time.Date(nowTime.Year(), nowTime.Month(), nowTime.Day(), 0, 0, 0, 0, nowTime.Location())
+	weekday := int(nowTime.Weekday())
+	if weekday == 0 {
+		weekday = 7
+	}
+	weekStart := dayStart.AddDate(0, 0, -(weekday - 1))
+	weeklyOnly := weekStart.Unix() + 3600
+
 	logs := []*model.Log{
 		{
 			UserId:    1,
@@ -687,7 +707,7 @@ func TestGetTokenUsageReturnsDailyAndWeeklyQuotaAndUsage(t *testing.T) {
 			ModelName: "gpt-4o",
 			Quota:     70,
 			Type:      model.LogTypeConsume,
-			CreatedAt: now - 2*24*60*60,
+			CreatedAt: weeklyOnly,
 		},
 		{
 			UserId:    1,
@@ -728,8 +748,13 @@ func TestGetTokenUsageReturnsDailyAndWeeklyQuotaAndUsage(t *testing.T) {
 	if response.Data.WeeklyQuota != 500 {
 		t.Fatalf("expected weekly quota 500, got %d", response.Data.WeeklyQuota)
 	}
-	if response.Data.DailyUsed != 50 {
-		t.Fatalf("expected daily used 50, got %d", response.Data.DailyUsed)
+	// weeklyOnly 落在本周起点之后：weekly 必然包含它；只有今天恰是周一时它才属于今天。
+	wantDaily := 50
+	if weeklyOnly >= dayStart.Unix() {
+		wantDaily += 70
+	}
+	if response.Data.DailyUsed != wantDaily {
+		t.Fatalf("expected daily used %d, got %d", wantDaily, response.Data.DailyUsed)
 	}
 	if response.Data.WeeklyUsed != 120 {
 		t.Fatalf("expected weekly used 120, got %d", response.Data.WeeklyUsed)

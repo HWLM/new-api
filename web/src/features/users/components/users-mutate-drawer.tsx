@@ -24,6 +24,7 @@ import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { ConfirmDialog } from '@/components/confirm-dialog'
 import {
   SideDrawerSection,
   sideDrawerContentClassName,
@@ -65,6 +66,7 @@ import {
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { useSystemOptions } from '@/features/system-settings/hooks/use-system-options'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -82,6 +84,7 @@ import {
   updateUser,
   getUser,
   getGroups,
+  getUserGroups,
   getPermissionCatalog,
 } from '../api'
 import { BINDING_FIELDS, ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
@@ -94,6 +97,7 @@ import {
 } from '../lib'
 import type { User } from '../types'
 import { GroupRateLimitsEditor } from './group-rate-limits-editor'
+import { UserPricingGroupsEditor } from './user-pricing-groups-editor'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
 
@@ -112,8 +116,26 @@ export function UsersMutateDrawer({
   const isUpdate = !!currentRow
   const { triggerRefresh } = useUsers()
   const currentUser = useAuthStore((s) => s.auth.user)
+  const { data: systemOptions } = useSystemOptions()
+  // 可见定价分组是 v4 的概念：旧读路径下这些授权不参与路由与计费，
+  // 编辑器整块不渲染，避免管理员在这里配了却看不出「暂时不生效」。
+  const v4ReadEnabled =
+    systemOptions?.data?.find((item) => item.key === 'PricingGroupV2Read')
+      ?.value === 'true'
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
+  // 定价分组编辑器有独立的保存按钮：抽屉保存 / 关闭不会带上它的草稿，需要提醒。
+  const [pricingGroupsDirty, setPricingGroupsDirty] = useState(false)
+  const [pendingDiscardAction, setPendingDiscardAction] = useState<
+    (() => void) | null
+  >(null)
+  const runAfterDiscardConfirm = (action: () => void) => {
+    if (!pricingGroupsDirty) {
+      action()
+      return
+    }
+    setPendingDiscardAction(() => action)
+  }
   /** GET /api/user/:id 返回的分组充值比例，给调整额度弹窗回显 */
   const [topupGroupRatio, setTopupGroupRatio] = useState<number | undefined>(
     undefined
@@ -127,6 +149,14 @@ export function UsersMutateDrawer({
   })
 
   const groups = groupsData?.data || []
+
+  // 专用 key：users-table / 令牌页的 ['user-groups'] 返回的是 {success,data} 等
+  // 不同形状，共用 key 会串缓存，导致这里 userGroups.map 崩溃。
+  const { data: userGroups = [], isError: userGroupsError } = useQuery({
+    queryKey: ['user-group-names'],
+    queryFn: getUserGroups,
+    staleTime: 5 * 60 * 1000,
+  })
 
   // Permission catalog is owned by the backend; fetched once and reused.
   const { data: permissionCatalog = EMPTY_PERMISSION_CATALOG } = useQuery({
@@ -197,7 +227,12 @@ export function UsersMutateDrawer({
             ? t(SUCCESS_MESSAGES.USER_UPDATED)
             : t(SUCCESS_MESSAGES.USER_CREATED)
         )
-        onOpenChange(false)
+        // 用户已保存，但定价分组有独立保存按钮：有未保存草稿时先确认，
+        // 避免直接关闭把管理员刚改的授权静默丢掉。
+        runAfterDiscardConfirm(() => {
+          setPricingGroupsDirty(false)
+          onOpenChange(false)
+        })
         triggerRefresh()
       } else {
         toast.error(
@@ -229,10 +264,13 @@ export function UsersMutateDrawer({
       <Sheet
         open={open}
         onOpenChange={(v) => {
-          onOpenChange(v)
-          if (!v) {
-            form.reset()
-          }
+          runAfterDiscardConfirm(() => {
+            onOpenChange(v)
+            if (!v) {
+              form.reset()
+              setPricingGroupsDirty(false)
+            }
+          })
         }}
       >
         <SheetContent
@@ -396,7 +434,9 @@ export function UsersMutateDrawer({
                       <FormControl>
                         <Input
                           {...field}
-                          placeholder={t('Enter username, leave empty for no inviter')}
+                          placeholder={t(
+                            'Enter username, leave empty for no inviter'
+                          )}
                         />
                       </FormControl>
                       <FormMessage />
@@ -457,10 +497,14 @@ export function UsersMutateDrawer({
                         <FormLabel>{t('Group')}</FormLabel>
                         <FormControl>
                           <Combobox
-                            options={groups.map((group) => ({
-                              value: group,
-                              label: group,
-                            }))}
+                            options={[
+                              ...new Set([...userGroups, field.value ?? '']),
+                            ]
+                              .filter(Boolean)
+                              .map((group) => ({
+                                value: group,
+                                label: group,
+                              }))}
                             value={field.value}
                             onValueChange={(value) =>
                               field.onChange(value ?? '')
@@ -470,6 +514,13 @@ export function UsersMutateDrawer({
                             emptyText={t('No group found.')}
                           />
                         </FormControl>
+                        {userGroupsError && (
+                          <p className='text-destructive text-xs'>
+                            {t(
+                              'Failed to load groups; refresh before changing it.'
+                            )}
+                          </p>
+                        )}
                         <FormMessage />
                       </FormItem>
                     )}
@@ -797,6 +848,32 @@ export function UsersMutateDrawer({
                 </SideDrawerSection>
               )}
 
+              {/* Visible pricing groups (v4) */}
+              {isUpdate &&
+                v4ReadEnabled &&
+                hasPermission(
+                  currentUser,
+                  ADMIN_PERMISSION_RESOURCES.PRICING_GROUP,
+                  ADMIN_PERMISSION_ACTIONS.PRICING_GROUP_AUTHORIZE
+                ) && (
+                  <SideDrawerSection>
+                    <h3 className='text-sm font-medium'>
+                      {t('Visible pricing groups')}
+                    </h3>
+                    <p className='text-muted-foreground text-xs'>
+                      {t(
+                        'Only the checked groups are visible and usable for this user. The ratio shown here is the same one used for billing.'
+                      )}
+                    </p>
+                    <UserPricingGroupsEditor
+                      key={currentRow.id}
+                      userId={currentRow.id}
+                      userGroup={currentRow.group}
+                      onDirtyChange={setPricingGroupsDirty}
+                    />
+                  </SideDrawerSection>
+                )}
+
               {canEditAdminPermissions &&
                 targetIsAdmin &&
                 permissionCatalog.resources.length > 0 && (
@@ -942,6 +1019,24 @@ export function UsersMutateDrawer({
           onSuccess={refreshUserData}
         />
       )}
+
+      <ConfirmDialog
+        open={pendingDiscardAction !== null}
+        onOpenChange={(value) => {
+          if (!value) setPendingDiscardAction(null)
+        }}
+        title={t('Discard pricing group changes?')}
+        desc={t(
+          'Pricing group changes have not been saved and will be discarded. Continue?'
+        )}
+        destructive
+        handleConfirm={() => {
+          const action = pendingDiscardAction
+          setPendingDiscardAction(null)
+          setPricingGroupsDirty(false)
+          action?.()
+        }}
+      />
     </>
   )
 }

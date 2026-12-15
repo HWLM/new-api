@@ -129,6 +129,7 @@ func seedChannel(t *testing.T, id int) {
 }
 
 func makeTask(userId, channelId, quota, tokenId int, billingSource string, subscriptionId int) *model.Task {
+	groupRatio := 1.0
 	return &model.Task{
 		TaskID:    "task_" + time.Now().Format("150405.000"),
 		UserId:    userId,
@@ -148,7 +149,7 @@ func makeTask(userId, channelId, quota, tokenId int, billingSource string, subsc
 			TokenId:        tokenId,
 			BillingContext: &model.TaskBillingContext{
 				ModelPrice:      0.02,
-				GroupRatio:      1.0,
+				GroupRatio:      &groupRatio,
 				OriginModelName: "test-model",
 			},
 		},
@@ -574,7 +575,8 @@ func TestRecalculateTaskQuotaByTokensUsesFrozenGroupRatio(t *testing.T) {
 
 	task := makeTask(userID, channelID, preConsumedQuota, tokenID, BillingSourceWallet, 0)
 	task.Group = "billing-group"
-	task.PrivateData.BillingContext.GroupRatio = 0.75
+	frozenGroupRatio := 0.75
+	task.PrivateData.BillingContext.GroupRatio = &frozenGroupRatio
 
 	RecalculateTaskQuotaByTokens(ctx, task, 1000)
 
@@ -589,6 +591,45 @@ func TestRecalculateTaskQuotaByTokensUsesFrozenGroupRatio(t *testing.T) {
 	var other map[string]interface{}
 	require.NoError(t, common.UnmarshalJsonStr(log.Other, &other))
 	assert.Equal(t, 0.75, other["group_ratio"])
+}
+
+// 免费分组（快照倍率 0）必须按 0 结算：如果把它当成「没有快照」回退现查，
+// 管理员之后调整倍率或关闭「允许 0 倍率」就会给已提交的任务补差价。
+func TestRecalculateTaskQuotaByTokensZeroSnapshotStaysFree(t *testing.T) {
+	truncate(t)
+	ctx := context.Background()
+
+	originalModelRatio := ratio_setting.ModelRatio2JSONString()
+	originalGroupRatio := ratio_setting.GroupRatio2JSONString()
+	originalGroupGroupRatio := ratio_setting.GroupGroupRatio2JSONString()
+	t.Cleanup(func() {
+		require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(originalModelRatio))
+		require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(originalGroupRatio))
+		require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(originalGroupGroupRatio))
+	})
+	require.NoError(t, ratio_setting.UpdateModelRatioByJSONString(`{"test-model":2}`))
+	// 当前配置是 0.5：回退现查会算出 1000 并补扣，按快照算必须是 0。
+	require.NoError(t, ratio_setting.UpdateGroupRatioByJSONString(`{"billing-group":0.5}`))
+	require.NoError(t, ratio_setting.UpdateGroupGroupRatioByJSONString(`{}`))
+
+	const userID, tokenID, channelID = 13, 13, 13
+	const initialQuota, tokenRemainQuota = 10000, 10000
+	// 免费分组提交时预扣就是 0。
+	const preConsumedQuota = 0
+	seedUser(t, userID, initialQuota)
+	seedToken(t, tokenID, userID, "sk-free-group-ratio", tokenRemainQuota)
+	seedChannel(t, channelID)
+
+	task := makeTask(userID, channelID, preConsumedQuota, tokenID, BillingSourceWallet, 0)
+	task.Group = "billing-group"
+	frozenGroupRatio := 0.0
+	task.PrivateData.BillingContext.GroupRatio = &frozenGroupRatio
+
+	RecalculateTaskQuotaByTokens(ctx, task, 1000)
+
+	assert.Equal(t, preConsumedQuota, task.Quota)
+	assert.Equal(t, initialQuota, getUserQuota(t, userID))
+	assert.Equal(t, tokenRemainQuota, getTokenRemainQuota(t, tokenID))
 }
 
 func TestRecalculateTaskQuotaByTokensLegacyTaskUsesCurrentGroupRatio(t *testing.T) {

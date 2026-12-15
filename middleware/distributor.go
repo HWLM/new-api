@@ -86,6 +86,8 @@ func Distribute() func(c *gin.Context) {
 				}
 				var selectGroup string
 				usingGroup := common.GetContextKeyString(c, constant.ContextKeyUsingGroup)
+				v4 := service.RequestUsesV4Pricing(c, c.GetInt("id"), common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+				common.SetContextKey(c, constant.ContextKeyV4Pricing, v4)
 				// check path is /pg/chat/completions
 				if strings.HasPrefix(c.Request.URL.Path, "/pg/chat/completions") {
 					playgroundRequest := &dto.PlayGroundRequest{}
@@ -94,14 +96,59 @@ func Distribute() func(c *gin.Context) {
 						abortWithOpenAiMessage(c, http.StatusBadRequest, i18n.T(c, i18n.MsgDistributorInvalidPlayground, map[string]any{"Error": err.Error()}))
 						return
 					}
-					if playgroundRequest.Group != "" {
-						if !service.GroupInUserUsableGroups(usingGroup, playgroundRequest.Group, c.GetInt("role")) && playgroundRequest.Group != usingGroup {
+					if v4 {
+						userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+						userId, role := c.GetInt("id"), c.GetInt("role")
+						// 授权表读取失败是可重试故障：不能当成「没有授权」回 403。
+						usable, loadErr := service.GetUserUsableGroupsForModeE(userId, userGroup, role, v4)
+						if loadErr != nil {
+							common.SysError("load v4 usable groups failed: " + loadErr.Error())
+							abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgPricingGroupUnavailable))
+							return
+						}
+						var groups []string
+						if playgroundRequest.Group == "" {
+							// 与 API 路径一致：默认定价分组优先，再追加其余候选，
+							// 默认分组无货时仍能按候选顺序退让。
+							defaultGroup, hasDefault, defaultErr := authorizedDefaultPricingGroup(userId, usable)
+							if defaultErr != nil {
+								// 与上面的授权表读取失败同口径：可重试故障，失败关闭而不是
+								// 悄悄退化成「没有默认分组」按别的分组计费。
+								common.SysError("resolve default pricing group failed: " + defaultErr.Error())
+								abortWithOpenAiMessage(c, http.StatusServiceUnavailable, i18n.T(c, i18n.MsgPricingGroupUnavailable))
+								return
+							}
+							if hasDefault {
+								groups = append(groups, defaultGroup)
+								for _, candidate := range service.AuthorizedBillingGroups(usable, v4) {
+									if candidate != defaultGroup {
+										groups = append(groups, candidate)
+									}
+								}
+							} else {
+								groups = service.AuthorizedBillingGroups(usable, v4)
+							}
+						} else if service.CanUseBillingGroup(usable, playgroundRequest.Group, v4) {
+							groups = []string{playgroundRequest.Group}
+						}
+						usingGroup = ""
+						if len(groups) > 0 {
+							usingGroup = groups[0]
+						}
+						common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
+						common.SetContextKey(c, constant.ContextKeyTokenGroupList, groups)
+					} else if playgroundRequest.Group != "" {
+						if !service.GroupInUserUsableGroups(c.GetInt("id"), usingGroup, playgroundRequest.Group, c.GetInt("role")) && playgroundRequest.Group != usingGroup {
 							abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
 							return
 						}
 						usingGroup = playgroundRequest.Group
 						common.SetContextKey(c, constant.ContextKeyUsingGroup, usingGroup)
 					}
+				}
+				if v4 && usingGroup == "" {
+					abortWithOpenAiMessage(c, http.StatusForbidden, i18n.T(c, i18n.MsgDistributorGroupAccessDenied))
+					return
 				}
 
 				if preferredChannelID, found := service.GetPreferredChannelByAffinity(c, modelRequest.Model, usingGroup); found {
@@ -111,9 +158,9 @@ func Distribute() func(c *gin.Context) {
 						channelSupportsRequestPath(preferred, c.Request.URL.Path, modelRequest.Model) {
 						if usingGroup == "auto" {
 							userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
-							autoGroups := service.GetUserAutoGroup(userGroup, c.GetInt("role"))
+							autoGroups := service.GetUserAutoGroupForMode(c.GetInt("id"), userGroup, c.GetInt("role"), v4)
 							for _, g := range autoGroups {
-								if model.IsChannelEnabledForGroupModel(g, modelRequest.Model, preferred.Id) {
+								if model.IsChannelEnabledForGroupModel(g, modelRequest.Model, preferred.Id, service.RequestUsesV4Pricing(c, c.GetInt("id"), common.GetContextKeyString(c, constant.ContextKeyUserGroup))) {
 									selectGroup = g
 									common.SetContextKey(c, constant.ContextKeyAutoGroup, g)
 									channel = preferred
@@ -122,7 +169,8 @@ func Distribute() func(c *gin.Context) {
 									break
 								}
 							}
-						} else if model.IsChannelEnabledForGroupModel(usingGroup, modelRequest.Model, preferred.Id) {
+						} else if (!v4 || slices.Contains(service.ResolveTokenGroupList(c, usingGroup, common.GetContextKeyString(c, constant.ContextKeyUserGroup)), usingGroup)) &&
+							model.IsChannelEnabledForGroupModel(usingGroup, modelRequest.Model, preferred.Id, service.RequestUsesV4Pricing(c, c.GetInt("id"), common.GetContextKeyString(c, constant.ContextKeyUserGroup))) {
 							channel = preferred
 							selectGroup = usingGroup
 							affinityUsable = true
@@ -397,7 +445,22 @@ func redirectToFallbackChannel(c *gin.Context, original *model.Channel, modelNam
 		logger.LogWarn(c, fmt.Sprintf("fallback channel %d does not support request path %q, keeping original channel %d", fb.Id, c.Request.URL.Path, original.Id))
 		return nil
 	}
-	group := pickFallbackChannelGroup(fb, origGroup)
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	group := origGroup
+	if service.RequestUsesV4Pricing(c, c.GetInt("id"), userGroup) {
+		resolved, ok, groupErr := v4FallbackGroup(c, fb, modelName, userGroup, origGroup)
+		if groupErr != nil {
+			logger.LogWarn(c, fmt.Sprintf("fallback channel %d group check failed: %v", fb.Id, groupErr))
+			return nil
+		}
+		if !ok {
+			logger.LogWarn(c, fmt.Sprintf("fallback channel %d has no group usable by the request", fb.Id))
+			return nil
+		}
+		group = resolved
+	} else {
+		group = pickFallbackChannelGroup(fb, origGroup)
+	}
 	if group == "" {
 		logger.LogWarn(c, fmt.Sprintf("fallback channel %d has no group configured and origGroup is empty, keeping original channel %d", fb.Id, original.Id))
 		return nil
@@ -427,6 +490,8 @@ func distillFallbackChannel(c *gin.Context, currentChannelID int, modelName, ori
 	// 当前渠道就是兜底渠道：原地不动即可，视为已重导。
 	// ⛔ 必须用调用方传进来的 currentChannelID：本函数在 SetupContextForSelectedChannel
 	// 之前执行，那时 ContextKeyChannelId 还没写入，读它恒为 0（自环判断永远不成立）。
+	userGroup := common.GetContextKeyString(c, constant.ContextKeyUserGroup)
+	v4 := service.RequestUsesV4Pricing(c, c.GetInt("id"), userGroup)
 	if currentChannelID > 0 && currentChannelID == s.FallbackChannelId {
 		if ch, err := model.CacheGetChannel(s.FallbackChannelId); err == nil && ch != nil {
 			return &fallbackResolution{channel: ch, group: origGroup}
@@ -449,6 +514,20 @@ func distillFallbackChannel(c *gin.Context, currentChannelID int, modelName, ori
 		logger.LogWarn(c, fmt.Sprintf("distill fallback channel %d does not support request path %q", fb.Id, c.Request.URL.Path))
 		return nil
 	}
+	if v4 {
+		// ⛔ 蒸馏兜底传空 origGroup：它必须按兜底渠道的价格结算，不能保留原分组
+		// 的计费口径（见 pickDistillFallbackGroup 的说明）。
+		resolved, ok, groupErr := v4FallbackGroup(c, fb, modelName, userGroup, "")
+		if groupErr != nil {
+			logger.LogWarn(c, fmt.Sprintf("distill fallback channel %d group check failed: %v", fb.Id, groupErr))
+			return nil
+		}
+		if !ok {
+			logger.LogWarn(c, fmt.Sprintf("distill fallback channel %d has no group usable by the request", fb.Id))
+			return nil
+		}
+		return &fallbackResolution{channel: fb, group: resolved}
+	}
 	group, ok := pickDistillFallbackGroup(c, fb, origGroup)
 	if !ok {
 		// §15：兜底渠道没有任何配了倍率的分组时，维持原分组并打 warn ——
@@ -456,6 +535,55 @@ func distillFallbackChannel(c *gin.Context, currentChannelID int, modelName, ori
 		return &fallbackResolution{channel: fb, group: group}
 	}
 	return &fallbackResolution{channel: fb, group: group}
+}
+
+// v4FallbackGroup 从兜底渠道自己的分组里挑一个本次请求可用的分组：
+// 必须在用户的授权集内，且该渠道对该模型有可用能力。选中的分组同时作为计费分组。
+// 查询失败必须如实返回：当成「该分组不支持」会静默放弃兜底，把一次 DB 抖动
+// 变成对客户端的 429。
+func v4FallbackGroup(c *gin.Context, channel *model.Channel, modelName, userGroup, origGroup string) (string, bool, error) {
+	allowed, resolveErr := service.ResolveTokenGroupListE(c, "", userGroup)
+	if resolveErr != nil {
+		// 授权表读不到不等于「没有可用分组」：如实返回，由调用方记警告并保留原渠道。
+		return "", false, resolveErr
+	}
+	if len(allowed) == 0 {
+		return "", false, nil
+	}
+	allowedSet := make(map[string]struct{}, len(allowed))
+	for _, group := range allowed {
+		allowedSet[group] = struct{}{}
+	}
+	// 原分组优先：兜底渠道自己也覆盖原分组时继续按原分组计费，
+	// 与旧路径 pickFallbackChannelGroup 一致。否则渠道分组写成 backup,default
+	// 时，本来在原分组上的请求会被改成 backup 计价——只是换了上游却变了价格。
+	if origGroup != "" && origGroup != "auto" {
+		if _, ok := allowedSet[origGroup]; ok && slices.Contains(channel.GetGroups(), origGroup) {
+			candidates, err := model.IsChannelEnabledForGroupModelE(origGroup, modelName, channel.Id, true)
+			if err != nil {
+				return "", false, err
+			}
+			if candidates {
+				return origGroup, true, nil
+			}
+		}
+	}
+	for _, group := range channel.GetGroups() {
+		if group == "" || group == "auto" {
+			continue
+		}
+		if _, ok := allowedSet[group]; !ok {
+			continue
+		}
+		candidates, err := model.IsChannelEnabledForGroupModelE(group, modelName, channel.Id, true)
+		if err != nil {
+			return "", false, err
+		}
+		if candidates {
+			return group, true, nil
+		}
+	}
+	return "", false, nil
 }
 
 // pickDistillFallbackGroup 决定蒸馏兜底后的**计费分组**（规格 §15）。

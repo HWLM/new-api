@@ -62,5 +62,14 @@
   "View upstream candidates and benchmark results.": "View upstream candidates and benchmark results.",
   "When a user exceeds this limit, new requests are routed to the fallback channel configured on their selected channel.": "When a user exceeds this limit, new requests are routed to the fallback channel configured on their selected channel.",
   "When this channel's owner exceeds their concurrency limit, requests are routed to the channel with this ID instead. 0 means no fallback.": "When this channel's owner exceeds their concurrency limit, requests are routed to the channel with this ID instead. 0 means no fallback.",
-  "You do not have permission to view this custom page.": "You do not have permission to view this custom page."
+  "You do not have permission to view this custom page.": "You do not have permission to view this custom page.",
+  "Turn off the v4 read path?": "Turn off the v4 read path?",
+  "Enable the v4 read path?": "Enable the v4 read path?",
+  "Routing and billing use the pricing group table. The legacy group config is read-only.": "Routing and billing use the pricing group table. The legacy group config is read-only.",
+  "Routing and billing still use the legacy group config. Migrate, then enable the v4 read path to switch.": "Routing and billing still use the legacy group config. Migrate, then enable the v4 read path to switch.",
+  "Routing and billing go back to the legacy group config. The pricing group table no longer affects them, and every request is re-priced by the legacy rules immediately.": "Routing and billing go back to the legacy group config. The pricing group table no longer affects them, and every request is re-priced by the legacy rules immediately.",
+  "Routing and billing switch to the pricing group table and each user's authorizations. The legacy group config becomes read-only. Make sure the migration has been run first.": "Routing and billing switch to the pricing group table and each user's authorizations. The legacy group config becomes read-only. Make sure the migration has been run first.",
+  "Effective ratio must be between 0.01 and 100: {{group}}": "Effective ratio must be between 0.01 and 100: {{group}}",
+  "Grant or revoke the pricing groups and ratios a user can use.": "Grant or revoke the pricing groups and ratios a user can use.",
+  "Create or edit pricing groups: default ratio, channels, models and status.": "Create or edit pricing groups: default ratio, channels, models and status."
 }

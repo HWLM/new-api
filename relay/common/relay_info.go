@@ -169,6 +169,24 @@ type RelayInfo struct {
 
 	PriceData hosttypes.PriceData
 
+	// 生效倍率快照（v4）：请求开始时解析一次，预扣 / 结算 / 日志三处复用。
+	// 改倍率只影响新请求，在途请求按预扣快照结算。
+	GroupRatioSnapshot float64
+	GroupRatioSource   string
+	GroupRatioMode     string // 用户级定价模式：fixed / spread；非用户级为空
+	GroupRatioGroup    string
+	GroupRatioResolved bool
+	GroupRatioFrozen   bool
+	// GroupRatioSwitchedFrom 记录重试换到其他分组前的首个计价分组（v4）。
+	// 非空表示本次请求最终按新分组计价，预扣倍率与快照不同是预期行为。
+	GroupRatioSwitchedFrom string
+	PreConsumedGroupRatio  *float64
+	SettlementGroupRatio   *float64
+	// 预扣快照（v4 一致性断言）：预扣时实际扣减的额度，结算时写入。
+	// 与 GroupRatioSnapshot、最终 quota、日志 other 一起构成同一 request 的对账四值。
+	PreConsumedQuota    int
+	PreConsumedQuotaSet bool
+
 	// QuotaClamp is set (non-nil) when a quota conversion saturated at the
 	// int32 bound (or NaN fallback) while computing this request's charge.
 	// It is surfaced onto the consume/task log's admin_info for auditing.
@@ -845,6 +863,16 @@ func (info *RelayInfo) HasSendResponse() bool {
 // relayInfo.UsingGroup），否则会出现「预扣按新分组、结算按老分组」——
 // 蒸馏兜底改分组时尤其容易踩，因为那时代码已经离开 Distribute 很久了。
 func (info *RelayInfo) ResolveUsingGroup(ctx *gin.Context) string {
+	if info.GroupRatioFrozen {
+		return info.GroupRatioGroup
+	}
+	return info.SelectedRoutingGroup(ctx)
+}
+
+// SelectedRoutingGroup 返回当前选中渠道所属的分组，不受倍率冻结影响：
+// auto_group 上下文键（多分组选渠道 / 兜底重导时写入）优先，其次 UsingGroup。
+// v4 用它判断重试是否换了分组，换了就按新分组重新计价。
+func (info *RelayInfo) SelectedRoutingGroup(ctx *gin.Context) string {
 	if ctx != nil {
 		if v, ok := common.GetContextKey(ctx, constant.ContextKeyAutoGroup); ok {
 			if s, isStr := v.(string); isStr && s != "" {

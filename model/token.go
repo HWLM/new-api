@@ -13,25 +13,31 @@ import (
 )
 
 type Token struct {
-	Id                 int            `json:"id"`
-	UserId             int            `json:"user_id" gorm:"index"`
-	Key                string         `json:"key" gorm:"type:varchar(128);uniqueIndex"`
-	Status             int            `json:"status" gorm:"default:1"`
-	Name               string         `json:"name" gorm:"index" `
-	CreatedTime        int64          `json:"created_time" gorm:"bigint"`
-	AccessedTime       int64          `json:"accessed_time" gorm:"bigint"`
-	ExpiredTime        int64          `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
-	RemainQuota        int            `json:"remain_quota" gorm:"default:0"`
-	UnlimitedQuota     bool           `json:"unlimited_quota"`
-	DailyQuota         int            `json:"daily_quota" gorm:"default:0"`
-	WeeklyQuota        int            `json:"weekly_quota" gorm:"default:0"`
-	ModelLimitsEnabled bool           `json:"model_limits_enabled"`
-	ModelLimits        string         `json:"model_limits" gorm:"type:text"`
-	AllowIps           *string        `json:"allow_ips" gorm:"default:''"`
-	UsedQuota          int            `json:"used_quota" gorm:"default:0"` // used quota
-	DailyUsed          int            `json:"daily_used" gorm:"-"`
-	WeeklyUsed         int            `json:"weekly_used" gorm:"-"`
-	Group              string         `json:"group" gorm:"default:''"`
+	Id                 int     `json:"id"`
+	UserId             int     `json:"user_id" gorm:"index"`
+	Key                string  `json:"key" gorm:"type:varchar(128);uniqueIndex"`
+	Status             int     `json:"status" gorm:"default:1"`
+	Name               string  `json:"name" gorm:"index" `
+	CreatedTime        int64   `json:"created_time" gorm:"bigint"`
+	AccessedTime       int64   `json:"accessed_time" gorm:"bigint"`
+	ExpiredTime        int64   `json:"expired_time" gorm:"bigint;default:-1"` // -1 means never expired
+	RemainQuota        int     `json:"remain_quota" gorm:"default:0"`
+	UnlimitedQuota     bool    `json:"unlimited_quota"`
+	DailyQuota         int     `json:"daily_quota" gorm:"default:0"`
+	WeeklyQuota        int     `json:"weekly_quota" gorm:"default:0"`
+	ModelLimitsEnabled bool    `json:"model_limits_enabled"`
+	ModelLimits        string  `json:"model_limits" gorm:"type:text"`
+	AllowIps           *string `json:"allow_ips" gorm:"default:''"`
+	UsedQuota          int     `json:"used_quota" gorm:"default:0"` // used quota
+	DailyUsed          int     `json:"daily_used" gorm:"-"`
+	WeeklyUsed         int     `json:"weekly_used" gorm:"-"`
+	Group              string  `json:"group" gorm:"default:''"`
+	// LegacyGroupCandidates / LegacyGroupPlaceholder 记录令牌显式写用户分组时的
+	// 旧展开结果与来源分组，用于区分「用户分组占位」与「显式选定分组」。
+	LegacyGroupCandidates  *string `json:"-" gorm:"type:text"`
+	LegacyGroupPlaceholder *string `json:"-" gorm:"type:varchar(64)"`
+	// FixedPricingGroups 表示令牌是否显式选择了定价分组（而非用户分组占位）。
+	FixedPricingGroups bool           `json:"-"`
 	CrossGroupRetry    bool           `json:"cross_group_retry"` // 跨分组重试，仅auto分组有效
 	IsAgentToken       bool           `json:"is_agent_token" gorm:"type:bool;column:is_agent_token;index"`
 	DeletedAt          gorm.DeletedAt `gorm:"index"`
@@ -318,21 +324,17 @@ func (token *Token) Insert() error {
 	return err
 }
 
-// Update Make sure your token's fields is completed, because this will update non-zero values
-func (token *Token) Update() (err error) {
-	defer func() {
-		if shouldUpdateRedis(true, err) {
-			gopool.Go(func() {
-				err := cacheSetToken(*token)
-				if err != nil {
-					common.SysLog("failed to update token cache: " + err.Error())
-				}
-			})
-		}
-	}()
-	err = DB.Model(token).Select("name", "status", "expired_time", "remain_quota", "unlimited_quota",
-		"daily_quota", "weekly_quota",
-		"model_limits_enabled", "model_limits", "allow_ips", "group", "cross_group_retry").Updates(token).Error
+// Update persists editable token fields. A group edit also clears the old snapshot.
+func (token *Token) Update(groupChanged bool) error {
+	fields := []string{"name", "status", "expired_time", "remain_quota", "unlimited_quota",
+		"daily_quota", "weekly_quota", "model_limits_enabled", "model_limits", "allow_ips", "cross_group_retry"}
+	if groupChanged {
+		fields = append(fields, "group", "fixed_pricing_groups", "legacy_group_candidates", "legacy_group_placeholder")
+	}
+	err := DB.Model(token).Select(fields).Updates(token).Error
+	if err == nil {
+		InvalidateTokenCacheByKey(token.Key)
+	}
 	return err
 }
 
@@ -393,7 +395,7 @@ func DisableModelLimits(tokenId int) error {
 	}
 	token.ModelLimitsEnabled = false
 	token.ModelLimits = ""
-	return token.Update()
+	return token.Update(false)
 }
 
 func DeleteTokenById(id int, userId int) (err error) {
