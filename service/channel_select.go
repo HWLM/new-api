@@ -78,8 +78,16 @@ func ResolveTokenGroupListE(ctx *gin.Context, tokenGroup string, userGroup strin
 	// 直接用同一份可用集合展开，不再二次取数（那条路径会吞错误）。
 	autoExpanded := autoGroupsFromUsable(usableGroups, v4)
 	for _, g := range raw {
-		if v4 && !CanUseBillingGroup(usableGroups, g, v4) && !slices.Contains(autoExpanded, g) {
-			continue
+		if v4 {
+			// 这里必须用带错误形态：定价分组表读不到时不能把分组静默过滤掉，
+			// 那会让请求落到别的分组（按别的倍率计费）或返回空的「无可用渠道」。
+			usable, usableErr := CanUseBillingGroupE(usableGroups, g, v4)
+			if usableErr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrPricingGroupsUnavailable, usableErr)
+			}
+			if !usable && !slices.Contains(autoExpanded, g) {
+				continue
+			}
 		}
 		if g == "auto" {
 			candidates := autoExpanded

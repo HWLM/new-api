@@ -165,11 +165,14 @@ func TestV4BlankTokenFallsBackFromDefaultGroupWithoutChannel(t *testing.T) {
 	engine.POST("/v1/chat/completions", TokenAuth(), Distribute(), func(c *gin.Context) {
 		c.String(http.StatusOK, common.GetContextKeyString(c, constant.ContextKeyAutoGroup))
 	})
-	send := func(modelName string) *httptest.ResponseRecorder {
+	send := func(modelName string, headers ...string) *httptest.ResponseRecorder {
 		t.Helper()
 		req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"`+modelName+`"}`))
 		req.Header.Set("Content-Type", "application/json")
 		req.Header.Set("Authorization", "Bearer sk-defaultfallbackkey")
+		for i := 0; i+1 < len(headers); i += 2 {
+			req.Header.Set(headers[i], headers[i+1])
+		}
 		recorder := httptest.NewRecorder()
 		engine.ServeHTTP(recorder, req)
 		return recorder
@@ -178,6 +181,10 @@ func TestV4BlankTokenFallsBackFromDefaultGroupWithoutChannel(t *testing.T) {
 	response := send("gpt-4")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
 	assert.Equal(t, "preferred", response.Body.String(), "默认分组有可用渠道时优先使用默认分组")
+
+	response = send("gpt-4", TokenGroupOverrideHeader, "backup")
+	require.Equal(t, http.StatusOK, response.Code, response.Body.String())
+	assert.Equal(t, "preferred", response.Body.String(), "空分组令牌的 header 不能绕过默认定价分组")
 
 	response = send("gpt-4o")
 	require.Equal(t, http.StatusOK, response.Code, response.Body.String())

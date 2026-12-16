@@ -1254,6 +1254,8 @@ func CreateUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	// 用户创建事务已提交：模板初始化可能新增了定价授权，统一失效统计缓存。
+	model.InvalidatePricingGroupCaches()
 	if authzTouched {
 		if err := authz.ReloadPolicy(); err != nil {
 			common.ApiError(c, err)

@@ -98,6 +98,13 @@ export function UserGroupSettings() {
     ADMIN_PERMISSION_RESOURCES.PRICING_GROUP,
     ADMIN_PERMISSION_ACTIONS.PRICING_GROUP_WRITE
   )
+  // 候选分组列表走 GET /api/pricing_groups/，后端要的是 pricing_group_authorize，
+  // 不是 write。只有写权限的管理员能进模板界面却拿不到候选，会看到一张报错空表。
+  const canRead = hasPermission(
+    currentUser,
+    ADMIN_PERMISSION_RESOURCES.PRICING_GROUP,
+    ADMIN_PERMISSION_ACTIONS.PRICING_GROUP_AUTHORIZE
+  )
   const [open, setOpen] = useState(false)
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null)
   const [newUserGroupName, setNewUserGroupName] = useState('')
@@ -127,6 +134,7 @@ export function UserGroupSettings() {
     queryFn: getPricingGroups,
     enabled:
       canWrite &&
+      canRead &&
       v4Enabled &&
       (open || editTarget !== null || templateEditGroup !== null),
     staleTime: 60_000,
@@ -506,14 +514,20 @@ export function UserGroupSettings() {
                                 { group: row.user_group }
                               )}
                             >
-                              {pricingGroupsQuery.isLoading && (
+                              {canRead && pricingGroupsQuery.isLoading && (
                                 <p className='text-muted-foreground text-xs'>
                                   {t('Loading...')}
                                 </p>
                               )}
                               {/* 取不到候选时不能当成「没有分组」：那样已选中的分组会被
                                   全部标成不可用，管理员会误解为模板失效。 */}
-                              {!pricingGroupsQuery.isLoading &&
+                              {!canRead && (
+                                <p className='text-muted-foreground text-xs'>
+                                  {t('No permission to perform this action')}
+                                </p>
+                              )}
+                              {canRead &&
+                                !pricingGroupsQuery.isLoading &&
                                 pricingGroupsQuery.isError && (
                                   <div className='flex items-center justify-between gap-2 text-xs'>
                                     <span className='text-destructive'>
@@ -530,6 +544,7 @@ export function UserGroupSettings() {
                                 )}
                               {!pricingGroupsQuery.isLoading &&
                                 !pricingGroupsQuery.isError &&
+                                canRead &&
                                 templateOptions.length === 0 && (
                                   <p className='text-muted-foreground text-xs'>
                                     {t('No pricing groups available')}
@@ -537,6 +552,7 @@ export function UserGroupSettings() {
                                 )}
                               {!pricingGroupsQuery.isLoading &&
                                 !pricingGroupsQuery.isError &&
+                                canRead &&
                                 templateOptions.length > 0 && (
                                   <div className='flex max-h-60 flex-col gap-1 overflow-y-auto'>
                                     {templateOptions.map((name) => {
@@ -751,12 +767,19 @@ export function UserGroupSettings() {
           {v4Enabled && editTarget?.kind === 'new' && (
             <div className='flex flex-col gap-1 text-sm'>
               <span>{t('Default visible groups')}</span>
-              {pricingGroupsQuery.isLoading && (
+              {canRead && pricingGroupsQuery.isLoading && (
                 <p className='text-muted-foreground text-xs'>
                   {t('Loading...')}
                 </p>
               )}
-              {!pricingGroupsQuery.isLoading && pricingGroupsQuery.isError && (
+              {!canRead && (
+                <p className='text-muted-foreground text-xs'>
+                  {t('No permission to perform this action')}
+                </p>
+              )}
+              {canRead &&
+                !pricingGroupsQuery.isLoading &&
+                pricingGroupsQuery.isError && (
                 <div className='flex items-center gap-2'>
                   <p className='text-destructive text-xs'>
                     {t('Failed to load pricing groups')}
@@ -771,32 +794,36 @@ export function UserGroupSettings() {
                   </Button>
                 </div>
               )}
-              {!pricingGroupsQuery.isLoading && !pricingGroupsQuery.isError && (
-                <div className='grid max-h-60 grid-cols-1 gap-1 overflow-y-auto rounded-md border p-2 sm:grid-cols-2'>
-                  {selectableGroupNames.map((name) => (
-                    <label
-                      key={name}
-                      className='flex items-center gap-2 text-xs'
-                    >
-                      <Checkbox
-                        checked={newTemplateDraft.includes(name)}
-                        disabled={saving}
-                        onCheckedChange={(checked) =>
-                          setNewTemplateDraft((current) => {
-                            if (checked !== true) {
-                              return current.filter((item) => item !== name)
-                            }
-                            return current.includes(name)
-                              ? current
-                              : [...current, name]
-                          })
-                        }
-                      />
-                      <span className='truncate'>{name}</span>
-                    </label>
-                  ))}
-                </div>
-              )}
+              {canRead &&
+                !pricingGroupsQuery.isLoading &&
+                !pricingGroupsQuery.isError && (
+                  <div className='grid max-h-60 grid-cols-1 gap-1 overflow-y-auto rounded-md border p-2 sm:grid-cols-2'>
+                    {selectableGroupNames.map((name) => (
+                      <label
+                        key={name}
+                        className='flex items-center gap-2 text-xs'
+                      >
+                        <Checkbox
+                          checked={newTemplateDraft.includes(name)}
+                          disabled={saving}
+                          onCheckedChange={(checked) =>
+                            setNewTemplateDraft((current) => {
+                              if (checked !== true) {
+                                return current.filter(
+                                  (item) => item !== name
+                                )
+                              }
+                              return current.includes(name)
+                                ? current
+                                : [...current, name]
+                            })
+                          }
+                        />
+                        <span className='truncate'>{name}</span>
+                      </label>
+                    ))}
+                  </div>
+                )}
             </div>
           )}
 

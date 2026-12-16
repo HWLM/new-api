@@ -435,6 +435,12 @@ func UpdatePricingGroup(group *PricingGroup) error {
 				Order("user_id ASC").Pluck("user_id", &oldUserIds).Error; err != nil {
 				return err
 			}
+			// 全局锁序固定为 pricing_groups → users → user_pricing_groups：
+			// 改名已经持有分组行锁，必须在改写授权行之前按 id 升序锁住受影响用户。
+			// 否则会与「保存授权」形成 user→pricing_group / pricing_group→user 的死锁。
+			if err := lockUsersForUpdate(tx, oldUserIds); err != nil {
+				return err
+			}
 			var conflicting []UserPricingGroup
 			if len(oldUserIds) > 0 {
 				if err := tx.Where("group_name = ? AND user_id IN ?", group.Name, oldUserIds).
@@ -1056,6 +1062,55 @@ func bumpUserPricingGroupVersions(tx *gorm.DB, userIds []int) error {
 		if err := tx.Model(&User{}).
 			Where("id IN ? AND pricing_group_version < ?", batch, math.MaxInt64).
 			UpdateColumn("pricing_group_version", gorm.Expr("pricing_group_version + 1")).Error; err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// lockPricingGroupsForUpdate 按 name 升序锁定已存在的定价分组，并返回锁定到的行。
+// 全局锁序的第一层：同时需要锁 users 的事务必须先调用本函数，再锁用户。
+func lockPricingGroupsForUpdate(tx *gorm.DB, names []string) (map[string]PricingGroup, error) {
+	ordered := make([]string, 0, len(names))
+	seen := make(map[string]struct{}, len(names))
+	for _, name := range names {
+		if name == "" || name == "auto" {
+			continue
+		}
+		if _, ok := seen[name]; ok {
+			continue
+		}
+		seen[name] = struct{}{}
+		ordered = append(ordered, name)
+	}
+	slices.Sort(ordered)
+	locked := make(map[string]PricingGroup, len(ordered))
+	for _, name := range ordered {
+		var group PricingGroup
+		result := lockForUpdate(tx).Where("name = ?", name).Limit(1).Find(&group)
+		if result.Error != nil {
+			return nil, result.Error
+		}
+		if result.RowsAffected > 0 {
+			locked[name] = group
+		}
+	}
+	return locked, nil
+}
+
+// lockUsersForUpdate 按 id 升序批量锁定用户行。
+// 全局锁序的第二层：必须在定价分组行锁之后、用户授权行写入之前调用。
+func lockUsersForUpdate(tx *gorm.DB, userIds []int) error {
+	if len(userIds) == 0 {
+		return nil
+	}
+	ordered := slices.Clone(userIds)
+	slices.Sort(ordered)
+	ordered = slices.Compact(ordered)
+	for batch := range slices.Chunk(ordered, 500) {
+		var users []User
+		if err := lockForUpdate(tx).Select("id").Where("id IN ?", batch).
+			Order("id ASC").Find(&users).Error; err != nil {
 			return err
 		}
 	}
@@ -1724,6 +1779,16 @@ func SaveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion 
 func saveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion int64, invalidateCaches bool, onCommitted ...func(PricingGroupGrantChange)) error {
 	change := PricingGroupGrantChange{UserID: userId}
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		rows = slices.Clone(rows)
+		groupNames := make([]string, 0, len(rows))
+		for _, row := range rows {
+			groupNames = append(groupNames, row.GroupName)
+		}
+		// 先锁所有被引用的定价分组，再锁用户；顺序与改名（先分组、后用户）一致。
+		lockedGroups, err := lockPricingGroupsForUpdate(tx, groupNames)
+		if err != nil {
+			return err
+		}
 		var user User
 		if err := lockForUpdate(tx).Select("id", "pricing_group_version", commonGroupCol).First(&user, userId).Error; err != nil {
 			return err
@@ -1731,7 +1796,6 @@ func saveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion 
 		if user.PricingGroupVersion != expectedVersion {
 			return ErrPricingGroupVersionConflict
 		}
-		rows = slices.Clone(rows)
 		if err := normalizePricingGroupDefaults(rows, user.Group); err != nil {
 			return err
 		}
@@ -1746,6 +1810,7 @@ func saveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion 
 		sort.Slice(ordered, func(i, j int) bool { return ordered[i].GroupName < ordered[j].GroupName })
 		for _, row := range ordered {
 			var group PricingGroup
+			var found bool
 			if row.GroupName == "auto" {
 				if row.Visible && !previous[row.GroupName].Visible && len(setting.GetAutoGroups()) == 0 {
 					return ErrPricingGroupAutoNotEnabled
@@ -1753,15 +1818,15 @@ func saveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion 
 				// auto 仅代表自动选组授权，没有独立的计费倍率。
 				continue
 			} else {
-				lookupErr := lockForUpdate(tx).Where("name = ?", row.GroupName).First(&group).Error
+				group, found = lockedGroups[row.GroupName]
 				// 分组已被删除或改名，而这一行是不可见的历史授权：允许原样保存。
 				// 这种行不参与路由也不参与计价，但拒绝的话该用户的整表保存会一直
 				// 失败，且管理员在 UI 上没有任何办法把它删掉。
-				if errors.Is(lookupErr, gorm.ErrRecordNotFound) && !row.Visible {
+				if !found && !row.Visible {
 					continue
 				}
-				if lookupErr != nil {
-					return lookupErr
+				if !found {
+					return gorm.ErrRecordNotFound
 				}
 				if row.Visible && !group.UserSelectable && !previous[row.GroupName].Visible {
 					return &PricingGroupNotSelectableError{GroupName: row.GroupName}

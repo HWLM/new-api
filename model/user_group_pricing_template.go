@@ -72,6 +72,22 @@ func ApplyPricingGrantsOnGroupChange(tx *gorm.DB, user *User, previousGroup stri
 	return legacyPricingGrantMaterializer(tx, user.Id, user.Group)
 }
 
+// lockPricingGroupsForUserGroupTemplate 预锁用户分组模板引用的定价分组。
+// 必须在锁定用户行之前调用，以满足 pricing_groups → users 的全局锁序，
+// 避免与「分组改名（先锁分组、后锁用户）」形成死锁。
+func lockPricingGroupsForUserGroupTemplate(tx *gorm.DB, userGroup string) error {
+	templates, err := loadUserGroupPricingTemplates(tx)
+	if err != nil {
+		return err
+	}
+	configured := templates[userGroup]
+	if len(configured) == 0 {
+		return nil
+	}
+	_, err = lockPricingGroupsForUpdate(tx, configured)
+	return err
+}
+
 // InitializeUserPricingGroupsFromTemplate initializes grants once. The caller
 // must have inserted or locked the user in the same transaction.
 func InitializeUserPricingGroupsFromTemplate(tx *gorm.DB, user *User) error {

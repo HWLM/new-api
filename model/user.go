@@ -728,12 +728,16 @@ func MarkUserAsAgent(userId int) (string, error) {
 		ExpiredTime:    -1,
 		RemainQuota:    0,
 		UnlimitedQuota: true,
-		Group:          user.Group,
 		IsAgentToken:   true,
-		// 代理令牌写的是用户的当前分组，不是「用户分组占位」。继承字段默认值 false 会让
-		// v4 把它当成旧占位令牌去按冻结的旧配置展开，用户实际已有 v4 授权时解析失败 403。
-		// 与 controller/token.go 的新建令牌口径保持一致。
-		FixedPricingGroups: pricing_group_setting.IsPricingGroupV2ReadEnabled(),
+	}
+	// v4 下 FixedPricingGroups=true 表示「令牌显式选了定价分组」，会拿令牌里的分组名
+	// 去撞用户的授权集。user.Group 是**用户分组名**，不是定价分组名：写进去会命中不到
+	// 授权，代理 apikey 直接 403。所以 v4 下留空分组，走「默认分组 + 全部授权」；
+	// 回滚态保持 HEAD 的用户分组占位语义。
+	if pricing_group_setting.IsPricingGroupV2ReadEnabled() {
+		token.FixedPricingGroups = true
+	} else {
+		token.Group = user.Group
 	}
 	if err := tx.Create(&token).Error; err != nil {
 		tx.Rollback()
@@ -1050,6 +1054,7 @@ func (user *User) Insert(inviterId int) error {
 		return err
 	}
 
+	InvalidatePricingGroupCaches()
 	user.finishInsert(inviterId)
 	return nil
 }
@@ -1182,6 +1187,11 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 	newUser := *user
 	current := User{}
+	if newUser.Group != "" && pricing_group_setting.IsPricingGroupV2ReadEnabled() {
+		if err := lockPricingGroupsForUserGroupTemplate(tx, newUser.Group); err != nil {
+			return err
+		}
+	}
 	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
 		return err
 	}
@@ -1305,6 +1315,11 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 
 	current := User{}
+	if newUser.Group != "" && pricing_group_setting.IsPricingGroupV2ReadEnabled() {
+		if err := lockPricingGroupsForUserGroupTemplate(tx, newUser.Group); err != nil {
+			return err
+		}
+	}
 	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
 		return err
 	}
@@ -1380,6 +1395,7 @@ func (user *User) Delete() error {
 	}); err != nil {
 		return err
 	}
+	InvalidatePricingGroupCaches()
 	if err := publishCommittedUserAuthVersion(user.Id, nextAuthVersion); err != nil {
 		return err
 	}
@@ -1414,6 +1430,7 @@ func (user *User) HardDelete() error {
 	if err != nil {
 		return err
 	}
+	InvalidatePricingGroupCaches()
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(fmt.Sprintf("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
 	}

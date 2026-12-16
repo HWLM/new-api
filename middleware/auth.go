@@ -483,12 +483,12 @@ func TokenAuth() func(c *gin.Context) {
 		// 处理，不接受 header 选组。
 		legacyPlaceholder := false
 		if !v4 || !token.FixedPricingGroups {
-			// 空分组令牌在 v4 下也要走占位解析：它的「占位分组」就是默认分组，
-			// 默认分组没有该模型渠道时要能退到其余已授权分组（见
-			// TestV4BlankTokenFallsBackFromDefaultGroupWithoutChannel）。
-			legacyPlaceholder = (v4 && len(tokenGroups) == 0) ||
-				TokenSupportsGroupOverride(tokenGroups, originalUserGroup) ||
-				(v4 && token.LegacyGroupCandidates != nil)
+			// 空分组令牌不是旧占位令牌：它由后面的「默认定价分组 + 全部已授权分组」
+			// 逻辑处理（见 TestV4BlankTokenFallsBackFromDefaultGroupWithoutChannel），
+			// 即使带有历史快照也不能进入 header 覆盖/旧配置展开分支。
+			legacyPlaceholder = len(tokenGroups) > 0 &&
+				(TokenSupportsGroupOverride(tokenGroups, originalUserGroup) ||
+					(v4 && token.LegacyGroupCandidates != nil))
 		}
 		overridden := false
 		overrideGroup := originalUserGroup

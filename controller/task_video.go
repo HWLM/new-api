@@ -189,8 +189,9 @@ func updateVideoSingleTask(ctx context.Context, adaptor channel.TaskAdaptor, cha
 									userGroup = group
 								}
 								// 读库失败时不能拿 0 或 1.0 继续算：0 会把预扣全退，1.0 会少扣。
-								// 放弃本次重算、保留预扣，等下一轮或人工处理。
-								ratio, _, _, ratioErr := service.EffectiveGroupRatioDetailE(task.UserId, userGroup, group)
+								// 视频任务在一次轮询里只重算一次，没有后续补算，所以原地带退避重试；
+								// 重试用尽仍失败才返回（保留预扣）。
+								ratio, ratioErr := service.ResolveTaskGroupRatio(ctx, task.TaskID, task.UserId, userGroup, group)
 								if ratioErr != nil {
 									return fmt.Errorf("视频任务 %s 倍率解析失败，跳过重算并保留预扣: %w", task.TaskID, ratioErr)
 								}

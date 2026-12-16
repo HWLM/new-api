@@ -25,6 +25,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
@@ -40,6 +41,11 @@ import (
 // channels/abilities/logs（审计异步写兜底）；还原全局 DB/类型/Redis/AutoGroups。
 func setupR001ControllerDB(t *testing.T) *gorm.DB {
 	t.Helper()
+
+	// 成本/停用告警文案走 i18n.T：没有初始化时 go-i18n 的 bundle 为 nil 会直接 panic。
+	// 同包其他测试文件各自调了 Init，但这只在本文件的测试恰好排在它们之后时才算数，
+	// 单独 -run 本文件就会炸。这里显式初始化，摆脱对执行顺序的依赖。
+	require.NoError(t, i18n.Init())
 
 	previousDB, previousLogDB := model.DB, model.LOG_DB
 	previousMainType, previousLogType := common.MainDatabaseType(), common.LogDatabaseType()

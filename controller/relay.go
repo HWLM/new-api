@@ -422,7 +422,22 @@ func setupTestRouteFallbackChannel(c *gin.Context, info *relaycommon.RelayInfo, 
 		logger.LogInfo(c, fmt.Sprintf("test route: original channel %d is no longer available, selecting another channel", channelID))
 		return nil, nil
 	}
-	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
+	groupRatioInfo, ratioErr := helper.HandleGroupRatio(c, info)
+	if ratioErr != nil {
+		if errors.Is(ratioErr, service.ErrPricingGroupsUnavailable) {
+			return nil, types.NewError(
+				ratioErr,
+				types.ErrorCodePricingGroupUnavailable,
+				types.ErrOptionWithStatusCode(http.StatusServiceUnavailable),
+			)
+		}
+		return nil, types.NewError(
+			ratioErr,
+			types.ErrorCodeModelPriceError,
+			types.ErrOptionWithStatusCode(http.StatusBadRequest),
+		)
+	}
+	info.PriceData.GroupRatioInfo = groupRatioInfo
 	if apiErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName); apiErr != nil {
 		return nil, apiErr
 	}
