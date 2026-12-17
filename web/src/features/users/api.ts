@@ -438,6 +438,8 @@ export async function getUserPricingGroups(id: number): Promise<
     allow_zero_ratio?: boolean
     /** 被后端过滤掉的分组数（既未授权给该用户、也不再开放新授权）。 */
     hidden_group_count?: number
+    /** 当前是否走定价分组 v4 读路径：普通管理员也能拿到，不依赖仅超管可读的 /api/option/。 */
+    pricing_group_v2_read?: boolean
   }
 > {
   const res = await api.get(`/api/user/${id}/pricing_groups`)

@@ -66,7 +66,6 @@ import {
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
-import { useSystemOptions } from '@/features/system-settings/hooks/use-system-options'
 import {
   ADMIN_PERMISSION_ACTIONS,
   ADMIN_PERMISSION_RESOURCES,
@@ -97,7 +96,7 @@ import {
 } from '../lib'
 import type { User } from '../types'
 import { GroupRateLimitsEditor } from './group-rate-limits-editor'
-import { UserPricingGroupsEditor } from './user-pricing-groups-editor'
+import { UserPricingGroupsSection } from './user-pricing-groups-section'
 import { UserQuotaDialog } from './user-quota-dialog'
 import { useUsers } from './users-provider'
 
@@ -116,12 +115,6 @@ export function UsersMutateDrawer({
   const isUpdate = !!currentRow
   const { triggerRefresh } = useUsers()
   const currentUser = useAuthStore((s) => s.auth.user)
-  const { data: systemOptions } = useSystemOptions()
-  // 可见定价分组是 v4 的概念：旧读路径下这些授权不参与路由与计费，
-  // 编辑器整块不渲染，避免管理员在这里配了却看不出「暂时不生效」。
-  const v4ReadEnabled =
-    systemOptions?.data?.find((item) => item.key === 'PricingGroupV2Read')
-      ?.value === 'true'
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
   // 定价分组编辑器有独立的保存按钮：抽屉保存 / 关闭不会带上它的草稿，需要提醒。
@@ -850,28 +843,16 @@ export function UsersMutateDrawer({
 
               {/* Visible pricing groups (v4) */}
               {isUpdate &&
-                v4ReadEnabled &&
                 hasPermission(
                   currentUser,
                   ADMIN_PERMISSION_RESOURCES.PRICING_GROUP,
                   ADMIN_PERMISSION_ACTIONS.PRICING_GROUP_AUTHORIZE
                 ) && (
-                  <SideDrawerSection>
-                    <h3 className='text-sm font-medium'>
-                      {t('Visible pricing groups')}
-                    </h3>
-                    <p className='text-muted-foreground text-xs'>
-                      {t(
-                        'Only the checked groups are visible and usable for this user. The ratio shown here is the same one used for billing.'
-                      )}
-                    </p>
-                    <UserPricingGroupsEditor
-                      key={currentRow.id}
-                      userId={currentRow.id}
-                      userGroup={currentRow.group}
-                      onDirtyChange={setPricingGroupsDirty}
-                    />
-                  </SideDrawerSection>
+                  <UserPricingGroupsSection
+                    userId={currentRow.id}
+                    userGroup={currentRow.group}
+                    onDirtyChange={setPricingGroupsDirty}
+                  />
                 )}
 
               {canEditAdminPermissions &&

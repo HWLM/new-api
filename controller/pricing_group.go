@@ -488,6 +488,9 @@ func GetUserPricingGroupsAdmin(c *gin.Context) {
 		"message": "",
 		"data":    result,
 		"version": version,
+		// 读路径开关原本只能从仅超管可读的 /api/option/ 获取；这里把只读状态
+		// 随授权接口一起下发，普通管理员据此决定是否展示授权编辑器。
+		"pricing_group_v2_read": pricing_group_setting.IsPricingGroupV2ReadEnabled(),
 		// 编辑器据此在前端拦住「生效倍率为 0」，否则后端会按分组逐行报错，
 		// 整张表（含其它行的正常修改）一起失败。
 		"allow_zero_ratio": pricing_group_setting.IsAllowZeroRatioEnabled(),
