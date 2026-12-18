@@ -132,6 +132,10 @@ const (
 	// ContextKeyEnforceMaxTokensStopped marks that the enforce-max-tokens truncation
 	// emitted its terminal events; the stream scanner should stop reading upstream.
 	ContextKeyEnforceMaxTokensStopped ContextKey = "enforce_max_tokens_stopped"
+	// ContextKeyPureClaudeStopSequenceStopped marks that local stop_sequences
+	// enforcement emitted the terminal events; the stream scanner should stop
+	// reading upstream.
+	ContextKeyPureClaudeStopSequenceStopped ContextKey = "pure_claude_stop_sequence_stopped"
 
 	// ContextKeyPureClaudeJSONSchema stores the JSON Schema (map[string]any) extracted
 	// from the caller's output_config.format when the pure_claude structured-output

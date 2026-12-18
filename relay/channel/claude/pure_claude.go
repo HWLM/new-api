@@ -37,6 +37,7 @@ func ApplyPureClaudeTransforms(request *dto.ClaudeRequest) {
 	}
 	applyPureClaudeMaxTokens(request)
 	applyPureClaudeThinking(request)
+	applyPureClaudeToolChoice(request)
 	applyPureClaudeDocuments(request)
 }
 
@@ -107,6 +108,40 @@ func pureClaudeEffortForBudget(budget int) string {
 		return "high"
 	default:
 		return "xhigh"
+	}
+}
+
+// applyPureClaudeToolChoice rewrites the two forced tool_choice modes the
+// Kiro-backed upstream rejects ("tool" and "any") into "auto" plus a system
+// instruction that asks for the same call. "auto", "none" and absent choices
+// pass through untouched.
+func applyPureClaudeToolChoice(request *dto.ClaudeRequest) {
+	if request == nil || request.ToolChoice == nil {
+		return
+	}
+	choice, ok := request.ToolChoice.(map[string]any)
+	if !ok {
+		return
+	}
+	kind, _ := choice["type"].(string)
+	if kind != "tool" && kind != "any" {
+		return
+	}
+	auto := map[string]any{"type": "auto"}
+	if disableParallel, exists := choice["disable_parallel_tool_use"]; exists {
+		auto["disable_parallel_tool_use"] = disableParallel
+	}
+	request.ToolChoice = auto
+	if kind == "tool" {
+		name, _ := choice["name"].(string)
+		if name != "" {
+			appendPureClaudeSystemText(request, "You must respond by calling the tool \""+name+"\". Do not answer with plain text.")
+			return
+		}
+		kind = "any"
+	}
+	if kind == "any" {
+		appendPureClaudeSystemText(request, "You must respond by calling one of the available tools. Do not answer with plain text.")
 	}
 }
 

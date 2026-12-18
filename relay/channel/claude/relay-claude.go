@@ -119,6 +119,12 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 		maybeMarkClaudeRefusal(c, *claudeResponse.Delta.StopReason, streamHasContent, claudeResponse.Usage)
 	}
+	if info.RelayFormat == types.RelayFormatClaude && pureClaudeStopSequenceStreamStep(c, info, claudeInfo, &claudeResponse) {
+		// Local stop_sequences enforcement either consumed the text delta or
+		// emitted its terminal events (and marked the context so the stream
+		// scanner stops reading upstream).
+		return nil
+	}
 	if info.RelayFormat == types.RelayFormatClaude && enforceStreamStep(c, info, claudeInfo, &claudeResponse) {
 		// Truncation emitted its terminal events (and marked the context so the
 		// stream scanner stops reading upstream). Skip normal forwarding.
@@ -244,9 +250,10 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		err = HandleStreamResponseData(c, info, claudeInfo, data)
 		if err != nil {
 			sr.Stop(err)
-		} else if common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped) {
-			// enforce-max-tokens truncated the output and emitted the terminal
-			// events; stop reading the upstream body normally (no error).
+		} else if common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped) ||
+			common.GetContextKeyBool(c, constant.ContextKeyPureClaudeStopSequenceStopped) {
+			// Truncation emitted its terminal events; stop reading the upstream
+			// body normally (no error).
 			sr.Stop(nil)
 		}
 	})
@@ -286,9 +293,13 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	// into billing. Structured output disables truncation: a truncated JSON would be
 	// invalid, so when the schema fallback triggered we skip truncation entirely.
 	_, schemaTriggered := pureClaudeJSONSchemaFromContext(c)
+	stopTriggered := false
 	truncated := false
 	if !schemaTriggered {
-		truncated = enforceNonStream(c, info, &claudeResponse)
+		stopTriggered = applyPureClaudeStopSequencesNonStream(c, info, &claudeResponse)
+		if !stopTriggered {
+			truncated = enforceNonStream(c, info, &claudeResponse)
+		}
 	}
 	// pure_claude structured-output fallback: validate and reshape.
 	schemaRewritten, schemaErr := pureClaudeEnforceJSONSchemaNonStream(c, &claudeResponse)
@@ -319,7 +330,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			return types.NewError(err, types.ErrorCodeBadResponseBody)
 		}
 	case types.RelayFormatClaude:
-		if truncated || schemaRewritten {
+		if truncated || stopTriggered || schemaRewritten {
 			responseData, err = common.Marshal(&claudeResponse)
 			if err != nil {
 				return types.NewError(err, types.ErrorCodeBadResponseBody)

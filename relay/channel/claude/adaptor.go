@@ -7,6 +7,8 @@ import (
 	"net/http"
 	"net/url"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/relay/channel"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
@@ -33,8 +35,18 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 		if apiErr := checkPureClaudeSignatureGuard(c, info, request); apiErr != nil {
 			return nil, apiErr
 		}
+		// A caller asking for a tiny max_tokens on a channel that enforces it gets
+		// no extended thinking: Kiro would otherwise spend the upstream budget on
+		// thinking (and the pure transform would raise max_tokens to its floor).
+		if info.ChannelSetting.EnforceMaxTokens {
+			if callerMaxTokens := common.GetContextKeyInt(c, constant.ContextKeyCallerMaxTokens); callerMaxTokens > 0 &&
+				callerMaxTokens <= info.ChannelSetting.GetEnforceMaxTokensThreshold() {
+				request.Thinking = nil
+			}
+		}
 		ApplyPureClaudeTransforms(request)
 		applyPureClaudeJSONSchema(c, request)
+		storePureClaudeStopSequences(c, request)
 	}
 	// Runs after the structured-output fallback so the identity instruction is
 	// always the last system block.
