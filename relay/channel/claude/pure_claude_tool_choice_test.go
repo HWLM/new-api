@@ -58,7 +58,7 @@ func TestApplyPureClaudeToolChoiceRewritesForcedChoices(t *testing.T) {
 	})
 }
 
-func TestConvertClaudeRequestStripsThinkingForTinyEnforcedMaxTokens(t *testing.T) {
+func TestConvertClaudeRequestDisablesThinkingForTinyEnforcedMaxTokens(t *testing.T) {
 	newContext := func(callerMaxTokens int) *gin.Context {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -72,7 +72,7 @@ func TestConvertClaudeRequestStripsThinkingForTinyEnforcedMaxTokens(t *testing.T
 	}
 	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: settings}}
 
-	t.Run("within threshold drops thinking", func(t *testing.T) {
+	t.Run("within threshold sends disabled thinking", func(t *testing.T) {
 		c := newContext(16)
 		request := &dto.ClaudeRequest{
 			MaxTokens: uintPtr(16),
@@ -83,9 +83,39 @@ func TestConvertClaudeRequestStripsThinkingForTinyEnforcedMaxTokens(t *testing.T
 		_, err := (&Adaptor{}).ConvertClaudeRequest(c, info, request)
 
 		require.NoError(t, err)
-		assert.Nil(t, request.Thinking)
+		require.NotNil(t, request.Thinking)
+		assert.Equal(t, "disabled", request.Thinking.Type)
 		require.NotNil(t, request.MaxTokens)
 		assert.Equal(t, uint(16), *request.MaxTokens)
+	})
+
+	t.Run("within threshold adds disabled when caller sent no thinking", func(t *testing.T) {
+		c := newContext(16)
+		request := &dto.ClaudeRequest{
+			MaxTokens: uintPtr(16),
+			Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+		}
+
+		_, err := (&Adaptor{}).ConvertClaudeRequest(c, info, request)
+
+		require.NoError(t, err)
+		require.NotNil(t, request.Thinking)
+		assert.Equal(t, "disabled", request.Thinking.Type)
+	})
+
+	t.Run("within threshold keeps explicit disabled", func(t *testing.T) {
+		c := newContext(16)
+		request := &dto.ClaudeRequest{
+			MaxTokens: uintPtr(16),
+			Thinking:  &dto.Thinking{Type: "disabled"},
+			Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+		}
+
+		_, err := (&Adaptor{}).ConvertClaudeRequest(c, info, request)
+
+		require.NoError(t, err)
+		require.NotNil(t, request.Thinking)
+		assert.Equal(t, "disabled", request.Thinking.Type)
 	})
 
 	t.Run("above threshold keeps thinking and floor", func(t *testing.T) {

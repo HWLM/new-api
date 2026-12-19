@@ -38,10 +38,13 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 		// A caller asking for a tiny max_tokens on a channel that enforces it gets
 		// no extended thinking: Kiro would otherwise spend the upstream budget on
 		// thinking (and the pure transform would raise max_tokens to its floor).
+		// Send an explicit "disabled" rather than omitting the field: upstream
+		// proxies treat an absent switch as "use the model default", which for
+		// Kiro-backed models means thinking stays on.
 		if info.ChannelSetting.EnforceMaxTokens {
 			if callerMaxTokens := common.GetContextKeyInt(c, constant.ContextKeyCallerMaxTokens); callerMaxTokens > 0 &&
 				callerMaxTokens <= info.ChannelSetting.GetEnforceMaxTokensThreshold() {
-				request.Thinking = nil
+				request.Thinking = &dto.Thinking{Type: "disabled"}
 			}
 		}
 		ApplyPureClaudeTransforms(request)
