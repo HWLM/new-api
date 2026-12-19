@@ -22,6 +22,11 @@ type ChannelSettings struct {
 	// to adaptive + output_config.effort, and PDF document blocks flattened to
 	// text. Off by default; when off the request is forwarded untouched.
 	PureClaude bool `json:"pure_claude,omitempty"`
+	// PureClaudeKiroCompat enables the Kiro compatibility extras under PureClaude:
+	// forced tool_choice rewrite, local stop_sequences enforcement and
+	// thinking-preserving max_tokens truncation. Only effective when PureClaude is
+	// also on. Off by default.
+	PureClaudeKiroCompat bool `json:"pure_claude_kiro_compat,omitempty"`
 	// IdentityOverride appends an instruction telling the model to answer
 	// identity questions as Claude made by Anthropic, hiding the upstream
 	// proxy's own product identity. Only effective when PureClaude is also on.

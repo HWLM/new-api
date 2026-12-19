@@ -4769,6 +4769,8 @@
     "Routing Reliability": "路由可靠性",
     "Routing Strategy": "路由策略",
   "Pure Claude handling": "純血 Claude 處理",
+  "Kiro compatibility": "Kiro 相容",
+  "Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling": "相容 Kiro 的 tool_choice、stop_sequences 與 max_tokens 截斷（需開啟純血 Claude 處理）",
   "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "轉發到該渠道前執行 Kiro 相容處理（max_tokens 下限、adaptive 思考、PDF 文件轉文字）",
   "Enforce max tokens": "強制截斷",
   "When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client": "該渠道的上游不遵守請求的 max_tokens 時，由 new-api 按呼叫方要求的 max_tokens 截斷輸出後再回傳給用戶端",

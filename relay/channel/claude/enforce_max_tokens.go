@@ -102,14 +102,15 @@ func enforceStreamStep(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *
 
 	switch claudeResponse.Type {
 	case "content_block_start":
-		// Only text blocks may be truncated. Thinking blocks are left untouched (a
-		// thinking block carries a signature that must not be rewritten). A tool
-		// block aborts truncation for the whole stream: a truncated tool call
-		// would be broken.
-		if claudeResponse.ContentBlock != nil &&
-			claudeResponse.ContentBlock.Type != dto.ContentTypeText &&
-			claudeResponse.ContentBlock.Type != "thinking" {
-			tracker.disabled = true
+		// Only text blocks may be truncated. With the Kiro compatibility switch
+		// thinking blocks are left untouched (a thinking block carries a signature
+		// that must not be rewritten). A tool block aborts truncation for the whole
+		// stream: a truncated tool call would be broken.
+		if claudeResponse.ContentBlock != nil {
+			blockType := claudeResponse.ContentBlock.Type
+			if blockType != dto.ContentTypeText && !(pureClaudeKiroCompat(info) && blockType == "thinking") {
+				tracker.disabled = true
+			}
 		}
 		return false
 
@@ -117,14 +118,20 @@ func enforceStreamStep(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *
 		if claudeResponse.Delta == nil {
 			return false
 		}
-		switch claudeResponse.Delta.Type {
-		case "thinking_delta", "signature_delta":
-			// Thinking/signature deltas are not visible output; keep them and
-			// let a later text block be truncated.
-			return false
-		case "text_delta":
-		default:
-			// input_json_delta / anything non-text non-thinking: abort truncation.
+		if pureClaudeKiroCompat(info) {
+			switch claudeResponse.Delta.Type {
+			case "thinking_delta", "signature_delta":
+				// Thinking/signature deltas are not visible output; keep them and
+				// let a later text block be truncated.
+				return false
+			case "text_delta":
+			default:
+				// input_json_delta / anything non-text non-thinking: abort truncation.
+				tracker.disabled = true
+				return false
+			}
+		} else if claudeResponse.Delta.Type != "text_delta" {
+			// thinking_delta / input_json_delta / anything non-text: abort truncation.
 			tracker.disabled = true
 			return false
 		}
@@ -212,10 +219,11 @@ func enforceStreamStepOpenAI(c *gin.Context, info *relaycommon.RelayInfo, claude
 
 	switch claudeResponse.Type {
 	case "content_block_start":
-		if claudeResponse.ContentBlock != nil &&
-			claudeResponse.ContentBlock.Type != dto.ContentTypeText &&
-			claudeResponse.ContentBlock.Type != "thinking" {
-			tracker.disabled = true
+		if claudeResponse.ContentBlock != nil {
+			blockType := claudeResponse.ContentBlock.Type
+			if blockType != dto.ContentTypeText && !(pureClaudeKiroCompat(info) && blockType == "thinking") {
+				tracker.disabled = true
+			}
 		}
 		return false
 
@@ -223,11 +231,16 @@ func enforceStreamStepOpenAI(c *gin.Context, info *relaycommon.RelayInfo, claude
 		if claudeResponse.Delta == nil {
 			return false
 		}
-		switch claudeResponse.Delta.Type {
-		case "thinking_delta", "signature_delta":
-			return false
-		case "text_delta":
-		default:
+		if pureClaudeKiroCompat(info) {
+			switch claudeResponse.Delta.Type {
+			case "thinking_delta", "signature_delta":
+				return false
+			case "text_delta":
+			default:
+				tracker.disabled = true
+				return false
+			}
+		} else if claudeResponse.Delta.Type != "text_delta" {
 			tracker.disabled = true
 			return false
 		}
@@ -278,10 +291,11 @@ func enforceStreamStepOpenAI(c *gin.Context, info *relaycommon.RelayInfo, claude
 }
 
 // enforceNonStream truncates a full (non-streaming) Claude response in place when
-// only text and thinking blocks are present and the estimated text exceeds the
-// target. Thinking blocks are preserved untouched (their signatures must not be
-// rewritten); tool_use and other blocks skip truncation entirely. It returns true
-// when the response was rewritten (stop_reason and usage updated).
+// the estimated output exceeds the target. Without the Kiro compatibility switch
+// only text blocks are allowed; with it thinking blocks are preserved untouched
+// (their signatures must not be rewritten) and only text is truncated. tool_use
+// and other blocks skip truncation entirely. It returns true when the response
+// was rewritten (stop_reason and usage updated).
 func enforceNonStream(c *gin.Context, info *relaycommon.RelayInfo, claudeResponse *dto.ClaudeResponse) bool {
 	if claudeResponse == nil {
 		return false
@@ -291,40 +305,47 @@ func enforceNonStream(c *gin.Context, info *relaycommon.RelayInfo, claudeRespons
 		return false
 	}
 	model := info.GetUpstreamModelName()
+	kiroCompat := pureClaudeKiroCompat(info)
 	var total string
 	hasText := false
 	for _, block := range claudeResponse.Content {
-		switch block.Type {
-		case dto.ContentTypeText:
+		if block.Type == dto.ContentTypeText {
 			hasText = true
 			if block.Text != nil {
 				total += *block.Text
 			}
-		case "thinking":
-			// Preserved as-is.
-		default:
-			// Any tool_use / other block: do not truncate (would break tool calls).
-			return false
+			continue
 		}
+		if kiroCompat && block.Type == "thinking" {
+			// Preserved as-is.
+			continue
+		}
+		// Any thinking (without kiroCompat) / tool_use / other block: do not
+		// truncate (would break tool calls or thinking signatures).
+		return false
 	}
 	if !hasText || service.EstimateTokenByModel(model, total) <= target {
 		return false
 	}
 	truncated := truncateTextToTokens(total, target, model)
-	content := make([]dto.ClaudeMediaMessage, 0, len(claudeResponse.Content))
-	textWritten := false
-	for _, block := range claudeResponse.Content {
-		if block.Type == dto.ContentTypeText {
-			if textWritten {
-				continue
+	if kiroCompat {
+		content := make([]dto.ClaudeMediaMessage, 0, len(claudeResponse.Content))
+		textWritten := false
+		for _, block := range claudeResponse.Content {
+			if block.Type == dto.ContentTypeText {
+				if textWritten {
+					continue
+				}
+				text := truncated
+				block.Text = &text
+				textWritten = true
 			}
-			text := truncated
-			block.Text = &text
-			textWritten = true
+			content = append(content, block)
 		}
-		content = append(content, block)
+		claudeResponse.Content = content
+	} else {
+		claudeResponse.Content = []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &truncated}}
 	}
-	claudeResponse.Content = content
 	claudeResponse.StopReason = "max_tokens"
 	if claudeResponse.Usage != nil {
 		claudeResponse.Usage.OutputTokens = service.EstimateTokenByModel(model, truncated)

@@ -299,6 +299,7 @@ const SENSITIVE_FORM_FIELDS = [
   'http2_connection_shards',
   'pass_through_body_enabled',
   'pure_claude',
+  'pure_claude_kiro_compat',
   'identity_override',
   'signature_guard',
   'enforce_max_tokens',
@@ -357,6 +358,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.thinking_to_content ||
     values.pass_through_body_enabled ||
     values.pure_claude ||
+    values.pure_claude_kiro_compat ||
     values.identity_override ||
     (values.signature_guard && values.signature_guard !== 'off') ||
     values.enforce_max_tokens ||
@@ -782,6 +784,7 @@ export function ChannelMutateDrawer({
   const currentThinkingToContent = form.watch('thinking_to_content')
   const currentPassThroughBodyEnabled = form.watch('pass_through_body_enabled')
   const currentPureClaude = form.watch('pure_claude')
+  const currentPureClaudeKiroCompat = form.watch('pure_claude_kiro_compat')
   const currentIdentityOverride = form.watch('identity_override')
   const currentSignatureGuard = form.watch('signature_guard')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
@@ -1072,6 +1075,7 @@ export function ChannelMutateDrawer({
     currentThinkingToContent ||
     currentPassThroughBodyEnabled ||
     currentPureClaude ||
+    currentPureClaudeKiroCompat ||
     currentIdentityOverride ||
     (currentSignatureGuard && currentSignatureGuard !== 'off') ||
     currentDisableTaskPollingSleep ||
@@ -3967,6 +3971,32 @@ export function ChannelMutateDrawer({
                                     <Switch
                                       checked={field.value === true}
                                       onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='pure_claude_kiro_compat'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t('Kiro compatibility')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                      disabled={!currentPureClaude}
                                     />
                                   </FormControl>
                                 </FormItem>

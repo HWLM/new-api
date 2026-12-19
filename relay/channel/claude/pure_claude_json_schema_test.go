@@ -102,7 +102,7 @@ func TestApplyPureClaudeJSONSchemaInjectsTool(t *testing.T) {
 	}
 	originalCfg := string(req.OutputConfig)
 
-	require.True(t, applyPureClaudeJSONSchema(c, req))
+	require.True(t, applyPureClaudeJSONSchema(c, req, true))
 
 	// Tool path: one system instruction added, output_config preserved.
 	assert.Equal(t, originalCfg, string(req.OutputConfig))
@@ -121,6 +121,22 @@ func TestApplyPureClaudeJSONSchemaInjectsTool(t *testing.T) {
 	assert.Equal(t, map[string]any{"type": "auto"}, req.ToolChoice)
 }
 
+func TestApplyPureClaudeJSONSchemaKiroCompatOffForcesInjectedTool(t *testing.T) {
+	c, _ := testSchemaContext()
+	req := &dto.ClaudeRequest{
+		Model:        "claude-test",
+		OutputConfig: testOutputConfig(testJSONSchema()),
+	}
+
+	require.True(t, applyPureClaudeJSONSchema(c, req, false))
+
+	// Without the Kiro compatibility switch the injected tool is forced, as before
+	// the compatibility extras were introduced.
+	assert.Nil(t, req.System)
+	require.Len(t, req.GetTools(), 1)
+	assert.Equal(t, map[string]any{"type": "tool", "name": pureClaudeJSONSchemaToolName}, req.ToolChoice)
+}
+
 func TestApplyPureClaudeJSONSchemaFallsBackToPromptWithTools(t *testing.T) {
 	c, _ := testSchemaContext()
 	req := &dto.ClaudeRequest{
@@ -130,7 +146,7 @@ func TestApplyPureClaudeJSONSchemaFallsBackToPromptWithTools(t *testing.T) {
 	}
 	req.AddTool(dto.Tool{Name: "existing_tool", InputSchema: map[string]any{"type": "object"}})
 
-	require.True(t, applyPureClaudeJSONSchema(c, req))
+	require.True(t, applyPureClaudeJSONSchema(c, req, false))
 
 	// Fallback: no forced tool_choice, no injected tool; system gets the instruction.
 	assert.Nil(t, req.ToolChoice)
@@ -149,7 +165,7 @@ func TestApplyPureClaudeJSONSchemaNotTriggered(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	req := &dto.ClaudeRequest{Model: "claude-test"}
-	assert.False(t, applyPureClaudeJSONSchema(c, req))
+	assert.False(t, applyPureClaudeJSONSchema(c, req, false))
 	assert.Nil(t, req.System)
 	_, ok := pureClaudeJSONSchemaFromContext(c)
 	assert.False(t, ok)

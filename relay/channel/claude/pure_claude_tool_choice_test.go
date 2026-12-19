@@ -21,7 +21,7 @@ func TestApplyPureClaudeToolChoiceRewritesForcedChoices(t *testing.T) {
 			ToolChoice: map[string]any{"type": "tool", "name": "get_weather"},
 		}
 
-		ApplyPureClaudeTransforms(request)
+		ApplyPureClaudeTransforms(request, true)
 
 		assert.Equal(t, map[string]any{"type": "auto"}, request.ToolChoice)
 		blocks := request.ParseSystem()
@@ -35,7 +35,7 @@ func TestApplyPureClaudeToolChoiceRewritesForcedChoices(t *testing.T) {
 			ToolChoice: map[string]any{"type": "any", "disable_parallel_tool_use": true},
 		}
 
-		ApplyPureClaudeTransforms(request)
+		ApplyPureClaudeTransforms(request, true)
 
 		assert.Equal(t, map[string]any{"type": "auto", "disable_parallel_tool_use": true}, request.ToolChoice)
 		blocks := request.ParseSystem()
@@ -50,7 +50,21 @@ func TestApplyPureClaudeToolChoiceRewritesForcedChoices(t *testing.T) {
 		} {
 			request := &dto.ClaudeRequest{ToolChoice: choice}
 
-			ApplyPureClaudeTransforms(request)
+			ApplyPureClaudeTransforms(request, true)
+
+			assert.Equal(t, choice, request.ToolChoice)
+			assert.Nil(t, request.System)
+		}
+	})
+
+	t.Run("kiro compat off leaves forced choices untouched", func(t *testing.T) {
+		for _, choice := range []map[string]any{
+			{"type": "tool", "name": "get_weather"},
+			{"type": "any"},
+		} {
+			request := &dto.ClaudeRequest{ToolChoice: choice}
+
+			ApplyPureClaudeTransforms(request, false)
 
 			assert.Equal(t, choice, request.ToolChoice)
 			assert.Nil(t, request.System)
@@ -67,6 +81,7 @@ func TestConvertClaudeRequestDisablesThinkingForTinyEnforcedMaxTokens(t *testing
 	}
 	settings := dto.ChannelSettings{
 		PureClaude:                true,
+		PureClaudeKiroCompat:      true,
 		EnforceMaxTokens:          true,
 		EnforceMaxTokensThreshold: 64,
 	}
@@ -132,4 +147,80 @@ func TestConvertClaudeRequestDisablesThinkingForTinyEnforcedMaxTokens(t *testing
 		require.NotNil(t, request.Thinking)
 		assert.Equal(t, "adaptive", request.Thinking.Type)
 	})
+}
+
+func TestConvertClaudeRequestKiroCompatOffSkipsTinyMaxTokensThinkingSuppression(t *testing.T) {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	common.SetContextKey(c, constant.ContextKeyCallerMaxTokens, 16)
+	info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: dto.ChannelSettings{
+		PureClaude:                true,
+		EnforceMaxTokens:          true,
+		EnforceMaxTokensThreshold: 64,
+	}}}
+	request := &dto.ClaudeRequest{
+		MaxTokens: uintPtr(16),
+		Thinking:  &dto.Thinking{Type: "enabled", BudgetTokens: intPtr(2000)},
+		Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+	}
+
+	_, err := (&Adaptor{}).ConvertClaudeRequest(c, info, request)
+
+	require.NoError(t, err)
+	require.NotNil(t, request.Thinking)
+	assert.Equal(t, "adaptive", request.Thinking.Type)
+	require.NotNil(t, request.MaxTokens)
+	assert.Equal(t, uint(pureClaudeMinMaxTokens), *request.MaxTokens)
+}
+
+func TestConvertClaudeRequestKiroCompatSwitchGatesExtras(t *testing.T) {
+	cases := []struct {
+		name        string
+		kiroCompat  bool
+		wantChoice  map[string]any
+		wantStopped bool
+	}{
+		{
+			name:        "compat on rewrites forced tool_choice and stores stop sequences",
+			kiroCompat:  true,
+			wantChoice:  map[string]any{"type": "auto"},
+			wantStopped: true,
+		},
+		{
+			name:        "compat off leaves forced tool_choice and stop sequences alone",
+			kiroCompat:  false,
+			wantChoice:  map[string]any{"type": "tool", "name": "get_weather"},
+			wantStopped: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			common.SetContextKey(c, constant.ContextKeyCallerMaxTokens, 128)
+			info := &relaycommon.RelayInfo{ChannelMeta: &relaycommon.ChannelMeta{ChannelSetting: dto.ChannelSettings{
+				PureClaude:           true,
+				PureClaudeKiroCompat: tc.kiroCompat,
+			}}}
+			request := &dto.ClaudeRequest{
+				MaxTokens:     uintPtr(128),
+				ToolChoice:    map[string]any{"type": "tool", "name": "get_weather"},
+				StopSequences: []string{"STOP"},
+				Messages:      []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+			}
+
+			_, err := (&Adaptor{}).ConvertClaudeRequest(c, info, request)
+
+			require.NoError(t, err)
+			assert.Equal(t, tc.wantChoice, request.ToolChoice)
+			assert.Equal(t, tc.wantStopped, len(pureClaudeStopSequences(c)) > 0)
+			if tc.kiroCompat {
+				blocks := request.ParseSystem()
+				require.Len(t, blocks, 1)
+				assert.Contains(t, blocks[0].GetText(), `"get_weather"`)
+			} else {
+				assert.Nil(t, request.System)
+			}
+		})
+	}
 }

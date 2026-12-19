@@ -35,21 +35,24 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 		if apiErr := checkPureClaudeSignatureGuard(c, info, request); apiErr != nil {
 			return nil, apiErr
 		}
+		kiroCompat := info.ChannelSetting.PureClaudeKiroCompat
 		// A caller asking for a tiny max_tokens on a channel that enforces it gets
 		// no extended thinking: Kiro would otherwise spend the upstream budget on
 		// thinking (and the pure transform would raise max_tokens to its floor).
 		// Send an explicit "disabled" rather than omitting the field: upstream
 		// proxies treat an absent switch as "use the model default", which for
 		// Kiro-backed models means thinking stays on.
-		if info.ChannelSetting.EnforceMaxTokens {
+		if kiroCompat && info.ChannelSetting.EnforceMaxTokens {
 			if callerMaxTokens := common.GetContextKeyInt(c, constant.ContextKeyCallerMaxTokens); callerMaxTokens > 0 &&
 				callerMaxTokens <= info.ChannelSetting.GetEnforceMaxTokensThreshold() {
 				request.Thinking = &dto.Thinking{Type: "disabled"}
 			}
 		}
-		ApplyPureClaudeTransforms(request)
-		applyPureClaudeJSONSchema(c, request)
-		storePureClaudeStopSequences(c, request)
+		ApplyPureClaudeTransforms(request, kiroCompat)
+		applyPureClaudeJSONSchema(c, request, kiroCompat)
+		if kiroCompat {
+			storePureClaudeStopSequences(c, request)
+		}
 	}
 	// Runs after the structured-output fallback so the identity instruction is
 	// always the last system block.

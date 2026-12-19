@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/ledongthuc/pdf"
@@ -28,16 +29,29 @@ const (
 	pureClaudeDocumentTextLimit = 200000
 )
 
+// pureClaudeKiroCompat reports whether the Kiro compatibility extras are enabled
+// for this channel: PureClaude handling on and its Kiro compatibility switch on.
+func pureClaudeKiroCompat(info *relaycommon.RelayInfo) bool {
+	if info == nil || info.ChannelMeta == nil {
+		return false
+	}
+	return info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat
+}
+
 // ApplyPureClaudeTransforms rewrites an Anthropic-native request into the shape
 // the Kiro-backed upstream actually accepts. It only ever touches the request;
 // responses, including thinking signatures, are passed through untouched.
-func ApplyPureClaudeTransforms(request *dto.ClaudeRequest) {
+// kiroCompat enables the extras gated by pure_claude_kiro_compat (forced
+// tool_choice rewrite).
+func ApplyPureClaudeTransforms(request *dto.ClaudeRequest, kiroCompat bool) {
 	if request == nil {
 		return
 	}
 	applyPureClaudeMaxTokens(request)
 	applyPureClaudeThinking(request)
-	applyPureClaudeToolChoice(request)
+	if kiroCompat {
+		applyPureClaudeToolChoice(request)
+	}
 	applyPureClaudeDocuments(request)
 }
 

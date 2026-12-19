@@ -69,7 +69,7 @@ func TestApplyPureClaudeMaxTokensFloor(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := &dto.ClaudeRequest{MaxTokens: tc.maxTokens, MaxTokensToSample: tc.maxToSample, Thinking: tc.thinking}
 
-			ApplyPureClaudeTransforms(request)
+			ApplyPureClaudeTransforms(request, false)
 
 			if tc.wantMaxTokens == nil {
 				assert.Nil(t, request.MaxTokens)
@@ -93,7 +93,7 @@ func TestApplyPureClaudeTransformsPassesThroughMaxTokensWithoutThinking(t *testi
 		Messages:  []dto.ClaudeMessage{{Role: "user", Content: "请写一首完整的七言绝句。"}},
 	}
 
-	ApplyPureClaudeTransforms(request)
+	ApplyPureClaudeTransforms(request, false)
 
 	serialized, err := common.Marshal(request)
 	require.NoError(t, err)
@@ -123,7 +123,7 @@ func TestApplyPureClaudeThinkingMapping(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			request := &dto.ClaudeRequest{Thinking: tc.thinking}
 
-			ApplyPureClaudeTransforms(request)
+			ApplyPureClaudeTransforms(request, false)
 
 			require.NotNil(t, request.Thinking)
 			assert.Equal(t, tc.wantType, request.Thinking.Type)
@@ -144,7 +144,7 @@ func TestApplyPureClaudeThinkingKeepsCallerOutputConfig(t *testing.T) {
 		OutputConfig: []byte(`{"effort":"low","format":{"type":"json"}}`),
 	}
 
-	ApplyPureClaudeTransforms(request)
+	ApplyPureClaudeTransforms(request, false)
 
 	assert.JSONEq(t, `{"effort":"low","format":{"type":"json"}}`, string(request.OutputConfig))
 }
@@ -158,7 +158,7 @@ func TestApplyPureClaudeDocumentBecomesText(t *testing.T) {
 		},
 	}}}
 
-	ApplyPureClaudeTransforms(request)
+	ApplyPureClaudeTransforms(request, false)
 
 	blocks, ok := request.Messages[0].Content.([]any)
 	require.True(t, ok)
@@ -207,7 +207,7 @@ func TestApplyPureClaudeKeepsUnreadableDocument(t *testing.T) {
 				Content: []any{tc.block},
 			}}}
 
-			ApplyPureClaudeTransforms(request)
+			ApplyPureClaudeTransforms(request, false)
 
 			blocks, ok := request.Messages[0].Content.([]any)
 			require.True(t, ok)
@@ -222,7 +222,7 @@ func TestApplyPureClaudeLeavesStringContentAlone(t *testing.T) {
 		Content: "plain text question",
 	}}}
 
-	ApplyPureClaudeTransforms(request)
+	ApplyPureClaudeTransforms(request, false)
 
 	assert.Equal(t, "plain text question", request.Messages[0].Content)
 }
