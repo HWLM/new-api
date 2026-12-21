@@ -36,6 +36,21 @@ export async function getSystemOptions() {
   return res.data
 }
 
+export async function updateLegacyGroupOptionsBatch(request: {
+  // 只提交本次真正改过的配置项：后端按 key 存在性原子写入，
+  // 传空对象会被拒绝。
+  GroupRatio?: string
+  UserUsableGroups?: string
+  TopupGroupRatio?: string
+  UserGroupVisibleGroups?: string
+}) {
+  const res = await api.put<UpdateOptionResponse>(
+    '/api/option/legacy-group-batch',
+    request
+  )
+  return res.data
+}
+
 export async function updateSystemOption(request: UpdateOptionRequest) {
   const res = await api.put<UpdateOptionResponse>('/api/option/', request)
   return res.data

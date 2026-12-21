@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -56,6 +57,7 @@ func LogTaskConsumption(c *gin.Context, info *relaycommon.RelayInfo) {
 	if info.PriceData.GroupRatioInfo.HasSpecialRatio {
 		other["user_group_ratio"] = info.PriceData.GroupRatioInfo.GroupSpecialRatio
 	}
+	appendBillingSnapshotLogFields(c, info, other, info.PriceData.GroupRatioInfo.GroupRatio)
 	if info.IsModelMapped {
 		other["is_model_mapped"] = true
 		other["upstream_model_name"] = info.UpstreamModelName
@@ -167,7 +169,9 @@ func taskBillingOther(task *model.Task) map[string]interface{} {
 		if bc.ModelRatio > 0 {
 			other["model_ratio"] = bc.ModelRatio
 		}
-		other["group_ratio"] = bc.GroupRatio
+		if bc.GroupRatio != nil {
+			other["group_ratio"] = *bc.GroupRatio
+		}
 		if priceData := taskBillingContextPriceData(bc); priceData != nil {
 			for k, v := range priceData.OtherRatios() {
 				other[k] = v
@@ -396,6 +400,41 @@ func recalculateTaskQuota(ctx context.Context, task *model.Task, actualQuota int
 	})
 }
 
+// 任务重算读倍率失败时的原地退避重试：任务在一次轮询里只重算一次，
+// 没有后续补算机会，一次数据库抖动就会让该任务永久停在预扣额度上。
+// 总耗时上限约 0.5s + 1s = 1.5s，对轮询轮次的延迟可以接受。
+const (
+	taskRatioMaxAttempts = 3
+	taskRatioRetryBase   = 500 * time.Millisecond
+)
+
+// ResolveTaskGroupRatio 为异步任务的差额结算解析生效倍率。
+// 任务通常一次轮询只结算一次，读库失败时按上下文可取消地退避重试，
+// 重试用尽仍失败则返回错误，交由调用方保留预扣并留痕。
+func ResolveTaskGroupRatio(ctx context.Context, taskID string, userId int, userGroup, group string) (float64, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	backoff := taskRatioRetryBase
+	for attempt := 1; ; attempt++ {
+		ratio, _, _, err := EffectiveGroupRatioDetailE(userId, userGroup, group)
+		if err == nil {
+			return ratio, nil
+		}
+		if attempt >= taskRatioMaxAttempts {
+			return 0, err
+		}
+		logger.LogWarn(ctx, fmt.Sprintf("recalculate task quota: read group ratio failed (task=%s, attempt %d/%d), retrying in %s: %v",
+			taskID, attempt, taskRatioMaxAttempts, backoff, err))
+		select {
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		case <-time.After(backoff):
+		}
+		backoff *= 2
+	}
+}
+
 // RecalculateTaskQuotaByTokens 根据实际 token 消耗重新计费（异步差额结算）。
 // 当任务成功且返回了 totalTokens 时，根据模型倍率和分组倍率重新计算实际扣费额度，
 // 与预扣费的差额进行补扣或退还。支持钱包和订阅计费来源。
@@ -414,10 +453,10 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 	}
 
 	// 新任务使用提交时冻结的倍率，避免异步结算受到配置变更或多节点同步延迟影响。
-	// 没有 BillingContext 的历史任务保留原有实时倍率回退逻辑。
+	// 快照存在即按快照结算（含 0 的免费分组）；只有无快照的历史任务才回退实时倍率。
 	var finalGroupRatio float64
-	if billingContext := task.PrivateData.BillingContext; billingContext != nil {
-		finalGroupRatio = billingContext.GroupRatio
+	if billingContext := task.PrivateData.BillingContext; billingContext != nil && billingContext.GroupRatio != nil {
+		finalGroupRatio = *billingContext.GroupRatio
 	} else {
 		group := task.Group
 		if group == "" {
@@ -430,13 +469,24 @@ func RecalculateTaskQuotaByTokens(ctx context.Context, task *model.Task, totalTo
 			return
 		}
 
-		groupRatio := ratio_setting.GetGroupRatio(group)
-		userGroupRatio, hasUserGroupRatio := ratio_setting.GetGroupGroupRatio(group, group)
-		if hasUserGroupRatio {
-			finalGroupRatio = userGroupRatio
-		} else {
-			finalGroupRatio = groupRatio
+		// ⛔ 唯一取值函数：用户级倍率 → 分组默认倍率 → 兜底 1.0。
+		// 第二个参数必须是「用户分组」：用户分组专属倍率依赖它，不能拿计费分组充当
+		// （HEAD 用 (group, group) 取数，等于让用户分组专属倍率永远命中不到，
+		// 这里统一修正；关掉开关回滚后同样按正确口径计算）。
+		userGroup, userGroupErr := model.GetUserGroup(task.UserId, false)
+		if userGroupErr != nil || userGroup == "" {
+			userGroup = group
 		}
+		// 读库失败不能按 0 或 1.0 继续算：0 会把预扣全额退回去，1.0 会少扣。
+		// 任务重算在一次轮询里只发生这一次，没有后续补算机会，所以这里原地带退避
+		// 重试；重试用尽仍失败才保留预扣并留痕（不再往下算）。
+		ratio, ratioErr := ResolveTaskGroupRatio(ctx, task.TaskID, task.UserId, userGroup, group)
+		if ratioErr != nil {
+			common.SysError(fmt.Sprintf("recalculate task quota skipped after retries (pricing group unavailable, pre-charge kept): task=%s user=%d group=%s: %v",
+				task.TaskID, task.UserId, group, ratioErr))
+			return
+		}
+		finalGroupRatio = ratio
 	}
 
 	// 计算 OtherRatios 乘积（视频折扣、时长等）

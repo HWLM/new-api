@@ -17,6 +17,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { z } from 'zod'
+
 import {
   type AdminPermissionMatrix,
   type PermissionCatalog,
@@ -24,6 +25,7 @@ import {
 } from '@/lib/admin-permissions'
 import { quotaUnitsToDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
+
 import { DEFAULT_GROUP } from '../constants'
 import type { UserFormData, User } from '../types'
 import {
@@ -137,6 +139,7 @@ export function transformFormDataToPayload(
   // For create: only send required fields
   if (userId === undefined) {
     payload.role = role
+    payload.group = data.group || DEFAULT_GROUP
   } else {
     // For update: quota is adjusted atomically via /api/user/manage, not sent here
     payload.group = data.group
@@ -171,8 +174,7 @@ export function transformUserToFormDefaults(user: User): UserFormValues {
     distill_notify_override: user.distill_notify_override ?? 0,
     group_rate_limits: parseGroupRateLimits(user.group_rate_limits),
     remark: user.remark || '',
-    settlement_currency:
-      user.settlement_currency === 'USD' ? 'USD' : 'CNY',
+    settlement_currency: user.settlement_currency === 'USD' ? 'USD' : 'CNY',
     allow_online_topup: user.allow_online_topup === true,
     inviter_username: user.inviter_username || '',
     admin_permissions: user.admin_permissions ?? {},

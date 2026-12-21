@@ -2,6 +2,7 @@ package model
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 
 	"sync"
@@ -16,30 +17,31 @@ import (
 )
 
 type Pricing struct {
-	ModelName                string                  `json:"model_name"`
-	Description              string                  `json:"description,omitempty"`
-	Icon                     string                  `json:"icon,omitempty"`
-	Tags                     string                  `json:"tags,omitempty"`
-	VendorID                 int                     `json:"vendor_id,omitempty"`
-	VendorOfficialPriceBasis string                  `json:"vendor_official_price_basis,omitempty"`
-	QuotaType                int                     `json:"quota_type"`
-	ModelRatio               float64                 `json:"model_ratio"`
-	ModelPrice               float64                 `json:"model_price"`
-	OfficialModelRatio       float64                 `json:"official_model_ratio,omitempty"`
-	OfficialModelPrice       float64                 `json:"official_model_price,omitempty"`
-	OwnerBy                  string                  `json:"owner_by"`
-	OfficialPriceBasis       string                  `json:"official_price_basis,omitempty"`
-	CompletionRatio          float64                 `json:"completion_ratio"`
-	CacheRatio               *float64                `json:"cache_ratio,omitempty"`
-	CreateCacheRatio         *float64                `json:"create_cache_ratio,omitempty"`
-	ImageRatio               *float64                `json:"image_ratio,omitempty"`
-	AudioRatio               *float64                `json:"audio_ratio,omitempty"`
-	AudioCompletionRatio     *float64                `json:"audio_completion_ratio,omitempty"`
-	EnableGroup              []string                `json:"enable_groups"`
-	SupportedEndpointTypes   []constant.EndpointType `json:"supported_endpoint_types"`
-	BillingMode              string                  `json:"billing_mode,omitempty"`
-	BillingExpr              string                  `json:"billing_expr,omitempty"`
-	PricingVersion           string                  `json:"pricing_version,omitempty"`
+	ModelName                string                         `json:"model_name"`
+	Description              string                         `json:"description,omitempty"`
+	Icon                     string                         `json:"icon,omitempty"`
+	Tags                     string                         `json:"tags,omitempty"`
+	VendorID                 int                            `json:"vendor_id,omitempty"`
+	VendorOfficialPriceBasis string                         `json:"vendor_official_price_basis,omitempty"`
+	QuotaType                int                            `json:"quota_type"`
+	ModelRatio               float64                        `json:"model_ratio"`
+	ModelPrice               float64                        `json:"model_price"`
+	OfficialModelRatio       float64                        `json:"official_model_ratio,omitempty"`
+	OfficialModelPrice       float64                        `json:"official_model_price,omitempty"`
+	OwnerBy                  string                         `json:"owner_by"`
+	OfficialPriceBasis       string                         `json:"official_price_basis,omitempty"`
+	CompletionRatio          float64                        `json:"completion_ratio"`
+	CacheRatio               *float64                       `json:"cache_ratio,omitempty"`
+	CreateCacheRatio         *float64                       `json:"create_cache_ratio,omitempty"`
+	ImageRatio               *float64                       `json:"image_ratio,omitempty"`
+	AudioRatio               *float64                       `json:"audio_ratio,omitempty"`
+	AudioCompletionRatio     *float64                       `json:"audio_completion_ratio,omitempty"`
+	EnableGroup              []string                       `json:"enable_groups"`
+	SupportedEndpointTypes   []constant.EndpointType        `json:"supported_endpoint_types"`
+	CustomEndpoints          map[string]common.EndpointInfo `json:"-"`
+	BillingMode              string                         `json:"billing_mode,omitempty"`
+	BillingExpr              string                         `json:"billing_expr,omitempty"`
+	PricingVersion           string                         `json:"pricing_version,omitempty"`
 }
 
 type PricingVendor struct {
@@ -136,6 +138,136 @@ func GetModelSupportEndpointTypes(model string) []constant.EndpointType {
 		return endpoints
 	}
 	return make([]constant.EndpointType, 0)
+}
+
+// 按「分组集合」缓存的可路由模型目录：价格页每次请求都要跑一次
+// abilities ⋈ channels 聚合，成本远高于其余读取路径，且同一部署的分组集合
+// 组合数量有限。
+const pricingCatalogCacheMaxEntries = 64
+
+type cachedPricingCatalogEntry struct {
+	groupsByModel    map[string][]string
+	endpointsByModel map[string][]constant.EndpointType
+	generation       uint64
+	// routingGeneration 同 cachedRoutableModelsEntry：渠道 / abilities 变化只递增
+	// v4RoutingGeneration，只比对 pricingGroup 代次会让旧结果在 TTL 内一直命中。
+	routingGeneration uint64
+	expiresAt         time.Time
+}
+
+var (
+	pricingCatalogCacheMu sync.RWMutex
+	pricingCatalogCache   = map[string]cachedPricingCatalogEntry{}
+)
+
+// invalidatePricingCatalogCache 清空按分组集合缓存的可路由模型目录。
+func invalidatePricingCatalogCache() {
+	pricingCatalogCacheMu.Lock()
+	defer pricingCatalogCacheMu.Unlock()
+	pricingCatalogCache = map[string]cachedPricingCatalogEntry{}
+}
+
+// GetRoutablePricingCatalog derives model groups and endpoint types from the same
+// enabled channel abilities used by v4 routing.
+func GetRoutablePricingCatalog(groupNames []string) (map[string][]string, map[string][]constant.EndpointType, error) {
+	groupsByModel := make(map[string][]string)
+	endpointsByModel := make(map[string][]constant.EndpointType)
+	if len(groupNames) == 0 {
+		return groupsByModel, endpointsByModel, nil
+	}
+
+	// 缓存键用排序去重后的分组集合：调用方传进来的顺序不影响查询结果。
+	sortedNames := slices.Clone(groupNames)
+	slices.Sort(sortedNames)
+	sortedNames = slices.Compact(sortedNames)
+	cacheKey := strings.Join(sortedNames, "\x00")
+
+	generation := PricingGroupCacheGeneration()
+	pricingGroupCacheMu.RLock()
+	routingGeneration := v4RoutingGeneration
+	pricingGroupCacheMu.RUnlock()
+	now := time.Now()
+	pricingCatalogCacheMu.RLock()
+	entry, cached := pricingCatalogCache[cacheKey]
+	pricingCatalogCacheMu.RUnlock()
+	if cached && entry.generation == generation &&
+		entry.routingGeneration == routingGeneration && now.Before(entry.expiresAt) {
+		// 深拷贝再返回：调用方会就地排序并改写这些切片，共享同一份会让并发请求互相踩。
+		groupsCopy := make(map[string][]string, len(entry.groupsByModel))
+		for name, groups := range entry.groupsByModel {
+			groupsCopy[name] = append([]string(nil), groups...)
+		}
+		endpointsCopy := make(map[string][]constant.EndpointType, len(entry.endpointsByModel))
+		for name, endpoints := range entry.endpointsByModel {
+			endpointsCopy[name] = append([]constant.EndpointType(nil), endpoints...)
+		}
+		return groupsCopy, endpointsCopy, nil
+	}
+
+	var rows []struct {
+		AbilityWithChannel
+		Settings string
+	}
+	err := applyPricingGroupScope(DB.Table("abilities")).
+		Select("abilities."+commonGroupCol+", abilities.model, abilities.channel_id, channels.type AS channel_type, CASE WHEN channels.type = ? THEN COALESCE(channels.settings, '') ELSE '' END AS settings", constant.ChannelTypeAdvancedCustom).
+		Joins("JOIN channels ON channels.id = abilities.channel_id").
+		Where("abilities."+commonGroupCol+" IN ? AND abilities.enabled = ? AND channels.status = ?", sortedNames, true, common.ChannelStatusEnabled).
+		Order("abilities.channel_id").Scan(&rows).Error
+	if err != nil {
+		return nil, nil, err
+	}
+	configs := make(map[int]*dto.AdvancedCustomConfig)
+	for _, row := range rows {
+		if !slices.Contains(groupsByModel[row.Model], row.Group) {
+			groupsByModel[row.Model] = append(groupsByModel[row.Model], row.Group)
+		}
+		if row.ChannelType == constant.ChannelTypeAdvancedCustom {
+			if _, loaded := configs[row.ChannelId]; !loaded {
+				var settings dto.ChannelOtherSettings
+				_ = common.UnmarshalJsonStr(row.Settings, &settings)
+				configs[row.ChannelId] = settings.AdvancedCustom
+			}
+			if configs[row.ChannelId] == nil {
+				continue
+			}
+		}
+		for _, endpoint := range getPricingEndpointTypesForAbility(row.AbilityWithChannel, configs) {
+			if !slices.Contains(endpointsByModel[row.Model], endpoint) {
+				endpointsByModel[row.Model] = append(endpointsByModel[row.Model], endpoint)
+			}
+		}
+	}
+
+	// 入缓存的是深拷贝：返回值会交给调用方排序 / 改写，直接缓存同一份会被踩。
+	cachedGroups := make(map[string][]string, len(groupsByModel))
+	for name, groups := range groupsByModel {
+		cachedGroups[name] = append([]string(nil), groups...)
+	}
+	cachedEndpoints := make(map[string][]constant.EndpointType, len(endpointsByModel))
+	for name, endpoints := range endpointsByModel {
+		cachedEndpoints[name] = append([]constant.EndpointType(nil), endpoints...)
+	}
+	// 写回前再取一次两个代次：查询期间可能刚好发生过失效，写回去等于把旧结果
+	// 钉在缓存里。先取代次再拿缓存锁，避免两把锁嵌套。
+	pricingGroupCacheMu.RLock()
+	currentGeneration := pricingGroupCacheGeneration
+	currentRoutingGeneration := v4RoutingGeneration
+	pricingGroupCacheMu.RUnlock()
+	pricingCatalogCacheMu.Lock()
+	if currentGeneration == generation && currentRoutingGeneration == routingGeneration {
+		if len(pricingCatalogCache) >= pricingCatalogCacheMaxEntries {
+			pricingCatalogCache = map[string]cachedPricingCatalogEntry{}
+		}
+		pricingCatalogCache[cacheKey] = cachedPricingCatalogEntry{
+			groupsByModel:     cachedGroups,
+			endpointsByModel:  cachedEndpoints,
+			generation:        generation,
+			routingGeneration: routingGeneration,
+			expiresAt:         now.Add(pricingGroupCacheTTL()),
+		}
+	}
+	pricingCatalogCacheMu.Unlock()
+	return groupsByModel, endpointsByModel, nil
 }
 
 func getPricingEndpointTypesForAbility(ability AbilityWithChannel, advancedCustomConfigs map[int]*dto.AdvancedCustomConfig) []constant.EndpointType {
@@ -318,6 +450,7 @@ func updatePricing() {
 	}
 
 	// 再补充模型自定义端点：若配置有效则追加到已有推断，不再裁剪渠道真实能力
+	customEndpointsByModel := make(map[string]map[string]common.EndpointInfo)
 	for modelName, meta := range metaMap {
 		if strings.TrimSpace(meta.Endpoints) == "" {
 			continue
@@ -325,12 +458,27 @@ func updatePricing() {
 		var raw map[string]interface{}
 		if err := common.Unmarshal([]byte(meta.Endpoints), &raw); err == nil {
 			endpoints := modelSupportEndpointsStr[modelName]
+			custom := make(map[string]common.EndpointInfo)
 			for k, v := range raw {
-				switch v.(type) {
-				case string, map[string]interface{}:
-					endpoints = appendPricingEndpoint(endpoints, k)
+				if k == "" {
+					continue
 				}
+				ep := common.EndpointInfo{Method: "POST"}
+				switch val := v.(type) {
+				case string:
+					ep.Path = val
+				case map[string]interface{}:
+					ep.Path, _ = val["path"].(string)
+					if method, ok := val["method"].(string); ok {
+						ep.Method = strings.ToUpper(method)
+					}
+				default:
+					continue
+				}
+				custom[k] = ep
+				endpoints = appendPricingEndpoint(endpoints, k)
 			}
+			customEndpointsByModel[modelName] = custom
 			if len(endpoints) > 0 {
 				modelSupportEndpointsStr[modelName] = endpoints
 			}
@@ -394,6 +542,7 @@ func updatePricing() {
 			SupportedEndpointTypes:   modelSupportEndpointTypes[model],
 			OfficialPriceBasis:       OfficialPriceBasisConsumeUSDExchangeRate,
 			VendorOfficialPriceBasis: OfficialPriceBasisConsumeUSDExchangeRate,
+			CustomEndpoints:          customEndpointsByModel[model],
 		}
 
 		// 补充模型元数据（描述、标签、供应商、状态）

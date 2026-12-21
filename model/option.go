@@ -1,6 +1,8 @@
 package model
 
 import (
+	"database/sql"
+	"errors"
 	"strconv"
 	"strings"
 	"time"
@@ -10,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
 	"github.com/QuantumNous/new-api/setting/performance_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
 	"gorm.io/gorm"
@@ -155,6 +158,9 @@ func InitOptionMap() {
 	common.OptionMap["CreateCacheRatio"] = ratio_setting.CreateCacheRatio2JSONString()
 	common.OptionMap["GroupRatio"] = ratio_setting.GroupRatio2JSONString()
 	common.OptionMap["GroupGroupRatio"] = ratio_setting.GroupGroupRatio2JSONString()
+	// 定价分组：新表读取总开关（回滚用）与「允许 0 倍率」开关。
+	common.OptionMap[pricing_group_setting.PricingGroupV2ReadOption] = strconv.FormatBool(pricing_group_setting.IsPricingGroupV2ReadEnabled())
+	common.OptionMap[pricing_group_setting.AllowZeroRatioOption] = strconv.FormatBool(pricing_group_setting.IsAllowZeroRatioEnabled())
 	common.OptionMap["UserUsableGroups"] = setting.UserUsableGroups2JSONString()
 	common.OptionMap["CompletionRatio"] = ratio_setting.CompletionRatio2JSONString()
 	common.OptionMap["ImageRatio"] = ratio_setting.ImageRatio2JSONString()
@@ -204,6 +210,9 @@ func loadOptionsFromDatabase() {
 	// OptionMap 有没有这个键当判据 —— 那样守卫永远成立，迁移一次都不会跑。
 	distillQuestionsPersisted := false
 	for _, option := range options {
+		if option.Key == pricingGroupTemplatesOptionKey {
+			continue
+		}
 		if option.Key == "distill_detect_setting.questions" && strings.TrimSpace(option.Value) != "" {
 			distillQuestionsPersisted = true
 		}
@@ -226,6 +235,9 @@ func SyncOptions(frequency int) {
 }
 
 func validateOptionValue(key string, value string) error {
+	if key == pricingGroupTemplatesOptionKey {
+		return errors.New("请通过用户分组模板接口修改定价分组模板")
+	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
 	}
@@ -233,21 +245,24 @@ func validateOptionValue(key string, value string) error {
 }
 
 func UpdateOption(key string, value string) error {
+	return UpdateOptionWith(key, value, nil)
+}
+
+// UpdateOptionWith commits dependent data and its option in one transaction.
+func UpdateOptionWith(key string, value string, update func(*gorm.DB) error, opts ...*sql.TxOptions) error {
 	if err := validateOptionValue(key, value); err != nil {
 		return err
 	}
-	// Save to database first
-	option := Option{
-		Key: key,
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if update != nil {
+			if err := update(tx); err != nil {
+				return err
+			}
+		}
+		return tx.Save(&Option{Key: key, Value: value}).Error
+	}, opts...); err != nil {
+		return err
 	}
-	// https://gorm.io/docs/update.html#Save-All-Fields
-	DB.FirstOrCreate(&option, Option{Key: key})
-	option.Value = value
-	// Save is a combination function.
-	// If save value does not contain primary key, it will execute Create,
-	// otherwise it will execute Update (with all fields).
-	DB.Save(&option)
-	// Update OptionMap
 	return updateOptionMap(key, value)
 }
 
@@ -289,6 +304,45 @@ func UpdateOptionsBulk(values map[string]string) error {
 	return nil
 }
 
+// UpdateOptionsBulkWith persists several options and runs dependent writes in one
+// transaction, then dispatches the new values to the in-memory option map.
+func UpdateOptionsBulkWith(values map[string]string, update func(*gorm.DB) error, opts ...*sql.TxOptions) error {
+	if len(values) == 0 {
+		return nil
+	}
+	for key, value := range values {
+		if err := validateOptionValue(key, value); err != nil {
+			return err
+		}
+	}
+	if err := DB.Transaction(func(tx *gorm.DB) error {
+		if update != nil {
+			if err := update(tx); err != nil {
+				return err
+			}
+		}
+		for k, v := range values {
+			option := Option{Key: k}
+			if err := tx.FirstOrCreate(&option, Option{Key: k}).Error; err != nil {
+				return err
+			}
+			option.Value = v
+			if err := tx.Save(&option).Error; err != nil {
+				return err
+			}
+		}
+		return nil
+	}, opts...); err != nil {
+		return err
+	}
+	for k, v := range values {
+		if err := updateOptionMap(k, v); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func updateOptionMap(key string, value string) (err error) {
 	if key == retiredThemeOptionKey {
 		common.OptionMapRWMutex.Lock()
@@ -298,6 +352,11 @@ func updateOptionMap(key string, value string) (err error) {
 	}
 	common.OptionMapRWMutex.Lock()
 	defer common.OptionMapRWMutex.Unlock()
+	// InitOptionMap 之前（启动早期、单测、独立使用 model 包）OptionMap 还是 nil，
+	// 直接写会 panic。在锁内补建，派发逻辑照常执行。
+	if common.OptionMap == nil {
+		common.OptionMap = make(map[string]string)
+	}
 	common.OptionMap[key] = value
 
 	// 检查是否是模型配置 - 使用更规范的方式处理
@@ -319,7 +378,7 @@ func updateOptionMap(key string, value string) (err error) {
 			common.ImageDownloadPermission = intValue
 		}
 	}
-	if strings.HasSuffix(key, "Enabled") || key == "DefaultCollapseSidebar" || key == "DefaultUseAutoGroup" || key == "DisplayUserSelfGroup" || key == "SMTPForceAuthLogin" || key == "SMTPInsecureSkipVerify" {
+	if strings.HasSuffix(key, "Enabled") || key == "DefaultCollapseSidebar" || key == "DefaultUseAutoGroup" || key == "DisplayUserSelfGroup" || key == "SMTPForceAuthLogin" || key == "SMTPInsecureSkipVerify" || key == pricing_group_setting.PricingGroupV2ReadOption || key == pricing_group_setting.AllowZeroRatioOption {
 		boolValue := value == "true"
 		switch key {
 		case "PasswordRegisterEnabled":
@@ -410,6 +469,10 @@ func updateOptionMap(key string, value string) (err error) {
 			setting.DefaultUseAutoGroup = boolValue
 		case "DisplayUserSelfGroup":
 			setting.DisplayUserSelfGroup = boolValue
+		case pricing_group_setting.PricingGroupV2ReadOption:
+			pricing_group_setting.SetPricingGroupV2ReadEnabled(boolValue)
+		case pricing_group_setting.AllowZeroRatioOption:
+			pricing_group_setting.SetAllowZeroRatioEnabled(boolValue)
 		case "ExposeRatioEnabled":
 			ratio_setting.SetExposeRatioEnabled(boolValue)
 		}

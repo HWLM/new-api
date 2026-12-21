@@ -64,10 +64,15 @@ await i18next.use(initReactI18next).init({
   },
 })
 const { JsonCodeEditor } = await import('../../json-code-editor')
-const reactTestGlobals = globalThis as typeof globalThis & {
-  IS_REACT_ACT_ENVIRONMENT?: boolean
+// 多个测试文件会给同一个全局赋值：合并运行时先跑的若已定义成只读属性，
+// 这里直接赋值会抛 Attempted to assign to readonly property。先判断再写。
+if (!Object.hasOwn(globalThis, 'IS_REACT_ACT_ENVIRONMENT')) {
+  Object.defineProperty(globalThis, 'IS_REACT_ACT_ENVIRONMENT', {
+    configurable: true,
+    writable: true,
+    value: true,
+  })
 }
-reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
 
 type RenderedEditor = {
   container: HTMLDivElement

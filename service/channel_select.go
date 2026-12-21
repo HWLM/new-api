@@ -2,7 +2,11 @@ package service
 
 import (
 	"errors"
+	"fmt"
+	"slices"
 	"strings"
+	"sync/atomic"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -12,11 +16,33 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
-// ResolveTokenGroupList 解析当前请求 token 的分组优先级列表。
+// resolveGroupListDegradedLogAt 记录上一次降级日志的时间（unix 秒），用于限频。
+var resolveGroupListDegradedLogAt atomic.Int64
+
+// ResolveTokenGroupList 是 ResolveTokenGroupListE 的宽容形态，供展示、亲和性判断等
+// 可降级场景使用。读取失败会留痕而不是静默当成空集合——否则一次 DB 抖动只会表现为
+// 「亲和性突然失效」，运维无从查起。日志按分钟限频：故障期间每个请求都会走到这里，
+// 不限频会刷屏。
+func ResolveTokenGroupList(ctx *gin.Context, tokenGroup string, userGroup string) []string {
+	groups, err := ResolveTokenGroupListE(ctx, tokenGroup, userGroup)
+	if err != nil {
+		now := time.Now().Unix()
+		last := resolveGroupListDegradedLogAt.Load()
+		if now-last >= 60 && resolveGroupListDegradedLogAt.CompareAndSwap(last, now) {
+			common.SysError("resolve token group list failed (degraded to empty, logged at most once per minute): " + err.Error())
+		}
+	}
+	return groups
+}
+
+// ResolveTokenGroupListE 解析当前请求 token 的分组优先级列表。
 // 优先从 ContextKeyTokenGroupList 读取(由 auth 中间件写入),其次回退到字符串解析。
 // 列表中的 "auto" 会就地展开为 GetUserAutoGroup(userGroup) 返回的具体分组,
 // 最终结果去重并保留顺序。
-func ResolveTokenGroupList(ctx *gin.Context, tokenGroup string, userGroup string) []string {
+//
+// 路由入口必须用这个形态：把授权表读取失败当成「没有可用分组」，一次 DB 抖动
+// 就会变成「无可用渠道」的终态失败，而客户端不会重试。
+func ResolveTokenGroupListE(ctx *gin.Context, tokenGroup string, userGroup string) ([]string, error) {
 	var raw []string
 	if v, ok := common.GetContextKey(ctx, constant.ContextKeyTokenGroupList); ok {
 		if list, ok := v.([]string); ok {
@@ -32,14 +58,44 @@ func ResolveTokenGroupList(ctx *gin.Context, tokenGroup string, userGroup string
 		}
 	}
 	if len(raw) == 0 {
-		return nil
+		return nil, nil
 	}
 
 	expanded := make([]string, 0, len(raw))
 	seen := make(map[string]struct{}, len(raw))
+	v4 := RequestUsesV4Pricing(ctx, ctx.GetInt("id"), userGroup)
+	var usableGroups map[string]string
+	if v4 {
+		loaded, err := GetUserUsableGroupsForModeE(ctx.GetInt("id"), userGroup, ctx.GetInt("role"), v4)
+		if err != nil {
+			return nil, fmt.Errorf("%w: %v", ErrPricingGroupsUnavailable, err)
+		}
+		usableGroups = loaded
+	}
+	// v4 下 auto 授权只写入 "auto" 键，具体组在 auth 阶段已由 AuthorizedBillingGroups
+	// 展开进 ContextKeyTokenGroupList；这里二次校验时把 auto 的展开结果视为可用，
+	// 否则已展开的 autoA 会被 CanUseBillingGroup({"auto"},"autoA") 判 false 丢弃、路由变空。
+	// 直接用同一份可用集合展开，不再二次取数（那条路径会吞错误）。
+	autoExpanded := autoGroupsFromUsable(usableGroups, v4)
 	for _, g := range raw {
+		if v4 {
+			// 这里必须用带错误形态：定价分组表读不到时不能把分组静默过滤掉，
+			// 那会让请求落到别的分组（按别的倍率计费）或返回空的「无可用渠道」。
+			usable, usableErr := CanUseBillingGroupE(usableGroups, g, v4)
+			if usableErr != nil {
+				return nil, fmt.Errorf("%w: %v", ErrPricingGroupsUnavailable, usableErr)
+			}
+			if !usable && !slices.Contains(autoExpanded, g) {
+				continue
+			}
+		}
 		if g == "auto" {
-			for _, ag := range GetUserAutoGroup(userGroup, ctx.GetInt("role")) {
+			candidates := autoExpanded
+			if !v4 {
+				// legacy 的可用集合来自 visible 集（含 -:group 负向排除），只能现算。
+				candidates = GetUserAutoGroupForMode(ctx.GetInt("id"), userGroup, ctx.GetInt("role"), v4)
+			}
+			for _, ag := range candidates {
 				if _, ok := seen[ag]; ok {
 					continue
 				}
@@ -54,7 +110,7 @@ func ResolveTokenGroupList(ctx *gin.Context, tokenGroup string, userGroup string
 		seen[g] = struct{}{}
 		expanded = append(expanded, g)
 	}
-	return expanded
+	return expanded, nil
 }
 
 type RetryParam struct {
@@ -134,7 +190,15 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 	selectGroup := param.TokenGroup
 	userGroup := common.GetContextKeyString(param.Ctx, constant.ContextKeyUserGroup)
 
-	groupList := ResolveTokenGroupList(param.Ctx, param.TokenGroup, userGroup)
+	groupList, groupsErr := ResolveTokenGroupListE(param.Ctx, param.TokenGroup, userGroup)
+	if groupsErr != nil {
+		// 授权表读不到是可重试的服务端故障，不能当成「没有可用分组」。
+		return nil, "", groupsErr
+	}
+	v4 := RequestUsesV4Pricing(param.Ctx, param.Ctx.GetInt("id"), userGroup)
+	if v4 && len(groupList) == 0 {
+		return nil, "", nil
+	}
 	// 当 token 原始配置为 "auto" 但系统未启用 auto 分组时,展开后 groupList 为空,直接报错。
 	if param.TokenGroup == "auto" && len(setting.GetAutoGroups()) == 0 {
 		return nil, selectGroup, errors.New("auto groups is not enabled")
@@ -162,7 +226,14 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			}
 			logger.LogDebug(param.Ctx, "Multi-group selecting: %s, priorityRetry: %d", currentGroup, priorityRetry)
 
-			channel, _ = model.GetRandomSatisfiedChannel(currentGroup, param.ModelName, priorityRetry, param.RequestPath)
+			// 读库失败不能当成「这个分组没有渠道」：那样会静默换到下一个分组，
+			// 按另一个分组的倍率计费，或者让客户端收到误导性的「无可用渠道」。
+			// ⛔ 必须用 = 赋值给外层 channel：:= 会遮蔽它，循环结束后返回的仍是 nil。
+			var routingErr error
+			channel, routingErr = model.GetRoutingChannel(v4, currentGroup, param.ModelName, priorityRetry, param.RequestPath)
+			if routingErr != nil {
+				return nil, currentGroup, routingErr
+			}
 			if channel == nil {
 				logger.LogDebug(param.Ctx, "No available channel in group %s for model %s at priorityRetry %d, trying next group", currentGroup, param.ModelName, priorityRetry)
 				common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroupIndex, i+1)
@@ -193,9 +264,12 @@ func CacheGetRandomSatisfiedChannel(param *RetryParam) (*model.Channel, string, 
 			queryGroup = groupList[0]
 			selectGroup = queryGroup
 		}
-		channel, err = model.GetRandomSatisfiedChannel(queryGroup, param.ModelName, param.GetRetry(), param.RequestPath)
+		channel, err = model.GetRoutingChannel(v4, queryGroup, param.ModelName, param.GetRetry(), param.RequestPath)
 		if err != nil {
 			return nil, queryGroup, err
+		}
+		if channel != nil && v4 {
+			common.SetContextKey(param.Ctx, constant.ContextKeyAutoGroup, queryGroup)
 		}
 	}
 	return channel, selectGroup, nil

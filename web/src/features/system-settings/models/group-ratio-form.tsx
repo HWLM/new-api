@@ -16,10 +16,18 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { Code2, Eye, HelpCircle } from 'lucide-react'
-import { memo, useCallback, useMemo, useState, type ReactNode } from 'react'
-import type { UseFormReturn } from 'react-hook-form'
+import { ChevronDown, Code2, Eye, HelpCircle } from 'lucide-react'
+import {
+  memo,
+  useCallback,
+  useMemo,
+  useRef,
+  useState,
+  type ReactNode,
+} from 'react'
+import { useFormState, type UseFormReturn } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
+import { toast } from 'sonner'
 
 import {
   sideDrawerContentClassName,
@@ -52,6 +60,7 @@ import {
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { cn } from '@/lib/utils'
 
 import {
   SettingsForm,
@@ -62,6 +71,9 @@ import { SettingsPageActionsPortal } from '../components/settings-page-context'
 import { safeJsonParse } from '../utils/json-parser'
 import { GroupRatioVisualEditor } from './group-ratio-visual-editor'
 import { GroupSpecialUsableRulesEditor } from './group-special-usable-editor'
+import { PricingGroupsPanel } from './pricing-groups-panel'
+import { PricingReadPathBand } from './pricing-read-path-band'
+import { UserGroupSettings } from './user-group-settings'
 
 type GroupFormValues = {
   GroupRatio: string
@@ -77,30 +89,58 @@ type GroupFormValues = {
 
 type GroupRatioFormProps = {
   form: UseFormReturn<GroupFormValues>
-  onSave: (values: GroupFormValues) => Promise<void>
-  onSaveVisibleGroups: (visibleGroups: string) => Promise<boolean>
+  /** 返回 true 表示至少有一项真的保存成功；调用方据此决定是否算「保存完成」。 */
+  onSave: (values: GroupFormValues) => Promise<boolean>
   isSaving: boolean
+  /** v4 读路径开启后旧分组配置被冻结，只允许保存定价分组草稿。 */
+  legacyReadOnly?: boolean
 }
 
 export const GroupRatioForm = memo(function GroupRatioForm({
   form,
   onSave,
-  onSaveVisibleGroups,
   isSaving,
+  legacyReadOnly = false,
 }: GroupRatioFormProps) {
   const { t } = useTranslation()
   const [editMode, setEditMode] = useState<'visual' | 'json'>('visual')
   const [guideOpen, setGuideOpen] = useState(false)
+  // v4 视图下旧配置只作为只读快照，默认收起；回滚态（legacyReadOnly=false）始终展示。
+  const [legacySnapshotOpen, setLegacySnapshotOpen] = useState(false)
+  const showLegacyEditor = !legacyReadOnly || legacySnapshotOpen
+  const [submitting, setSubmitting] = useState(false)
+  const submittingRef = useRef(false)
+  const { dirtyFields } = useFormState({ control: form.control })
+  const hasOptionChanges = Object.keys(dirtyFields).length > 0
+  const busy = isSaving || submitting
 
-  const handleFieldChange = useCallback(
-    (field: keyof GroupFormValues, value: string) => {
-      form.setValue(field, value, {
-        shouldValidate: true,
-        shouldDirty: true,
-      })
-    },
-    [form]
-  )
+  // 只保存旧配置。定价分组的草稿由面板自己的底部操作条提交，两者互不牵连：
+  // 回滚态下才有这个按钮，v4 下旧配置只读、整块没有保存入口。
+  //
+  // 返回值语义：true = 至少有一项真的写进去了；false = 忙碌 / 只读 / 校验失败 /
+  // 没有任何改动 / 保存失败。调用方（分组关联弹窗）据此决定关不关弹窗。
+  //
+  // ⛔ 不要用渲染期的 dirtyFields 判断「有没有改动」：emitRows() 里的
+  // setValue(shouldDirty) 要到下一次渲染才反映到组件手里那份快照上，
+  // 同一帧里读必然过期，保存会被静默跳过。判断交给 onSave——
+  // 它用 form.getValues() 的实时值和归一化基线逐项比较。
+  async function saveLegacyChanges(): Promise<boolean> {
+    if (busy || submittingRef.current || legacyReadOnly) {
+      return false
+    }
+    submittingRef.current = true
+    setSubmitting(true)
+    try {
+      if (!(await form.trigger())) {
+        toast.error(t('Invalid JSON'))
+        return false
+      }
+      return await onSave(form.getValues())
+    } finally {
+      submittingRef.current = false
+      setSubmitting(false)
+    }
+  }
 
   const toggleEditMode = useCallback(() => {
     setEditMode((prev) => (prev === 'visual' ? 'json' : 'visual'))
@@ -138,108 +178,178 @@ export const GroupRatioForm = memo(function GroupRatioForm({
           <HelpCircle className='mr-2 h-4 w-4' />
           {t('Usage guide')}
         </Button>
-        <Button variant='outline' size='sm' onClick={toggleEditMode}>
-          {editMode === 'visual' ? (
-            <>
-              <Code2 className='mr-2 h-4 w-4' />
-              {t('Switch to JSON')}
-            </>
-          ) : (
-            <>
-              <Eye className='mr-2 h-4 w-4' />
-              {t('Switch to Visual')}
-            </>
-          )}
-        </Button>
+        {/* v4 视图下旧配置只读，视觉 / JSON 切换只在展开「旧配置快照」时才有意义。 */}
+        {(!legacyReadOnly || legacySnapshotOpen) && (
+          <Button
+            variant='outline'
+            size='sm'
+            disabled={busy}
+            onClick={toggleEditMode}
+          >
+            {editMode === 'visual' ? (
+              <>
+                <Code2 className='mr-2 h-4 w-4' />
+                {t('Switch to JSON')}
+              </>
+            ) : (
+              <>
+                <Eye className='mr-2 h-4 w-4' />
+                {t('Switch to Visual')}
+              </>
+            )}
+          </Button>
+        )}
       </div>
 
       <GroupPricingGuide open={guideOpen} onOpenChange={setGuideOpen} />
 
       <Form {...form}>
-        <SettingsPageActionsPortal>
-          <Button
+        {/* 只有回滚态才需要页面级保存：v4 下旧配置只读，定价分组有自己的底部保存条。 */}
+        {!legacyReadOnly && (
+          <SettingsPageActionsPortal>
+            <Button
+              type='button'
+              size='sm'
+              onClick={() => void saveLegacyChanges()}
+              disabled={busy || !hasOptionChanges}
+            >
+              {busy ? t('Saving...') : t('Save group ratios')}
+            </Button>
+          </SettingsPageActionsPortal>
+        )}
+        {/* 两套视图同屏只出现一套：v4 以定价分组表为准，回滚态回到改造前的旧配置编辑。
+            回滚态仍渲染完整的分组表：建组与授权本身就是切读前的准备工作，
+            隐藏管理面会让首次部署无法「先配好分组再切读」。 */}
+        {/* 读路径状态条放在定价分组表上方：迁移与切读是全局动作，
+            不能随表格折叠一起消失。 */}
+        <PricingReadPathBand />
+        <PricingGroupsPanel isSubmitting={busy} />
+        <UserGroupSettings />
+        {legacyReadOnly && (
+          <button
             type='button'
-            size='sm'
-            onClick={form.handleSubmit(onSave)}
-            disabled={isSaving}
+            className='hover:bg-muted/40 flex w-full items-center justify-between gap-3 rounded-md border border-dashed px-3 py-2 text-left text-sm'
+            aria-expanded={legacySnapshotOpen}
+            onClick={() => setLegacySnapshotOpen((current) => !current)}
           >
-            {isSaving ? t('Saving...') : t('Save group ratios')}
-          </Button>
-        </SettingsPageActionsPortal>
-        {editMode === 'visual' ? (
-          <div className='space-y-6'>
-            <GroupRatioVisualEditor
-              groupRatio={form.watch('GroupRatio')}
-              topupGroupRatio={form.watch('TopupGroupRatio')}
-              userUsableGroups={form.watch('UserUsableGroups')}
-              groupGroupRatio={form.watch('GroupGroupRatio')}
-              autoGroups={form.watch('AutoGroups')}
-              groupSpecialUsableGroup={form.watch('GroupSpecialUsableGroup')}
-              userGroupVisibleGroups={form.watch('UserGroupVisibleGroups')}
-              onChange={(field, value) =>
-                handleFieldChange(field as keyof GroupFormValues, value)
-              }
-              onSaveVisibleGroups={onSaveVisibleGroups}
-            />
-
-            <GroupSpecialUsableRulesEditor
-              value={form.watch('GroupSpecialUsableGroup')}
-              groupOptions={groupNames}
-              onChange={(value) =>
-                handleFieldChange('GroupSpecialUsableGroup', value)
-              }
-            />
-
-            <FormField
-              control={form.control}
-              name='DefaultUseAutoGroup'
-              render={({ field }) => (
-                <SettingsSwitchItem>
-                  <SettingsSwitchContent>
-                    <FormLabel>{t('Default to auto groups')}</FormLabel>
-                    <FormDescription>
-                      {t(
-                        'When enabled, newly created tokens start in the first auto group.'
-                      )}
-                    </FormDescription>
-                  </SettingsSwitchContent>
-                  <FormControl>
-                    <Switch
-                      checked={field.value}
-                      onCheckedChange={field.onChange}
-                    />
-                  </FormControl>
-                </SettingsSwitchItem>
+            <span className='flex min-w-0 flex-col'>
+              <span className='font-medium'>
+                {t('Legacy config snapshot (read-only)')}
+              </span>
+              <span className='text-muted-foreground text-xs'>
+                {t(
+                  'The v4 read path is enabled: legacy group settings are read-only. Disable it before editing.'
+                )}
+              </span>
+            </span>
+            <ChevronDown
+              className={cn(
+                'size-4 shrink-0 transition-transform',
+                legacySnapshotOpen && 'rotate-180'
               )}
+              aria-hidden='true'
             />
+          </button>
+        )}
+        {showLegacyEditor && (
+          <fieldset
+            disabled={busy || legacyReadOnly}
+            hidden={editMode !== 'visual'}
+            className='min-w-0 space-y-6'
+          >
+            {editMode === 'visual' && (
+              <>
+                <GroupRatioVisualEditor
+                  groupRatio={form.watch('GroupRatio')}
+                  topupGroupRatio={watchedTopupGroupRatio}
+                  userUsableGroups={watchedUserUsableGroups}
+                  groupGroupRatio={form.watch('GroupGroupRatio')}
+                  autoGroups={form.watch('AutoGroups')}
+                  groupSpecialUsableGroup={form.watch(
+                    'GroupSpecialUsableGroup'
+                  )}
+                  userGroupVisibleGroups={form.watch('UserGroupVisibleGroups')}
+                  onChange={(field, value) => {
+                    form.setValue(field as keyof GroupFormValues, value, {
+                      shouldDirty: true,
+                      shouldValidate: true,
+                    })
+                  }}
+                  onSaveVisibleGroups={async () => saveLegacyChanges()}
+                />
+                <FormField
+                  control={form.control}
+                  name='GroupSpecialUsableGroup'
+                  render={({ field }) => (
+                    <FormItem>
+                      <GroupSpecialUsableRulesEditor
+                        value={field.value}
+                        groupOptions={groupNames}
+                        onChange={field.onChange}
+                      />
+                      <FormMessage />
+                    </FormItem>
+                  )}
+                />
 
-            <FormField
-              control={form.control}
-              name='DisplayUserSelfGroup'
-              render={({ field }) => (
-                <SettingsSwitchItem>
-                  <SettingsSwitchContent>
-                    <FormLabel>
-                      {t("Include user's own group in selector")}
-                    </FormLabel>
-                    <FormDescription>
-                      {t(
-                        "When enabled, the user's assigned group is exposed in the token creation dropdown even when it is not explicitly listed in selectable groups."
-                      )}
-                    </FormDescription>
-                  </SettingsSwitchContent>
-                  <FormControl>
-                    <Switch
-                      checked={field.value}
-                      onCheckedChange={field.onChange}
-                    />
-                  </FormControl>
-                </SettingsSwitchItem>
-              )}
-            />
-          </div>
-        ) : (
-          <SettingsForm onSubmit={form.handleSubmit(onSave)}>
+                <FormField
+                  control={form.control}
+                  name='DefaultUseAutoGroup'
+                  render={({ field }) => (
+                    <SettingsSwitchItem>
+                      <SettingsSwitchContent>
+                        <FormLabel>{t('Default to auto groups')}</FormLabel>
+                        <FormDescription>
+                          {t(
+                            'When enabled, newly created tokens start in the first auto group.'
+                          )}
+                        </FormDescription>
+                        <FormMessage />
+                      </SettingsSwitchContent>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </SettingsSwitchItem>
+                  )}
+                />
+
+                <FormField
+                  control={form.control}
+                  name='DisplayUserSelfGroup'
+                  render={({ field }) => (
+                    <SettingsSwitchItem>
+                      <SettingsSwitchContent>
+                        <FormLabel>
+                          {t("Include user's own group in selector")}
+                        </FormLabel>
+                        <FormDescription>
+                          {t(
+                            "When enabled, the user's assigned group is exposed in the token creation dropdown even when it is not explicitly listed in selectable groups."
+                          )}
+                        </FormDescription>
+                        <FormMessage />
+                      </SettingsSwitchContent>
+                      <FormControl>
+                        <Switch
+                          checked={field.value}
+                          onCheckedChange={field.onChange}
+                        />
+                      </FormControl>
+                    </SettingsSwitchItem>
+                  )}
+                />
+              </>
+            )}
+          </fieldset>
+        )}
+        {showLegacyEditor && editMode === 'json' && (
+          <SettingsForm
+            inert={busy || legacyReadOnly}
+            onSubmit={(event) => event.preventDefault()}
+          >
             <FormField
               control={form.control}
               name='GroupRatio'
@@ -354,11 +464,11 @@ export const GroupRatioForm = memo(function GroupRatioForm({
                   <FormControl>
                     <Textarea rows={8} {...field} />
                   </FormControl>
-                    <FormDescription>
-                      {t(
-                        'JSON map of user groups to the selectable groups they can see. Unconfigured user groups cannot see any groups.'
-                      )}
-                    </FormDescription>
+                  <FormDescription>
+                    {t(
+                      'JSON map of user groups to the selectable groups they can see. Unconfigured user groups cannot see any groups.'
+                    )}
+                  </FormDescription>
                   <FormMessage />
                 </FormItem>
               )}
@@ -427,6 +537,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
                         'When enabled, newly created tokens start in the first auto group.'
                       )}
                     </FormDescription>
+                    <FormMessage />
                   </SettingsSwitchContent>
                   <FormControl>
                     <Switch
@@ -452,6 +563,7 @@ export const GroupRatioForm = memo(function GroupRatioForm({
                         "When enabled, the user's assigned group is exposed in the token creation dropdown even when it is not explicitly listed in selectable groups."
                       )}
                     </FormDescription>
+                    <FormMessage />
                   </SettingsSwitchContent>
                   <FormControl>
                     <Switch

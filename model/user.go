@@ -11,6 +11,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"gorm.io/gorm"
@@ -136,6 +137,7 @@ type User struct {
 	CreatedAt             int64                      `json:"created_at" gorm:"autoCreateTime;column:created_at"`
 	LastLoginAt           int64                      `json:"last_login_at" gorm:"default:0;column:last_login_at"`
 	AuthVersion           int64                      `json:"-" gorm:"type:bigint;not null;default:1;column:auth_version"`
+	PricingGroupVersion   int64                      `json:"-" gorm:"not null;default:0"` // Positive after a grant save or template initialization, even if grants are empty.
 	AdminPermissions      map[string]map[string]bool `json:"admin_permissions,omitempty" gorm:"-:all"`
 }
 
@@ -546,6 +548,27 @@ func GetUserById(id int, selectAll bool) (*User, error) {
 	return &user, err
 }
 
+// UserBrief 展示用的最小用户信息（迁移清单等场景）。
+type UserBrief struct {
+	Id          int    `json:"id"`
+	Username    string `json:"username"`
+	DisplayName string `json:"display_name"`
+	Group       string `json:"group"`
+}
+
+// GetUserBriefsByIds 按 id 批量取用户名 / 显示名 / 用户分组，不返回敏感字段。
+func GetUserBriefsByIds(ids []int) ([]UserBrief, error) {
+	if len(ids) == 0 {
+		return []UserBrief{}, nil
+	}
+	rows := make([]UserBrief, 0, len(ids))
+	err := DB.Model(&User{}).
+		Select([]string{"id", "username", "display_name", "group"}).
+		Where("id IN ?", ids).
+		Scan(&rows).Error
+	return rows, err
+}
+
 func GetUserIdByAffCode(affCode string) (int, error) {
 	if affCode == "" {
 		return 0, errors.New("affCode 为空！")
@@ -705,8 +728,16 @@ func MarkUserAsAgent(userId int) (string, error) {
 		ExpiredTime:    -1,
 		RemainQuota:    0,
 		UnlimitedQuota: true,
-		Group:          user.Group,
 		IsAgentToken:   true,
+	}
+	// v4 下 FixedPricingGroups=true 表示「令牌显式选了定价分组」，会拿令牌里的分组名
+	// 去撞用户的授权集。user.Group 是**用户分组名**，不是定价分组名：写进去会命中不到
+	// 授权，代理 apikey 直接 403。所以 v4 下留空分组，走「默认分组 + 全部授权」；
+	// 回滚态保持 HEAD 的用户分组占位语义。
+	if pricing_group_setting.IsPricingGroupV2ReadEnabled() {
+		token.FixedPricingGroups = true
+	} else {
+		token.Group = user.Group
 	}
 	if err := tx.Create(&token).Error; err != nil {
 		tx.Rollback()
@@ -817,12 +848,17 @@ func UnmarkUserAsAgent(userId int) error {
 	return nil
 }
 
-// SyncAgentTokenGroupTx 在同一事务内把代理 Token 的 Group 同步到新值。
+// SyncAgentTokenGroupTx 在旧读取路径下，于同一事务内把代理 Token 的 Group 同步到新值。
+// v4 下 token.group 表示定价分组而不是用户分组，用户组变更不能再覆盖它；
+// 此时直接跳过，由 user_pricing_groups 独立决定 token 的定价权限。
 // 使用 lockForUpdate 保证与调用方的用户 group 变更原子性，避免并发写入下的 user/token group 撕裂。
 // 返回被更新的 token key（用于事务提交后失效缓存），若无变更返回空串。
 // 缓存失效由调用方在事务 commit 后完成，避免事务回滚后写入脏缓存。
 func SyncAgentTokenGroupTx(tx *gorm.DB, userId int, newGroup string) (string, error) {
 	if tx == nil || userId == 0 {
+		return "", nil
+	}
+	if pricing_group_setting.IsPricingGroupV2ReadEnabled() {
 		return "", nil
 	}
 	var user User
@@ -1014,12 +1050,16 @@ func (user *User) Insert(inviterId int) error {
 				user.SetSetting(defaultSetting)
 			}
 
-			return tx.Create(user).Error
+			if err := tx.Create(user).Error; err != nil {
+				return err
+			}
+			return InitializeUserPricingGroupsFromTemplate(tx, user)
 		})
 	}); err != nil {
 		return err
 	}
 
+	InvalidatePricingGroupCaches()
 	user.finishInsert(inviterId)
 	return nil
 }
@@ -1079,7 +1119,10 @@ func (user *User) InsertWithTx(tx *gorm.DB, inviterId int) error {
 			user.SetSetting(defaultSetting)
 		}
 
-		return tx.Create(user).Error
+		if err := tx.Create(user).Error; err != nil {
+			return err
+		}
+		return InitializeUserPricingGroupsFromTemplate(tx, user)
 	})
 }
 
@@ -1115,8 +1158,8 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 }
 
 func (user *User) Update(updatePassword bool) error {
-	var previousAuthVersion int64
-	if err := DB.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Find(&previousAuthVersion).Error; err != nil {
+	var previous User
+	if err := DB.Select("auth_version", "group").Find(&previous, user.Id).Error; err != nil {
 		return err
 	}
 	if err := DB.Transaction(func(tx *gorm.DB) error {
@@ -1124,10 +1167,15 @@ func (user *User) Update(updatePassword bool) error {
 	}); err != nil {
 		return err
 	}
+	// 分组变化可能在事务里补了定价授权：提交后再失效一次，
+	// 避免事务内读到的旧授权被其他请求缓存下来。
+	if user.Group != "" && previous.Group != user.Group {
+		InvalidatePricingGroupCaches()
+	}
 	if err := updateUserCache(*user); err != nil {
 		return err
 	}
-	if user.AuthVersion > previousAuthVersion {
+	if user.AuthVersion > previous.AuthVersion {
 		_, err := RevokeAllUserSessions(user.Id, "user_security_changed")
 		return err
 	}
@@ -1144,9 +1192,16 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 	newUser := *user
 	current := User{}
-	if err = tx.First(&current, user.Id).Error; err != nil {
+	if newUser.Group != "" && pricing_group_setting.IsPricingGroupV2ReadEnabled() {
+		if err := lockPricingGroupsForUserGroupTemplate(tx, newUser.Group); err != nil {
+			return err
+		}
+	}
+	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
 		return err
 	}
+	// 必须在 Updates 之前取：tx.Model(&current).Updates(...) 会把新值回写进 current。
+	previousGroup := current.Group
 	// Updates(struct) ignores zero values. Match that behavior when deciding
 	// whether this request actually changes authentication-sensitive state;
 	// partial self-profile updates intentionally leave role/status/group empty.
@@ -1160,15 +1215,21 @@ func (user *User) UpdateWithTx(tx *gorm.DB, updatePassword bool) error {
 			return err
 		}
 	}
-	if err = tx.Model(&current).Omit("quota", "used_quota", "total_quota", "request_count", "auth_version").Updates(newUser).Error; err != nil {
+	if err = tx.Model(&current).Omit("quota", "used_quota", "total_quota", "request_count", "auth_version", "pricing_group_version").Updates(newUser).Error; err != nil {
 		return err
 	}
-	return tx.First(user, user.Id).Error
+	if err = tx.First(user, user.Id).Error; err != nil {
+		return err
+	}
+	if newUser.Group != "" {
+		return ApplyPricingGrantsOnGroupChange(tx, user, previousGroup)
+	}
+	return nil
 }
 
 func (user *User) Edit(updatePassword bool) error {
-	var previousAuthVersion int64
-	if err := DB.Model(&User{}).Where("id = ?", user.Id).Select("auth_version").Find(&previousAuthVersion).Error; err != nil {
+	var previous User
+	if err := DB.Select("auth_version", "group").Find(&previous, user.Id).Error; err != nil {
 		return err
 	}
 	if err := DB.Transaction(func(tx *gorm.DB) error {
@@ -1176,10 +1237,15 @@ func (user *User) Edit(updatePassword bool) error {
 	}); err != nil {
 		return err
 	}
+	// 分组变化可能在事务里补了定价授权：提交后再失效一次，
+	// 避免事务内读到的旧授权被其他请求缓存下来。
+	if user.Group != "" && previous.Group != user.Group {
+		InvalidatePricingGroupCaches()
+	}
 	if err := updateUserCache(*user); err != nil {
 		return err
 	}
-	if user.AuthVersion > previousAuthVersion {
+	if user.AuthVersion > previous.AuthVersion {
 		_, err := RevokeAllUserSessions(user.Id, "user_security_changed")
 		return err
 	}
@@ -1254,9 +1320,16 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	}
 
 	current := User{}
-	if err = tx.First(&current, user.Id).Error; err != nil {
+	if newUser.Group != "" && pricing_group_setting.IsPricingGroupV2ReadEnabled() {
+		if err := lockPricingGroupsForUserGroupTemplate(tx, newUser.Group); err != nil {
+			return err
+		}
+	}
+	if err = lockForUpdate(tx).First(&current, user.Id).Error; err != nil {
 		return err
 	}
+	// 必须在 Updates 之前取：tx.Model(&current).Updates(...) 会把新值回写进 current。
+	previousGroup := current.Group
 	authChanged := (updatePassword && current.Password != newUser.Password) || current.Group != newUser.Group
 	if authChanged {
 		newUser.AuthVersion, err = IncrementUserAuthVersionWithTx(tx, user.Id)
@@ -1267,7 +1340,10 @@ func (user *User) EditWithTx(tx *gorm.DB, updatePassword bool) error {
 	if err = tx.Model(&current).Updates(updates).Error; err != nil {
 		return err
 	}
-	return tx.First(user, user.Id).Error
+	if err = tx.First(user, user.Id).Error; err != nil {
+		return err
+	}
+	return ApplyPricingGrantsOnGroupChange(tx, user, previousGroup)
 }
 
 func (user *User) ClearBinding(bindingType string) error {
@@ -1324,6 +1400,7 @@ func (user *User) Delete() error {
 	}); err != nil {
 		return err
 	}
+	InvalidatePricingGroupCaches()
 	if err := publishCommittedUserAuthVersion(user.Id, nextAuthVersion); err != nil {
 		return err
 	}
@@ -1358,6 +1435,7 @@ func (user *User) HardDelete() error {
 	if err != nil {
 		return err
 	}
+	InvalidatePricingGroupCaches()
 	if err := publishCommittedUserAuthVersion(user.Id, deletedAuthVersion); err != nil {
 		common.SysError(fmt.Sprintf("failed to publish auth tombstone after hard deleting user %d: %v", user.Id, err))
 	}

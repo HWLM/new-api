@@ -12,7 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
-	"github.com/QuantumNous/new-api/setting/ratio_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 
 	"github.com/gin-gonic/gin"
 )
@@ -20,6 +20,9 @@ import (
 // validateAndNormalizeTokenGroups 校验 token 提交的分组列表,并把规整后的逗号分隔字符串写回 token.Group。
 // 返回非 nil 错误时,调用方应直接终止请求(错误已通过 i18n 翻译输出)。
 func validateAndNormalizeTokenGroups(c *gin.Context, token *model.Token) error {
+	// v4 是全局开关，直接定值即可：为了这个字段先查一次用户分组，会让
+	// 「创建空分组令牌」多一条 DB 依赖，查询抖动时连建令牌都会失败。
+	token.FixedPricingGroups = pricing_group_setting.IsPricingGroupV2ReadEnabled()
 	groups := token.GetGroups()
 	if len(groups) == 0 {
 		token.Group = ""
@@ -31,15 +34,20 @@ func validateAndNormalizeTokenGroups(c *gin.Context, token *model.Token) error {
 		common.ApiError(c, err)
 		return err
 	}
-	usableGroups := service.GetUserUsableGroups(userGroup, c.GetInt("role"))
+	usableGroups := service.GetUserUsableGroups(userId, userGroup, c.GetInt("role"))
+	v4 := token.FixedPricingGroups
 	for _, g := range groups {
 		if _, ok := usableGroups[g]; !ok {
 			common.ApiErrorI18n(c, i18n.MsgTokenGroupUnauthorized, map[string]any{"Group": g})
 			return fmt.Errorf("group unauthorized: %s", g)
 		}
-		if !ratio_setting.ContainsGroupRatio(g) && g != "auto" {
+		if !service.IsBillingGroupAvailable(g, v4) {
 			common.ApiErrorI18n(c, i18n.MsgTokenGroupDeprecated, map[string]any{"Group": g})
 			return fmt.Errorf("group deprecated: %s", g)
+		}
+		if !service.CanUseBillingGroup(usableGroups, g, v4) {
+			common.ApiErrorI18n(c, i18n.MsgTokenGroupUnauthorized, map[string]any{"Group": g})
+			return fmt.Errorf("group unauthorized: %s", g)
 		}
 	}
 	token.Group = strings.Join(groups, ",")
@@ -326,6 +334,7 @@ func AddToken(c *gin.Context) {
 		ModelLimits:        token.ModelLimits,
 		AllowIps:           token.AllowIps,
 		Group:              token.Group,
+		FixedPricingGroups: token.FixedPricingGroups,
 		CrossGroupRetry:    token.CrossGroupRetry,
 	}
 	err = cleanToken.Insert()
@@ -412,6 +421,7 @@ func UpdateToken(c *gin.Context) {
 			return
 		}
 	}
+	groupChanged := false
 	if statusOnly != "" {
 		cleanToken.Status = token.Status
 	} else {
@@ -425,10 +435,16 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.ModelLimitsEnabled = token.ModelLimitsEnabled
 		cleanToken.ModelLimits = token.ModelLimits
 		cleanToken.AllowIps = token.AllowIps
+		if cleanToken.Group != token.Group {
+			groupChanged = true
+			cleanToken.FixedPricingGroups = token.FixedPricingGroups
+			cleanToken.LegacyGroupCandidates = nil
+			cleanToken.LegacyGroupPlaceholder = nil
+		}
 		cleanToken.Group = token.Group
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 	}
-	err = cleanToken.Update()
+	err = cleanToken.Update(groupChanged)
 	if err != nil {
 		common.ApiError(c, err)
 		return

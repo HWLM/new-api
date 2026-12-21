@@ -44,9 +44,9 @@ const (
 // 与 logs 的关系：授信仍然会照常写一条 quota_type=授信 的 logs（额度变动需要审计），
 // 这张表是面向报表的冗余记录；回款只写这张表（不改额度，logs 不再写）。
 type CreditRecord struct {
-	Id     int     `json:"id" gorm:"primaryKey"`
-	UserId int     `json:"user_id" gorm:"index;index:idx_credit_records_user_type,priority:1"`
-	Type   int     `json:"type" gorm:"index:idx_credit_records_user_type,priority:2"` // 1=授信 2=回款
+	Id     int `json:"id" gorm:"primaryKey"`
+	UserId int `json:"user_id" gorm:"index;index:idx_credit_records_user_type,priority:1"`
+	Type   int `json:"type" gorm:"index:idx_credit_records_user_type,priority:2"` // 1=授信 2=回款
 	// Amount 操作金额（人民币 ¥）。正数为发生额（新增授信 / 登记回款），
 	// 负数为冲回：管理员「调整额度-减少」且类型=授信时写入负数，
 	// 于是所有 SUM(amount) 聚合天然得到净额，不需要各自再减一次。

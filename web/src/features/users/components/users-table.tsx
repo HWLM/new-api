@@ -16,7 +16,6 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useEffect, useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import {
@@ -30,11 +29,10 @@ import {
   getSortedRowModel,
   useReactTable,
 } from '@tanstack/react-table'
-import dayjs from '@/lib/dayjs'
-import { useMediaQuery } from '@/hooks'
+import { useEffect, useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import { useTableUrlState } from '@/hooks/use-table-url-state'
+
 import {
   DISABLED_ROW_DESKTOP,
   DISABLED_ROW_MOBILE,
@@ -42,7 +40,11 @@ import {
 } from '@/components/data-table'
 import { DatePicker } from '@/components/date-picker'
 import { Label } from '@/components/ui/label'
-import { getGroups, getUsers, searchUsers } from '../api'
+import { useMediaQuery } from '@/hooks'
+import { useTableUrlState } from '@/hooks/use-table-url-state'
+import dayjs from '@/lib/dayjs'
+
+import { getUserGroups, getUsers, searchUsers } from '../api'
 import {
   USER_STATUS,
   getUserStatusOptions,
@@ -177,17 +179,19 @@ export function UsersTable() {
     })
   }
 
-  // 加载分组列表，作为 toolbar group filter 的 options 来源
-  const { data: groupListData } = useQuery({
-    queryKey: ['user-groups'],
-    queryFn: () => getGroups(),
+  // 加载用户分组名，作为 toolbar group filter 的 options 来源。
+  // 筛选的是 users.group：不能用 /api/group/（v4 下返回定价分组名，两者对不上）。
+  // 与用户抽屉共用 ['user-group-names']（同为 string[]），定价面板改模板时会一起失效。
+  const { data: userGroupNames } = useQuery({
+    queryKey: ['user-group-names'],
+    queryFn: getUserGroups,
     staleTime: 5 * 60_000,
     meta: { skipGlobalErrorPage: true },
   })
-  const groupOptions = useMemo(() => {
-    const list = groupListData?.success ? groupListData.data ?? [] : []
-    return list.map((g) => ({ label: g, value: g }))
-  }, [groupListData])
+  const groupOptions = useMemo(
+    () => (userGroupNames ?? []).map((g) => ({ label: g, value: g })),
+    [userGroupNames]
+  )
 
   // Fetch data with React Query
   const { data, isLoading, isFetching } = useQuery({

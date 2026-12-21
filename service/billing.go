@@ -63,6 +63,10 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 		return apiErr
 	}
 	relayInfo.Billing = session
+	if relayInfo.GroupRatioResolved {
+		ratio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+		relayInfo.PreConsumedGroupRatio = &ratio
+	}
 	return nil
 }
 
@@ -72,7 +76,30 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 
 // SettleBilling 执行计费结算。如果 RelayInfo 上有 BillingSession 则通过 session 结算，
 // 否则回退到旧的 PostConsumeQuota 路径（兼容按次计费等场景）。
+// ReserveTaskQuota 补齐切换分组后的任务预扣，资金不足时不上送。
+func ReserveTaskQuota(info *relaycommon.RelayInfo) *types.NewAPIError {
+	if info.QuotaClamp != nil {
+		return types.NewErrorWithStatusCode(info.QuotaClamp, types.ErrorCodeModelPriceError,
+			http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	session, ok := info.Billing.(*BillingSession)
+	if !ok {
+		return types.NewError(fmt.Errorf("task billing session is unavailable"), types.ErrorCodeUpdateDataError, types.ErrOptionWithSkipRetry())
+	}
+	if err := session.Reserve(info.PriceData.Quota); err != nil {
+		return reserveError(err)
+	}
+	return nil
+}
+
 func SettleBilling(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, actualQuota int) error {
+	if relayInfo.GroupRatioResolved {
+		ratio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
+		if snapshot := relayInfo.TieredBillingSnapshot; snapshot != nil {
+			ratio = snapshot.GroupRatio
+		}
+		relayInfo.SettlementGroupRatio = &ratio
+	}
 	if relayInfo.Billing != nil {
 		preConsumed := relayInfo.Billing.GetPreConsumedQuota()
 		delta := actualQuota - preConsumed

@@ -10,12 +10,14 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
+	"github.com/QuantumNous/new-api/i18n"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/config"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
@@ -35,6 +37,175 @@ type userModelsResponse struct {
 	Data    []string `json:"data"`
 }
 
+func TestPreferredModelOwnersExcludeHistoricalBindingsAndDisabledGroups(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.Create(&[]model.PricingGroup{
+		{Name: "enabled-owner", Status: model.PricingGroupStatusEnabled},
+		{Name: "disabled-owner", Status: model.PricingGroupStatusDisabled},
+	}).Error)
+	high := int64(100)
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 91, Type: constant.ChannelTypeOpenAI, Status: common.ChannelStatusEnabled},
+		{Id: 92, Type: constant.ChannelTypeAnthropic, Status: common.ChannelStatusEnabled},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "enabled-owner", Model: "owner-test", ChannelId: 91, Enabled: true},
+		{Group: "enabled-owner", Model: "owner-test", ChannelId: 92, Enabled: true, Source: "pricing_bound", Priority: &high},
+		{Group: "disabled-owner", Model: "owner-test", ChannelId: 92, Enabled: true, Priority: &high},
+	}).Error)
+	owners, err := model.GetPreferredModelOwnerChannelTypes([]string{"owner-test"}, []string{"enabled-owner", "disabled-owner"}, true)
+	require.NoError(t, err)
+	assert.Equal(t, constant.ChannelTypeOpenAI, owners["owner-test"])
+	owners, err = model.GetPreferredModelOwnerChannelTypes([]string{"owner-test"}, []string{"disabled-owner"}, false)
+	require.NoError(t, err)
+	assert.Equal(t, constant.ChannelTypeAnthropic, owners["owner-test"])
+}
+
+func TestPricingGroupBaseDecreaseErrorUsesRequestLanguage(t *testing.T) {
+	require.NoError(t, i18n.Init())
+	for _, lang := range []string{i18n.LangEn, i18n.LangZhCN, i18n.LangZhTW} {
+		t.Run(lang, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			common.SetContextKey(c, constant.ContextKeyUserSetting, dto.UserSetting{Language: lang})
+			message := pricingGroupErrorMessage(c, fmt.Errorf("wrapped: %w", &model.PricingGroupBaseDecreaseError{GroupName: "VIP"}))
+			assert.Contains(t, message, "VIP")
+			assert.NotContains(t, message, i18n.MsgPricingGroupBaseDecreaseInvalid)
+			if lang == i18n.LangEn {
+				assert.Contains(t, message, "Lowering the base ratio")
+			}
+		})
+	}
+}
+
+func TestPricingCatalogUsesRoutableAuthorizedGroups(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	model.InvalidatePricingGroupCaches()
+	t.Cleanup(model.InvalidatePricingGroupCaches)
+	group := model.PricingGroup{Name: "price-public", Status: model.PricingGroupStatusEnabled}
+	require.NoError(t, db.Create(&group).Error)
+	require.NoError(t, db.Create(&[]model.Channel{
+		{Id: 81, Group: group.Name, Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeOpenAI},
+		{Id: 82, Group: "other-group", Status: common.ChannelStatusEnabled, Type: constant.ChannelTypeAnthropic},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: group.Name, Model: "available", ChannelId: 81, Enabled: true},
+		{Group: group.Name, Model: "available", ChannelId: 82, Enabled: true, Source: "pricing_bound"},
+		{Group: group.Name, Model: "unbound", ChannelId: 82, Enabled: true, Source: "pricing_bound"},
+		{Group: group.Name, Model: "unselected", ChannelId: 81, Enabled: true},
+	}).Error)
+	pricing := []model.Pricing{
+		{ModelName: "available", EnableGroup: []string{group.Name, "price-private"},
+			SupportedEndpointTypes: []constant.EndpointType{constant.EndpointTypeOpenAI, constant.EndpointTypeAnthropic}},
+		{ModelName: "unbound", EnableGroup: []string{group.Name}},
+		{ModelName: "unselected", EnableGroup: []string{group.Name}},
+	}
+	visible := map[string]string{group.Name: "Price public"}
+	result := filterPricingByUsableGroups(pricing, visible, true)
+	require.Len(t, result, 2)
+	assert.Equal(t, "available", result[0].ModelName)
+	assert.Equal(t, []string{group.Name}, result[0].EnableGroup)
+	assert.Equal(t, []constant.EndpointType{constant.EndpointTypeOpenAI}, result[0].SupportedEndpointTypes)
+	assert.Equal(t, "unselected", result[1].ModelName)
+	assert.Len(t, pricing[0].SupportedEndpointTypes, 2)
+	assert.Equal(t, []string{group.Name, "price-private"}, pricing[0].EnableGroup)
+	// 用户 2026-12-12 16:38「回滚」裁定：legacy/回滚态恢复 HEAD 完整列表展示——
+	// 命中授权的模型返回原始完整 EnableGroup，不再裁剪（展示≠请求授权）。
+	assert.Equal(t, []string{group.Name, "price-private"}, filterPricingByUsableGroups(pricing, visible, false)[0].EnableGroup)
+}
+
+func TestPricingGroupUpdateUsesChannelConfiguration(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Log{}))
+	model.InvalidatePricingGroupCaches()
+	t.Cleanup(model.InvalidatePricingGroupCaches)
+	configured := model.Channel{Id: 81, Group: "configured", Status: common.ChannelStatusEnabled, Models: "configured-model"}
+	require.NoError(t, db.Create(&configured).Error)
+	require.NoError(t, configured.AddAbilities(db))
+	require.NoError(t, db.Create(&model.Channel{Id: 82, Group: "other", Status: common.ChannelStatusEnabled, Models: "other-model"}).Error)
+	engine := gin.New()
+	engine.POST("/pricing_groups", CreatePricingGroup)
+	engine.PUT("/pricing_groups/:id", UpdatePricingGroup)
+	engine.GET("/pricing_groups/:id", GetPricingGroupDetail)
+	post := func(method, path, body string) {
+		t.Helper()
+		w := httptest.NewRecorder()
+		engine.ServeHTTP(w, httptest.NewRequest(method, path, strings.NewReader(body)))
+		var result struct{ Success bool }
+		require.NoError(t, common.Unmarshal(w.Body.Bytes(), &result))
+		require.True(t, result.Success, w.Body.String())
+	}
+	post(http.MethodPost, "/pricing_groups", `{"name":"empty-create","default_ratio":1,"channel_ids":[81],"model_names":[]}`)
+	created, err := model.GetPricingGroupByName("empty-create")
+	require.NoError(t, err)
+	assert.Empty(t, model.GetRoutablePricingGroupModels(created.Name))
+
+	group := model.PricingGroup{Name: "configured", DefaultRatio: 1, Status: model.PricingGroupStatusEnabled}
+	require.NoError(t, db.Create(&group).Error)
+	post(http.MethodPut, fmt.Sprintf("/pricing_groups/%d", group.Id), `{"name":"configured","default_ratio":2,"channel_ids":[82],"model_names":[]}`)
+	assert.Equal(t, []string{"configured-model"}, model.GetRoutablePricingGroupModels(group.Name))
+	detail := httptest.NewRecorder()
+	engine.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, fmt.Sprintf("/pricing_groups/%d", group.Id), nil))
+	var response struct {
+		Success bool
+		Data    pricingGroupDetailResp
+	}
+	require.NoError(t, common.Unmarshal(detail.Body.Bytes(), &response))
+	require.True(t, response.Success, detail.Body.String())
+	require.Len(t, response.Data.Channels, 1)
+	assert.Equal(t, 81, response.Data.Channels[0].Id)
+	available, err := service.CheckPricingGroupAvailability(group.Name)
+	require.NoError(t, err)
+	assert.True(t, available)
+}
+
+func TestV4ModelDiscoveryIntersectsGroupAndTokenGrants(t *testing.T) {
+	db := setupModelListControllerTestDB(t)
+	withSelfUseModeEnabled(t)
+	require.NoError(t, db.AutoMigrate(&model.PricingGroup{}, &model.UserPricingGroup{}))
+	previous := pricing_group_setting.IsPricingGroupV2ReadEnabled()
+	pricing_group_setting.SetPricingGroupV2ReadEnabled(true)
+	model.InvalidatePricingGroupCaches()
+	t.Cleanup(func() {
+		pricing_group_setting.SetPricingGroupV2ReadEnabled(previous)
+		model.InvalidatePricingGroupCaches()
+	})
+
+	group := model.PricingGroup{Name: "catalog-grant", Status: model.PricingGroupStatusEnabled}
+	require.NoError(t, db.Create(&group).Error)
+	require.NoError(t, db.Create(&model.UserPricingGroup{UserId: 42, GroupName: group.Name, Visible: true}).Error)
+	channels := []model.Channel{
+		{Id: 82, Group: group.Name, Status: common.ChannelStatusEnabled, Models: "gpt-4,gpt-4o"},
+		{Id: 83, Group: group.Name, Status: common.ChannelStatusEnabled, Models: "gpt-3.5-turbo"},
+	}
+	require.NoError(t, db.Create(&channels).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: group.Name, Model: "gpt-4", ChannelId: 82, Enabled: true},
+		{Group: group.Name, Model: "gpt-4o", ChannelId: 82, Enabled: true},
+		{Group: group.Name, Model: "gpt-3.5-turbo", ChannelId: 83, Enabled: true},
+	}).Error)
+
+	engine := gin.New()
+	engine.Use(func(c *gin.Context) {
+		c.Set("id", 42)
+		c.Set("role", common.RoleCommonUser)
+		common.SetContextKey(c, constant.ContextKeyUserGroup, "legacy-group")
+		common.SetContextKey(c, constant.ContextKeyTokenModelLimitEnabled, true)
+		common.SetContextKey(c, constant.ContextKeyTokenModelLimit, map[string]bool{"gpt-4": true})
+	})
+	engine.GET("/v1/models", func(c *gin.Context) { ListModels(c, constant.ChannelTypeOpenAI) })
+	engine.GET("/v1/models/:model", func(c *gin.Context) { RetrieveModel(c, constant.ChannelTypeOpenAI) })
+
+	list := httptest.NewRecorder()
+	engine.ServeHTTP(list, httptest.NewRequest(http.MethodGet, "/v1/models", nil))
+	models := decodeListModelsPayload(t, list).Data
+	require.Len(t, models, 1)
+	assert.Equal(t, "gpt-4", models[0].Id)
+
+	detail := httptest.NewRecorder()
+	engine.ServeHTTP(detail, httptest.NewRequest(http.MethodGet, "/v1/models/gpt-3.5-turbo", nil))
+	assert.Contains(t, detail.Body.String(), "model_not_found")
+}
+
 func setupModelListControllerTestDB(t *testing.T) *gorm.DB {
 	t.Helper()
 
@@ -50,7 +221,8 @@ func setupModelListControllerTestDB(t *testing.T) *gorm.DB {
 	model.DB = db
 	model.LOG_DB = db
 
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{}))
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Channel{}, &model.Ability{}, &model.Model{}, &model.Vendor{},
+		&model.PricingGroup{}, &model.UserPricingGroup{}))
 
 	t.Cleanup(func() {
 		sqlDB, err := db.DB()

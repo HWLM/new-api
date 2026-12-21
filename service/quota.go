@@ -23,6 +23,53 @@ import (
 	"github.com/shopspring/decimal"
 )
 
+// ResolveRelayGroupRatio 返回本次请求的生效倍率与来源（v4 唯一解析入口）。
+//
+// V4 在同一分组内冻结首次计价的倍率：请求进行中管理员改倍率，不影响在途请求。
+// 重试换到其他已授权分组的渠道时，按新分组重新计价并记录切换，
+// 保证「计费倍率」与「实际服务的渠道分组」一致；预扣差额由
+// ReserveForSwitchedGroup / PrepareTieredBillingForSelectedGroup 补齐。
+// 旧计价模式继续按重试实际选中的分组解析。
+//
+// 定价分组表读取失败时返回错误而不是退回 1.0：按 1.0 预扣等于算错账，
+// 调用方必须失败关闭（可重试的服务端错误），让客户端重试。
+func ResolveRelayGroupRatio(ctx *gin.Context, relayInfo *relaycommon.RelayInfo) (float64, string, error) {
+	if relayInfo.GroupRatioFrozen {
+		selected := relayInfo.SelectedRoutingGroup(ctx)
+		if selected == "" || selected == relayInfo.GroupRatioGroup {
+			return relayInfo.GroupRatioSnapshot, relayInfo.GroupRatioSource, nil
+		}
+		ratio, source, mode, err := effectiveGroupRatioForModeE(relayInfo.UserId, relayInfo.UserGroup, selected, true)
+		if err != nil {
+			return 0, "", err
+		}
+		if relayInfo.GroupRatioSwitchedFrom == "" {
+			relayInfo.GroupRatioSwitchedFrom = relayInfo.GroupRatioGroup
+		}
+		relayInfo.GroupRatioSnapshot = ratio
+		relayInfo.GroupRatioSource = source
+		relayInfo.GroupRatioMode = mode
+		relayInfo.GroupRatioGroup = selected
+		relayInfo.UsingGroup = selected
+		return ratio, source, nil
+	}
+	if resolved := relayInfo.ResolveUsingGroup(ctx); resolved != "" && resolved != relayInfo.UsingGroup {
+		relayInfo.UsingGroup = resolved
+	}
+	v4 := RequestUsesV4Pricing(ctx, relayInfo.UserId, relayInfo.UserGroup)
+	ratio, source, mode, err := effectiveGroupRatioForModeE(relayInfo.UserId, relayInfo.UserGroup, relayInfo.UsingGroup, v4)
+	if err != nil {
+		return 0, "", err
+	}
+	relayInfo.GroupRatioSnapshot = ratio
+	relayInfo.GroupRatioSource = source
+	relayInfo.GroupRatioMode = mode
+	relayInfo.GroupRatioGroup = relayInfo.UsingGroup
+	relayInfo.GroupRatioResolved = true
+	relayInfo.GroupRatioFrozen = v4
+	return ratio, source, nil
+}
+
 func ensureTokenPeriodQuotaAvailable(token *model.Token, quota int, now time.Time) error {
 	if token == nil || quota <= 0 {
 		return nil
@@ -125,20 +172,19 @@ func PreWssConsumeQuota(ctx *gin.Context, relayInfo *relaycommon.RelayInfo, usag
 	textOutTokens := usage.OutputTokenDetails.TextTokens
 	audioInputTokens := usage.InputTokenDetails.AudioTokens
 	audioOutTokens := usage.OutputTokenDetails.AudioTokens
-	groupRatio := ratio_setting.GetGroupRatio(relayInfo.UsingGroup)
 	modelRatio, _, _ := ratio_setting.GetModelRatio(modelName)
 
-	// ⛔ 与预扣（relay/helper.HandleGroupRatio）走同一个解析函数，保证三处同源。
-	if resolved := relayInfo.ResolveUsingGroup(ctx); resolved != "" {
-		groupRatio = ratio_setting.GetGroupRatio(resolved)
-		logger.LogDebug(ctx, "final group ratio: %f", groupRatio)
-		relayInfo.UsingGroup = resolved
+	// ⛔ v4：与预扣（relay/helper.HandleGroupRatio）走同一个取值函数，
+	// 并复用请求开始时的倍率快照，保证预扣 / 结算 / 日志三处同源。
+	actualGroupRatio, _, ratioErr := ResolveRelayGroupRatio(ctx, relayInfo)
+	if ratioErr != nil {
+		return ratioErr
 	}
-
-	actualGroupRatio := groupRatio
-	userGroupRatio, ok := ratio_setting.GetGroupGroupRatio(relayInfo.UserGroup, relayInfo.UsingGroup)
-	if ok {
-		actualGroupRatio = userGroupRatio
+	relayInfo.PriceData.GroupRatioInfo.GroupRatio = actualGroupRatio
+	if relayInfo.GroupRatioResolved {
+		// WSS 不走 SettleBilling：在这里补结算倍率快照，日志一致性断言才能覆盖音频流。
+		ratio := actualGroupRatio
+		relayInfo.SettlementGroupRatio = &ratio
 	}
 
 	quotaInfo := QuotaInfo{

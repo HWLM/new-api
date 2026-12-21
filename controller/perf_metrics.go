@@ -98,7 +98,7 @@ func filterGroupsByCurrentUser(c *gin.Context, groups []perfmetrics.GroupResult)
 		})
 	}
 
-	usableGroups := service.GetUserUsableGroupsForDisplay(userGroup, userRole)
+	usableGroups := service.GetUserUsableGroupsForDisplay(c.GetInt("id"), userGroup, userRole)
 	return lo.Filter(groups, func(g perfmetrics.GroupResult, _ int) bool {
 		if g.Group == "auto" {
 			return true

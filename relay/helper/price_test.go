@@ -80,6 +80,7 @@ func TestModelPriceHelperTieredPreConsumeMaxTokensFallback(t *testing.T) {
 		"billing_setting.billing_expr":    `{"tiered-fallback-model":"tier(\"base\", p * 3 + c * 15)"}`,
 		"group_ratio_setting.group_ratio": `{"default":1,"free":0}`,
 	}))
+	withGroupRatios(t, `{"default":1,"free":0}`)
 
 	const promptTokens = 1000
 

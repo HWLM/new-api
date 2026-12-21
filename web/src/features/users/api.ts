@@ -200,6 +200,15 @@ export async function getGroups(): Promise<ApiResponse<string[]>> {
   return res.data
 }
 
+export async function getUserGroups(): Promise<string[]> {
+  // 只读接口（仅需管理员身份）：不能依赖 pricing_group_write 权限，
+  // 否则无写权限的管理员打开抽屉就 403、分组下拉只剩 default。
+  const res = await api.get('/api/group/user_groups')
+  const names = res.data?.data as string[] | undefined
+  // 失败/空列表不再伪造 ['default']：否则管理员会把用户误改到 default 分组。
+  return Array.isArray(names) ? names : []
+}
+
 /**
  * Get the permission catalog (resources, actions, and role baselines).
  * Source of truth lives in the backend authz package.
@@ -393,5 +402,112 @@ export async function getVipStatsTrend(
   const res = await api.get(`/api/vip_stats/trend?${qs.toString()}`, {
     headers: { 'X-VIP-Stats-Password': password },
   })
+  return res.data
+}
+
+// ============================================================================
+// 分组与授信 v4：用户级可见定价分组 / 倍率
+// ============================================================================
+
+export interface UserPricingGroupAdminRow {
+  group_name: string
+  description: string
+  default_ratio: number
+  /** 分组成本倍率基线；0 表示未配置。用于行内「低于成本」标记。 */
+  cost_ratio: number
+  status: number
+  user_selectable: boolean
+  visible: boolean
+  pricing_mode: 'fixed' | 'spread'
+  ratio_override: number | null
+  ratio_spread: number | null
+  effective_ratio: number
+  has_ability: boolean
+  is_default: boolean
+  channel_count: number
+  model_count: number
+}
+
+/**
+ * 某用户对全部定价分组的勾选与倍率（管理员）。
+ * version 是授权集合的版本号，保存时要带回，用于并发保护。
+ */
+export async function getUserPricingGroups(id: number): Promise<
+  ApiResponse<UserPricingGroupAdminRow[]> & {
+    version?: number
+    allow_zero_ratio?: boolean
+    /** 被后端过滤掉的分组数（既未授权给该用户、也不再开放新授权）。 */
+    hidden_group_count?: number
+    /** 当前是否走定价分组 v4 读路径：普通管理员也能拿到，不依赖仅超管可读的 /api/option/。 */
+    pricing_group_v2_read?: boolean
+  }
+> {
+  const res = await api.get(`/api/user/${id}/pricing_groups`)
+  return res.data
+}
+
+/**
+ * 保存某用户的可见定价分组与倍率（管理员，唯一写入口）。
+ * version 取自读取时返回的版本号；不一致时后端拒绝覆盖。
+ * 返回 warnings：勾选了但当下没有可用渠道的分组（可见≠有货）。
+ */
+export async function updateUserPricingGroups(
+  id: number,
+  rows: {
+    group_name: string
+    visible: boolean
+    pricing_mode: 'fixed' | 'spread'
+    ratio_override: number | null
+    ratio_spread: number | null
+    is_default: boolean
+  }[],
+  version: number
+): Promise<
+  ApiResponse<{
+    warnings?: string[]
+    disabled_warnings?: string[]
+    cost_warnings?: string[]
+  }> & {
+    code?: string
+    // 后端在顶层返回「可见但无可用渠道」的分组，data 里也有一份。
+    warnings?: string[]
+    disabled_warnings?: string[]
+    cost_warnings?: string[]
+  }
+> {
+  // 业务失败（如版本冲突）由调用方统一提示，避免全局拦截器再弹一次重复 toast。
+  const res = await api.put(
+    `/api/user/${id}/pricing_groups`,
+    { rows, version },
+    { skipBusinessError: true }
+  )
+  return res.data
+}
+
+/**
+ * 按用户批量套用：把源用户的可见分组与倍率整表复制给目标用户。
+ */
+export async function copyUserPricingGroups(
+  id: number,
+  sourceUserId: number
+): Promise<ApiResponse<unknown> & { version?: number }> {
+  const res = await api.post(
+    `/api/user/${id}/pricing_groups/copy_from`,
+    { source_user_id: sourceUserId },
+    { skipBusinessError: true }
+  )
+  return res.data
+}
+
+// 按用户分组批量套用：把源用户的授权套给该用户分组下的全部用户。
+export async function batchCopyUserPricingGroups(
+  sourceUserId: number,
+  userGroup: string
+): Promise<ApiResponse<unknown> & { applied?: number }> {
+  const res = await api.post(
+    '/api/user/batch_pricing_groups',
+    { source_user_id: sourceUserId, user_group: userGroup },
+    { skipBusinessError: true }
+  )
   return res.data
 }
