@@ -27,6 +27,12 @@ type ChannelSettings struct {
 	// thinking-preserving max_tokens truncation. Only effective when PureClaude is
 	// also on. Off by default.
 	PureClaudeKiroCompat bool `json:"pure_claude_kiro_compat,omitempty"`
+	// ClaudeIDSanitization masks the Message ID, Tool Use ID and Request ID in
+	// Claude /v1/messages responses with stable HMAC aliases that keep the
+	// official Claude format and length; tool use IDs are restored automatically
+	// before the next request is sent upstream. Only effective when PureClaude is
+	// also on. Off by default.
+	ClaudeIDSanitization bool `json:"claude_id_sanitization,omitempty"`
 	// IdentityOverride appends an instruction telling the model to answer
 	// identity questions as Claude made by Anthropic, hiding the upstream
 	// proxy's own product identity. Only effective when PureClaude is also on.

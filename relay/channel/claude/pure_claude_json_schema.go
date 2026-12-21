@@ -817,6 +817,7 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 			data = string(b)
 		}
 		if info.RelayFormat == types.RelayFormatClaude {
+			data = SanitizeClaudeStreamEventData(c, info, data)
 			helper.ClaudeChunkData(c, ev.resp, data)
 			return nil
 		}

@@ -290,6 +290,7 @@ export const channelFormSchema = z
     pass_through_body_enabled: z.boolean().optional(),
     pure_claude: z.boolean().optional(),
     pure_claude_kiro_compat: z.boolean().optional(),
+    claude_id_sanitization: z.boolean().optional(),
     identity_override: z.boolean().optional(),
     signature_guard: z.enum(['off', 'observe', 'enforce']).optional(),
     enforce_max_tokens: z.boolean().optional(),
@@ -552,6 +553,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   pass_through_body_enabled: false,
   pure_claude: false,
   pure_claude_kiro_compat: false,
+  claude_id_sanitization: false,
   identity_override: false,
   signature_guard: 'off',
   enforce_max_tokens: ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
@@ -619,6 +621,7 @@ export function transformChannelToFormDefaults(
     pass_through_body_enabled: false,
     pure_claude: false,
     pure_claude_kiro_compat: false,
+    claude_id_sanitization: false,
     identity_override: false,
     signature_guard: 'off' as 'off' | 'observe' | 'enforce',
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
@@ -648,6 +651,7 @@ export function transformChannelToFormDefaults(
         pass_through_body_enabled: parsed.pass_through_body_enabled || false,
         pure_claude: parsed.pure_claude || false,
         pure_claude_kiro_compat: parsed.pure_claude_kiro_compat === true,
+        claude_id_sanitization: parsed.claude_id_sanitization === true,
         identity_override: parsed.identity_override === true,
         signature_guard:
           parsed.signature_guard === 'observe' ||
@@ -892,6 +896,7 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     pass_through_body_enabled: formData.pass_through_body_enabled || false,
     pure_claude: formData.pure_claude || false,
     pure_claude_kiro_compat: formData.pure_claude_kiro_compat === true,
+    claude_id_sanitization: formData.claude_id_sanitization === true,
     identity_override: formData.identity_override === true,
     signature_guard: formData.signature_guard || 'off',
     // 表单里显示的值原样写入，不因取默认值而省略，

@@ -44,6 +44,35 @@ func GetJsonType(data json.RawMessage) string {
 	}
 }
 
+// DecodeJsonValue decodes one complete JSON value from data, keeping numbers as
+// json.Number so large integers survive a decode/encode round trip. It reports
+// false on malformed JSON or trailing non-whitespace content.
+func DecodeJsonValue(data []byte) (any, bool) {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.UseNumber()
+	var value any
+	if err := dec.Decode(&value); err != nil {
+		return nil, false
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return nil, false
+	}
+	return value, true
+}
+
+// MarshalNoEscapeHTML marshals v like Marshal but does not HTML-escape <, > and &,
+// so text payloads keep their original characters.
+func MarshalNoEscapeHTML(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // JsonRawMessageToString returns JSON strings as their decoded value and other JSON values as raw text.
 func JsonRawMessageToString(data json.RawMessage) string {
 	trimmed := bytes.TrimSpace(data)

@@ -338,6 +338,9 @@ func migrateDB() error {
 		&DistillDetectHit{},
 		// Jev 判定服务的调用流水（每次真实调用一行，失败也记）。
 		&DistillJevCall{},
+		// Claude 响应标识脱敏的部署级 HMAC 密钥与工具 ID 逆向映射。
+		&ClaudeIDSettings{},
+		&ClaudeIDAlias{},
 	)
 	if err != nil {
 		return err

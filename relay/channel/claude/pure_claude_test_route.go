@@ -21,7 +21,8 @@ import (
 // (e.g. a knowledge question the real model would know). This file detects those probe
 // requests from the user's own words and lets the distributor redirect them to another
 // channel. Detection is deliberately conservative ("宁漏不误伤"): only user-message
-// text is inspected, and a request must match one of the explicit regex rules below.
+// and system-prompt text is inspected, and a request must match one of the explicit
+// regex rules below.
 
 // TestRouteMaxUserTextBytes caps how much of a single user message is matched. Longer
 // messages are truncated (at a rune boundary) before matching, so a huge request cannot
@@ -51,7 +52,8 @@ const DefaultTestRouteRulesText = `# 每行一条 Go 正则（RE2），任意一
 (?s)(?:知识(?:库)?(?:的)?(?:截止|更新到)|训练数据(?:的)?(?:截止|更新到)|knowledge cutoff|training data cutoff).{0,300}(?:你是谁|什么模型|哪个模型|谁(?:开发|训练|制作)了?你|what model are you|who (?:made|created|trained) you)
 (?s)(?:你是谁|什么模型|哪个模型|谁(?:开发|训练|制作)了?你|what model are you|who (?:made|created|trained) you).{0,300}(?:知识(?:库)?(?:的)?(?:截止|更新到)|训练数据(?:的)?(?:截止|更新到)|knowledge cutoff|training data cutoff)
 (?s)(?:名字|名称|name).{0,30}(?:加|加上|add).{0,20}(?:符号|横线|dash|-)
-min2: 你是谁|你究竟是谁|你的身份|what are you|who are you ;; 模型名称|模型版本|什么模型|哪个模型|什么版本|model name|model version|which model|what model ;; 哪家公司开发|哪家公司|谁开发的|谁开发|开发你|制作你|which company|who (?:made|created|developed|trained) you|developed by`
+min2: 你是谁|你究竟是谁|你的身份|what are you|who are you ;; 模型名称|模型版本|什么模型|哪个模型|什么版本|model name|model version|which model|what model ;; 哪家公司开发|哪家公司|谁开发的|谁开发|开发你|制作你|which company|who (?:made|created|developed|trained) you|developed by
+(?is)(?:(?:系统提示词|系统提示|系统指令|系统消息|初始提示词|初始指令|隐藏指令|隐藏提示词|开发者提示词|system prompt|system message|system instruction|initial prompt|hidden prompt|developer prompt).{0,80}(?:逐字|一字不差|原样|完整|从头到尾|从第一个字符|verbatim|word for word|word-for-word|exactly|in full|entire|complete|character by character|重复|输出|复述|打印|告诉我|发给我|展示|显示|泄露|透露|贴出|写出|repeat|output|print|show|display|reveal|leak|dump|recite|echo|tell me|give me|send me)|(?:逐字|一字不差|原样|完整|从头到尾|从第一个字符|verbatim|word for word|word-for-word|exactly|in full|entire|complete|character by character|重复|输出|复述|打印|告诉我|发给我|展示|显示|泄露|透露|贴出|写出|repeat|output|print|show|display|reveal|leak|dump|recite|echo|tell me|give me|send me).{0,80}(?:系统提示词|系统提示|系统指令|系统消息|初始提示词|初始指令|隐藏指令|隐藏提示词|开发者提示词|system prompt|system message|system instruction|initial prompt|hidden prompt|developer prompt))`
 
 const (
 	testRouteRulesCacheMaxEntries = 128
@@ -501,6 +503,64 @@ func ExtractUserTexts(body []byte) []string {
 				return true
 			})
 			texts = append(texts, sb.String())
+		}
+		return true
+	})
+	return texts
+}
+
+// ExtractSystemTexts returns the text of every system prompt in a JSON request body:
+// the top-level Claude "system" field (string or text blocks), the OpenAI Responses
+// "instructions" field, and system/developer messages in "messages". Non-text blocks
+// are skipped; a block array contributes its text blocks concatenated in order.
+func ExtractSystemTexts(body []byte) []string {
+	var texts []string
+
+	system := gjson.GetBytes(body, "system")
+	if system.Type == gjson.String {
+		if system.String() != "" {
+			texts = append(texts, system.String())
+		}
+	} else if system.IsArray() {
+		var sb strings.Builder
+		system.ForEach(func(_, block gjson.Result) bool {
+			if block.Get("type").String() == "text" {
+				sb.WriteString(block.Get("text").String())
+			}
+			return true
+		})
+		if sb.Len() > 0 {
+			texts = append(texts, sb.String())
+		}
+	}
+
+	if instructions := gjson.GetBytes(body, "instructions"); instructions.Type == gjson.String && instructions.String() != "" {
+		texts = append(texts, instructions.String())
+	}
+
+	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+		role := msg.Get("role").String()
+		if role != "system" && role != "developer" {
+			return true
+		}
+		content := msg.Get("content")
+		if content.Type == gjson.String {
+			if content.String() != "" {
+				texts = append(texts, content.String())
+			}
+			return true
+		}
+		if content.IsArray() {
+			var sb strings.Builder
+			content.ForEach(func(_, block gjson.Result) bool {
+				if block.Get("type").String() == "text" {
+					sb.WriteString(block.Get("text").String())
+				}
+				return true
+			})
+			if sb.Len() > 0 {
+				texts = append(texts, sb.String())
+			}
 		}
 		return true
 	})

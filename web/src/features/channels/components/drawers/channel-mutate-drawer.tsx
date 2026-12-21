@@ -300,6 +300,7 @@ const SENSITIVE_FORM_FIELDS = [
   'pass_through_body_enabled',
   'pure_claude',
   'pure_claude_kiro_compat',
+  'claude_id_sanitization',
   'identity_override',
   'signature_guard',
   'enforce_max_tokens',
@@ -359,6 +360,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.pass_through_body_enabled ||
     values.pure_claude ||
     values.pure_claude_kiro_compat ||
+    values.claude_id_sanitization ||
     values.identity_override ||
     (values.signature_guard && values.signature_guard !== 'off') ||
     values.enforce_max_tokens ||
@@ -785,6 +787,7 @@ export function ChannelMutateDrawer({
   const currentPassThroughBodyEnabled = form.watch('pass_through_body_enabled')
   const currentPureClaude = form.watch('pure_claude')
   const currentPureClaudeKiroCompat = form.watch('pure_claude_kiro_compat')
+  const currentClaudeIDSanitization = form.watch('claude_id_sanitization')
   const currentIdentityOverride = form.watch('identity_override')
   const currentSignatureGuard = form.watch('signature_guard')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
@@ -1076,6 +1079,7 @@ export function ChannelMutateDrawer({
     currentPassThroughBodyEnabled ||
     currentPureClaude ||
     currentPureClaudeKiroCompat ||
+    currentClaudeIDSanitization ||
     currentIdentityOverride ||
     (currentSignatureGuard && currentSignatureGuard !== 'off') ||
     currentDisableTaskPollingSleep ||
@@ -3989,6 +3993,34 @@ export function ChannelMutateDrawer({
                                     <FormDescription>
                                       {t(
                                         'Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                      disabled={!currentPureClaude}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='claude_id_sanitization'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t(
+                                        'Claude response identifier masking'
+                                      )}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Mask the Message ID, Tool Use ID and Request ID in /v1/messages responses with stable HMAC aliases that keep the official Claude format and length; tool use IDs are restored automatically before the next request is sent upstream. Off by default; when off responses pass through unchanged. Requires Pure Claude handling'
                                       )}
                                     </FormDescription>
                                   </div>

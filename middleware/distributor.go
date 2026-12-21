@@ -511,16 +511,18 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	return target
 }
 
-// matchTestRouteBody extracts each user message from the body, truncates oversized
-// messages, and reports whether any matches a test-request rule. Truncation is logged
-// at most once per request.
+// matchTestRouteBody extracts each user message and system prompt from the body,
+// truncates oversized text, and reports whether any matches a test-request rule.
+// Truncation is logged at most once per request.
 func matchTestRouteBody(c *gin.Context, body []byte, channelID int, rulesText string) bool {
+	texts := claudechannel.ExtractUserTexts(body)
+	texts = append(texts, claudechannel.ExtractSystemTexts(body)...)
 	truncatedLogged := false
-	for _, text := range claudechannel.ExtractUserTexts(body) {
+	for _, text := range texts {
 		if len(text) > claudechannel.TestRouteMaxUserTextBytes {
 			text = claudechannel.TruncateTestRouteText(text)
 			if !truncatedLogged {
-				logger.LogInfo(c, "test route: user message exceeds 64KB, truncated for matching")
+				logger.LogInfo(c, "test route: request text exceeds 64KB, truncated for matching")
 				truncatedLogged = true
 			}
 		}
