@@ -215,6 +215,7 @@ const (
 	MsgPricingGroupDuplicate           = "pricing_group.duplicate"
 	MsgPricingGroupDefaultMustVisible  = "pricing_group.default_must_be_visible"
 	MsgPricingGroupSingleDefault       = "pricing_group.single_default"
+	MsgPricingGroupDefaultInvalid      = "pricing_group.default_invalid"
 	MsgPricingGroupDefaultRequired     = "pricing_group.default_required"
 	MsgPricingGroupNotExists           = "pricing_group.not_exists"
 	MsgPricingGroupNotSelectable       = "pricing_group.not_selectable"
@@ -233,7 +234,7 @@ const (
 	MsgPricingGroupRatioOutOfRange     = "pricing_group.ratio_out_of_range"
 	MsgPricingGroupSpreadNotFinite     = "pricing_group.spread_not_finite"
 	MsgPricingGroupSpreadBelowZero     = "pricing_group.spread_below_zero"
-	MsgPricingGroupLegacyFrozen       = "pricing_group.legacy_frozen"
+	MsgPricingGroupLegacyFrozen        = "pricing_group.legacy_frozen"
 )
 
 // Checkin related messages

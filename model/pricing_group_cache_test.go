@@ -30,14 +30,10 @@ func setupPricingGroupCacheDB(t *testing.T) *gorm.DB {
 	return db
 }
 
-// 启动回填补默认分组必须逐用户留下系统审计（含前后快照）；日志库就绪前产生的
-// 审计先暂存，InitLogDB 之后补写，不能丢。
-func TestBackfillPricingGroupDefaultsRecordsSystemAuditPerUser(t *testing.T) {
+// 默认分组改为可选后，历史回填不能再自动补默认，也不能产生默认变更审计。
+func TestBackfillPricingGroupDefaultsDoesNotAssignDefaults(t *testing.T) {
 	db := setupPricingGroupCacheDB(t)
-	require.NoError(t, db.AutoMigrate(&Option{}, &Log{}))
-	prevLogDB := LOG_DB
-	LOG_DB = nil
-	t.Cleanup(func() { LOG_DB = prevLogDB })
+	require.NoError(t, db.AutoMigrate(&Option{}))
 
 	users := []User{{Username: "backfill-single", Group: "default", AffCode: "bf1"}, {Username: "backfill-ambiguous", Group: "default", AffCode: "bf2"}}
 	require.NoError(t, db.Create(&users).Error)
@@ -48,21 +44,10 @@ func TestBackfillPricingGroupDefaultsRecordsSystemAuditPerUser(t *testing.T) {
 	}).Error)
 
 	require.NoError(t, BackfillPricingGroupDefaults())
-	var logCount int64
-	require.NoError(t, db.Model(&Log{}).Count(&logCount).Error)
-	assert.Zero(t, logCount, "audit must wait until the log database is ready")
-
-	LOG_DB = db
-	FlushPendingPricingGroupGrantAudits()
-	var logs []Log
-	require.NoError(t, db.Where("type = ?", LogTypeManage).Find(&logs).Error)
-	require.Len(t, logs, 1, "only the user whose default actually changed is audited")
-	var other map[string]interface{}
-	require.NoError(t, common.UnmarshalJsonStr(logs[0].Other, &other))
-	adminInfo, _ := other["admin_info"].(map[string]interface{})
-	assert.Equal(t, "system", adminInfo["operator"])
-	assert.Contains(t, logs[0].Content, "user.pricing_groups_default_backfill")
-	assert.Contains(t, logs[0].Other, "\"is_default\":true")
+	var defaultCount int64
+	require.NoError(t, db.Model(&UserPricingGroup{}).Where("is_default = ?", true).
+		Count(&defaultCount).Error)
+	assert.Zero(t, defaultCount, "startup backfill must not auto-assign defaults")
 }
 
 // 管理员保存旧配置引起的批量授权变更，审计要记真实操作人，而不是 system。
@@ -94,7 +79,7 @@ func TestPricingGroupGrantAuditsRecordAdminOperator(t *testing.T) {
 	}
 }
 
-// 所有写入路径（含启动回填、旧配置同步）共用同一套单默认规则。
+// 默认分组可选：规范化只负责清除隐藏默认，不自动补默认。
 func TestNormalizeUserPricingGroupDefaultsTx(t *testing.T) {
 	db := setupPricingGroupCacheDB(t)
 	tests := []struct {
@@ -104,12 +89,12 @@ func TestNormalizeUserPricingGroupDefaultsTx(t *testing.T) {
 		wantApplied bool
 		wantDefault string
 	}{
-		{name: "single visible becomes default", userGroup: "default",
+		{name: "single visible keeps no default", userGroup: "default",
 			rows:        []UserPricingGroup{{GroupName: "vip", Visible: true}, {GroupName: "hidden"}},
-			wantApplied: true, wantDefault: "vip"},
-		{name: "user group preferred among many", userGroup: "svip",
+			wantApplied: false, wantDefault: ""},
+		{name: "user group does not become default", userGroup: "svip",
 			rows:        []UserPricingGroup{{GroupName: "vip", Visible: true}, {GroupName: "svip", Visible: true}},
-			wantApplied: true, wantDefault: "svip"},
+			wantApplied: false, wantDefault: ""},
 		{name: "ambiguous left for admin", userGroup: "default",
 			rows:        []UserPricingGroup{{GroupName: "vip", Visible: true}, {GroupName: "svip", Visible: true}},
 			wantApplied: false, wantDefault: ""},
@@ -138,6 +123,79 @@ func TestNormalizeUserPricingGroupDefaultsTx(t *testing.T) {
 				assert.Empty(t, defaults)
 			} else {
 				assert.Equal(t, []string{tc.wantDefault}, defaults)
+			}
+		})
+	}
+}
+
+func TestSaveUserPricingGroupsAllowsOptionalSingleDefault(t *testing.T) {
+	db := setupPricingGroupCacheDB(t)
+	require.NoError(t, db.Create(&[]PricingGroup{
+		{Name: "vip", DefaultRatio: 1, Status: PricingGroupStatusEnabled, UserSelectable: true},
+		{Name: "svip", DefaultRatio: 2, Status: PricingGroupStatusEnabled, UserSelectable: true},
+		{Name: "disabled", DefaultRatio: 3, Status: PricingGroupStatusDisabled, UserSelectable: true},
+	}).Error)
+
+	tests := []struct {
+		name    string
+		userId  int
+		rows    []UserPricingGroup
+		wantErr error
+		wantDef string
+	}{
+		{
+			name: "single visible may omit default", userId: 600,
+			rows: []UserPricingGroup{{GroupName: "vip", Visible: true}},
+		},
+		{
+			name: "multiple visible may omit default", userId: 601,
+			rows: []UserPricingGroup{{GroupName: "vip", Visible: true}, {GroupName: "svip", Visible: true}},
+		},
+		{
+			name: "single explicit default is kept", userId: 602,
+			rows:    []UserPricingGroup{{GroupName: "vip", Visible: true, IsDefault: true}, {GroupName: "svip", Visible: true}},
+			wantDef: "vip",
+		},
+		{
+			name: "multiple defaults are rejected", userId: 603,
+			rows:    []UserPricingGroup{{GroupName: "vip", Visible: true, IsDefault: true}, {GroupName: "svip", Visible: true, IsDefault: true}},
+			wantErr: ErrPricingGroupMultipleDefaults,
+		},
+		{
+			name: "disabled default is rejected", userId: 604,
+			rows:    []UserPricingGroup{{GroupName: "disabled", Visible: true, IsDefault: true}},
+			wantErr: ErrPricingGroupDefaultInvalid,
+		},
+		{
+			name: "missing default is rejected", userId: 605,
+			rows:    []UserPricingGroup{{GroupName: "not-created", Visible: true, IsDefault: true}},
+			wantErr: ErrPricingGroupDefaultInvalid,
+		},
+		{
+			name: "auto cannot be default", userId: 606,
+			rows:    []UserPricingGroup{{GroupName: "auto", Visible: true, IsDefault: true}},
+			wantErr: ErrPricingGroupDefaultInvalid,
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			require.NoError(t, db.Create(&User{
+				Id: tc.userId, Username: tc.name, AffCode: tc.name, Group: "default",
+			}).Error)
+			err := SaveUserPricingGroups(tc.userId, tc.rows, 0)
+			if tc.wantErr != nil {
+				require.ErrorIs(t, err, tc.wantErr)
+				return
+			}
+			require.NoError(t, err)
+			defaultGroup, ok := GetDefaultUserPricingGroup(tc.userId)
+			if tc.wantDef == "" {
+				assert.False(t, ok)
+				assert.Empty(t, defaultGroup)
+			} else {
+				assert.True(t, ok)
+				assert.Equal(t, tc.wantDef, defaultGroup)
 			}
 		})
 	}

@@ -202,6 +202,53 @@ func TestV4BlankTokenFallsBackFromDefaultGroupWithoutChannel(t *testing.T) {
 	assert.Equal(t, "backup", response.Body.String())
 }
 
+func TestV4BlankTokenWithoutDefaultUsesAllAuthorizedGroups(t *testing.T) {
+	db := setupDefaultPricingGroupDB(t)
+	require.NoError(t, i18n.Init())
+	redisEnabled, memoryCacheEnabled := common.RedisEnabled, common.MemoryCacheEnabled
+	common.RedisEnabled, common.MemoryCacheEnabled = false, false
+	t.Cleanup(func() {
+		common.RedisEnabled, common.MemoryCacheEnabled = redisEnabled, memoryCacheEnabled
+	})
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.Token{}, &model.Channel{}, &model.Ability{}, &model.Option{}))
+	require.NoError(t, db.Create(&model.User{
+		Id: 78, Username: "no-default-route", Group: "legacy", Role: common.RoleCommonUser, Status: common.UserStatusEnabled,
+	}).Error)
+	require.NoError(t, db.Create(&model.Token{
+		UserId: 78, Key: "nodefaultkey", Status: common.TokenStatusEnabled, UnlimitedQuota: true, ExpiredTime: -1,
+	}).Error)
+	require.NoError(t, db.Create(&[]model.PricingGroup{
+		{Name: "alpha", Status: model.PricingGroupStatusEnabled},
+		{Name: "beta", Status: model.PricingGroupStatusEnabled},
+	}).Error)
+	require.NoError(t, db.Create(&[]model.UserPricingGroup{
+		{UserId: 78, GroupName: "alpha", Visible: true},
+		{UserId: 78, GroupName: "beta", Visible: true},
+	}).Error)
+	require.NoError(t, db.Create(&model.Channel{Id: 79, Status: common.ChannelStatusEnabled, Models: "gpt-4", Key: "test"}).Error)
+	require.NoError(t, db.Create(&[]model.Ability{
+		{Group: "alpha", Model: "gpt-4", ChannelId: 79, Enabled: true},
+		{Group: "beta", Model: "gpt-4", ChannelId: 79, Enabled: true},
+	}).Error)
+	originalAutoGroups := setting.AutoGroups2JsonString()
+	t.Cleanup(func() { require.NoError(t, setting.UpdateAutoGroupsByJsonString(originalAutoGroups)) })
+	require.NoError(t, setting.UpdateAutoGroupsByJsonString(`["beta","alpha"]`))
+	model.InvalidatePricingGroupCaches()
+
+	engine := gin.New()
+	engine.POST("/v1/chat/completions", TokenAuth(), Distribute(), func(c *gin.Context) {
+		c.String(http.StatusOK, common.GetContextKeyString(c, constant.ContextKeyAutoGroup))
+	})
+	req := httptest.NewRequest(http.MethodPost, "/v1/chat/completions", strings.NewReader(`{"model":"gpt-4"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer sk-nodefaultkey")
+	recorder := httptest.NewRecorder()
+	engine.ServeHTTP(recorder, req)
+
+	require.Equal(t, http.StatusOK, recorder.Code, recorder.Body.String())
+	assert.Equal(t, "beta", recorder.Body.String(), "without a default, AutoGroups order chooses the first authorized group")
+}
+
 func setupDefaultPricingGroupDB(t *testing.T) *gorm.DB {
 	t.Helper()
 	prevDB := model.DB

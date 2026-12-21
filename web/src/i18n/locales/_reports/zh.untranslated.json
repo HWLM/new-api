@@ -9,7 +9,7 @@
   "Doubao Coding Plan": "Doubao Coding Plan",
   "Doubao Seedance 2.0": "Doubao Seedance 2.0",
   "Generate a Codex OAuth credential and paste it into the channel key field.": "Generate a Codex OAuth credential and paste it into the channel key field.",
-  "Global channel for confirmed distillation users, independent of the refusal-demotion fallback. When it is unset or unavailable, requests get 429 distill_fallback_unavailable.": "确认为蒸馏的用户流量整体导向该全局渠道，与拒答降级的兜底渠道相互独立。未配置或不可用时直接返回 429（distill_fallback_unavailable）。",
+  "Global channel for confirmed distillation tokens, independent of the refusal-demotion fallback. When it is unset or unavailable, requests get 429 distill_fallback_unavailable.": "确认为蒸馏的令牌流量整体导向该全局渠道，与拒答降级的兜底渠道相互独立。未配置或不可用时直接返回 429（distill_fallback_unavailable）。",
   "Gotify": "Gotify",
   "Idle TTL on the per-user Redis window; prevents long-dormant users from piling up.": "用户滑窗在 Redis 中的保底 TTL，防止长期不活跃用户堆积内存。",
   "Last clear ({{scope}}): {{cleared}} keys removed, {{users}} demoted users released, backend {{backend}}.": "上次清理（{{scope}}）：删除 {{cleared}} 个键，解除 {{users}} 个用户的降级，后端 {{backend}}。",

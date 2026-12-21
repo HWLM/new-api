@@ -355,9 +355,6 @@ func migrateDB() error {
 	if err := BackfillPricingGroupUserSelectable(); err != nil {
 		return err
 	}
-	if err := BackfillPricingGroupDefaults(); err != nil {
-		return err
-	}
 	// 新增 source 列在 SQLite/PG 上是 NULL，归一并保持与空串语义一致。
 	if err := NormalizeAbilitySource(); err != nil {
 		return err
@@ -485,9 +482,6 @@ func migrateDBFast() error {
 		return err
 	}
 	if err := BackfillPricingGroupUserSelectable(); err != nil {
-		return err
-	}
-	if err := BackfillPricingGroupDefaults(); err != nil {
 		return err
 	}
 	if err := NormalizeAbilitySource(); err != nil {

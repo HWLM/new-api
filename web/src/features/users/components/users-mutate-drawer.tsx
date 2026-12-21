@@ -850,7 +850,6 @@ export function UsersMutateDrawer({
                 ) && (
                   <UserPricingGroupsSection
                     userId={currentRow.id}
-                    userGroup={currentRow.group}
                     onDirtyChange={setPricingGroupsDirty}
                   />
                 )}

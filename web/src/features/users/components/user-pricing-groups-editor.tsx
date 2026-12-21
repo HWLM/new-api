@@ -107,12 +107,9 @@ const GRID =
  */
 export function UserPricingGroupsEditor({
   userId,
-  userGroup,
   onDirtyChange,
 }: {
   userId: number
-  /** 用户已保存的用户分组：后端在多个可见分组且未指定默认时优先用它作默认。 */
-  userGroup?: string
   /** 有未保存草稿时为 true：外层抽屉据此在保存 / 关闭前提醒。 */
   onDirtyChange?: (dirty: boolean) => void
 }) {
@@ -402,20 +399,6 @@ export function UserPricingGroupsEditor({
       }
     }
 
-    // 与后端单默认规则一致：多个可见分组时必须有默认分组；未指定时后端只会
-    // 自动选用户自身分组，用户分组不在可见集里就会被拒绝——提前提示。
-    const visibleRows = rows.filter((row) => row.visible)
-    if (
-      visibleRows.length > 1 &&
-      !visibleRows.some((row) => row.isDefault) &&
-      !visibleRows.some((row) => row.groupName === userGroup)
-    ) {
-      toast.error(
-        t('Select a default pricing group when more than one group is visible')
-      )
-      return
-    }
-
     setSaving(true)
     try {
       const res = await updateUserPricingGroups(
@@ -602,7 +585,7 @@ export function UserPricingGroupsEditor({
         <Info className='mt-0.5 size-3.5 shrink-0' />
         <span>
           {t(
-            'Checked groups are visible and usable for this user; the radio on the right sets the default pricing group for requests without a group. The ratio mode applies to this row only.'
+            'Checked groups are visible and usable for this user. The control on the right sets an optional default pricing group. Empty-group tokens without a default use all authorized visible, enabled pricing groups except auto. The ratio mode applies to this row only.'
           )}
         </span>
       </div>
@@ -860,9 +843,14 @@ export function UserPricingGroupsEditor({
               </span>
               <button
                 type='button'
-                disabled={disabled || !row.visible || isAuto}
+                disabled={
+                  disabled ||
+                  !row.visible ||
+                  isAuto ||
+                  (row.status !== 1 && !row.isDefault)
+                }
                 onClick={() => setDefault(index)}
-                role='radio'
+                role='checkbox'
                 aria-checked={row.isDefault}
                 aria-label={t('Default pricing group')}
                 title={t('Default pricing group')}

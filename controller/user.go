@@ -880,8 +880,9 @@ func UpdateUser(c *gin.Context) {
 		if err != nil {
 			return err
 		}
-		// 用户分组变更且用户为代理商时，在同一事务内同步其代理 apikey 的分组，
+		// 旧读取路径下，用户分组变更且用户为代理商时，在同一事务内同步其代理 apikey 的分组，
 		// 保证 user.group 与 agent_token.group 的写入原子性；缓存失效放在事务提交后。
+		// v4 下定价授权与用户分组分离，SyncAgentTokenGroupTx 会直接跳过，避免把用户组名写进 token。
 		if updatedUser.Group != "" && updatedUser.Group != originUser.Group {
 			tokenKey, err := model.SyncAgentTokenGroupTx(tx, updatedUser.Id, updatedUser.Group)
 			if err != nil {

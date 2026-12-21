@@ -151,8 +151,8 @@ func pricingGroupErrorMessage(c *gin.Context, err error) string {
 		return i18n.T(c, i18n.MsgPricingGroupNameInvalid)
 	case errors.Is(err, errPricingGroupStatusInvalid):
 		return i18n.T(c, i18n.MsgPricingGroupStatusInvalid)
-	case errors.Is(err, model.ErrDefaultPricingGroupRequired):
-		return i18n.T(c, i18n.MsgPricingGroupDefaultRequired)
+	case errors.Is(err, model.ErrPricingGroupDefaultInvalid):
+		return i18n.T(c, i18n.MsgPricingGroupDefaultInvalid)
 	case errors.Is(err, model.ErrPricingGroupMultipleDefaults):
 		return i18n.T(c, i18n.MsgPricingGroupSingleDefault)
 	}
@@ -333,9 +333,9 @@ func UpdatePricingGroup(c *gin.Context) {
 
 // userPricingGroupAdminRow 管理端「某个用户的可见分组 + 倍率」一行。
 type userPricingGroupAdminRow struct {
-	GroupName       string   `json:"group_name"`
-	Description     string   `json:"description"`
-	DefaultRatio    float64  `json:"default_ratio"`
+	GroupName    string  `json:"group_name"`
+	Description  string  `json:"description"`
+	DefaultRatio float64 `json:"default_ratio"`
 	// CostRatio 分组成本倍率基线；0 表示未配置。前端据此在行内标出低于成本的用户倍率。
 	CostRatio       float64  `json:"cost_ratio"`
 	Status          int      `json:"status"`

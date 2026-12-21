@@ -139,10 +139,9 @@ func InitializeUserPricingGroupsFromTemplate(tx *gorm.DB, user *User) error {
 			rows = append(rows, UserPricingGroup{UserId: user.Id, GroupName: name, Visible: true, PricingMode: pricing_group_setting.PricingModeFixed})
 		}
 	}
-	if err := normalizePricingGroupDefaults(rows, user.Group); err != nil {
-		// 模板初始化没有人工选择的机会：多授权且用户分组不在其中时，按名称序取第一个，
-		// 保证落库后仍有唯一默认，管理员之后可在授权编辑器里调整。
-		rows[0].IsDefault = true
+	// 模板只负责可见授权，默认分组留给管理员在授权编辑器里后设。
+	if err := normalizePricingGroupDefaults(rows); err != nil {
+		return err
 	}
 	if len(rows) == 0 {
 		if len(configured) == 0 {

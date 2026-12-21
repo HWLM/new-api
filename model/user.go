@@ -848,12 +848,17 @@ func UnmarkUserAsAgent(userId int) error {
 	return nil
 }
 
-// SyncAgentTokenGroupTx 在同一事务内把代理 Token 的 Group 同步到新值。
+// SyncAgentTokenGroupTx 在旧读取路径下，于同一事务内把代理 Token 的 Group 同步到新值。
+// v4 下 token.group 表示定价分组而不是用户分组，用户组变更不能再覆盖它；
+// 此时直接跳过，由 user_pricing_groups 独立决定 token 的定价权限。
 // 使用 lockForUpdate 保证与调用方的用户 group 变更原子性，避免并发写入下的 user/token group 撕裂。
 // 返回被更新的 token key（用于事务提交后失效缓存），若无变更返回空串。
 // 缓存失效由调用方在事务 commit 后完成，避免事务回滚后写入脏缓存。
 func SyncAgentTokenGroupTx(tx *gorm.DB, userId int, newGroup string) (string, error) {
 	if tx == nil || userId == 0 {
+		return "", nil
+	}
+	if pricing_group_setting.IsPricingGroupV2ReadEnabled() {
 		return "", nil
 	}
 	var user User

@@ -618,11 +618,10 @@ func BackfillPricingGroupUserSelectable() error {
 	})
 }
 
-// NormalizeUserPricingGroupDefaultsTx 在事务内按单默认规则整理某个用户的默认定价分组：
-// 唯一可见分组自动成为默认；多个可见分组时优先用户自身分组；无法推导时保持原样
-// （留给管理员在授权编辑器里指定），返回 applied=false。
-// 启动回填与旧配置同步共用，保证所有写入路径的默认分组口径一致。
-func NormalizeUserPricingGroupDefaultsTx(tx *gorm.DB, userId int, userGroup string) (applied bool, err error) {
+// NormalizeUserPricingGroupDefaultsTx 在事务内按单选规则整理某个用户的默认定价分组：
+// 默认分组可选，不自动补默认；多个默认会全部清理，留给管理员重新设置。
+// 返回 applied 表示是否实际改变了默认分组。
+func NormalizeUserPricingGroupDefaultsTx(tx *gorm.DB, userId int, _ string) (applied bool, err error) {
 	var rows []UserPricingGroup
 	if err := tx.Where("user_id = ?", userId).Order("group_name").Find(&rows).Error; err != nil {
 		return false, err
@@ -634,7 +633,7 @@ func NormalizeUserPricingGroupDefaultsTx(tx *gorm.DB, userId int, userGroup stri
 			break
 		}
 	}
-	if err := normalizePricingGroupDefaults(rows, userGroup); err != nil {
+	if err := normalizePricingGroupDefaults(rows); err != nil {
 		if errors.Is(err, ErrPricingGroupMultipleDefaults) {
 			// 历史数据里已经有多个默认：清空让管理员重选，避免“看起来有默认、
 			// 实际按名称序随机生效”。不能静默跳过，否则永远修不好。
@@ -643,8 +642,9 @@ func NormalizeUserPricingGroupDefaultsTx(tx *gorm.DB, userId int, userGroup stri
 				return false, cerr
 			}
 			common.SysError(fmt.Sprintf("cleared duplicate default pricing grants for user %d", userId))
+			return false, nil
 		}
-		return false, nil
+		return false, err
 	}
 	chosen := ""
 	for _, row := range rows {
@@ -719,8 +719,10 @@ func writeDefaultBackfillProgress(progress defaultBackfillProgress) error {
 	}).Create(&Option{Key: backfillMarkerKey, Value: string(value)}).Error
 }
 
-// BackfillPricingGroupDefaults applies the single-default rule to grants saved
-// before the rule existed.
+// BackfillPricingGroupDefaults is the legacy startup backfill entry.
+// Startup no longer calls it: defaults are optional and normalization never
+// assigns a default. It is kept for compatibility and only clears duplicate
+// defaults when invoked.
 //
 // 进度落库（Done + 游标），回填按批短事务执行：
 //   - 进程在任意时刻崩溃，下次启动从游标继续，不会出现「标记已写、人却没补完」；
@@ -1703,9 +1705,8 @@ func FlushPendingPricingGroupGrantAudits() {
 	}
 }
 
-// ErrDefaultPricingGroupRequired 可见定价分组多于一个且无法自动推导默认分组。
-var ErrDefaultPricingGroupRequired = errors.New("multiple visible pricing groups require a default")
 var ErrPricingGroupMultipleDefaults = errors.New("only one default pricing group is allowed")
+var ErrPricingGroupDefaultInvalid = errors.New("default pricing group must be an enabled pricing group")
 
 // 复制 / 批量套用授权的业务错误，由控制器翻译成 i18n 文案。
 var (
@@ -1724,47 +1725,27 @@ func (err *PricingGroupNotSelectableError) Error() string {
 	return fmt.Sprintf("pricing group %q is not selectable", err.GroupName)
 }
 
-// normalizePricingGroupDefaults keeps exactly one visible default grant.
-//   - 可见分组为 0：清空默认；
-//   - 可见分组为 1：该分组自动成为默认；
-//   - 可见分组 >= 2 且未指定：用户自身分组已授权则用它，否则要求显式选择。
-func normalizePricingGroupDefaults(rows []UserPricingGroup, userGroup string) error {
-	visible := 0
-	defaultIndex := -1
+// normalizePricingGroupDefaults keeps at most one visible default grant.
+// 可见分组为任意数量时都可以不设默认；不自动补默认，也不使用用户分组兜底。
+// hidden 行上的默认标记会被清除；可见默认超过一个或默认 auto 会返回错误。
+func normalizePricingGroupDefaults(rows []UserPricingGroup) error {
+	defaultCount := 0
 	for i := range rows {
 		if !rows[i].Visible {
 			rows[i].IsDefault = false
 			continue
 		}
-		visible++
 		if rows[i].IsDefault {
-			if defaultIndex >= 0 {
+			defaultCount++
+			if defaultCount > 1 {
 				return ErrPricingGroupMultipleDefaults
 			}
-			defaultIndex = i
-		}
-	}
-	if visible == 0 {
-		return nil
-	}
-	if visible == 1 {
-		for i := range rows {
-			if rows[i].Visible {
-				rows[i].IsDefault = true
+			if rows[i].GroupName == "auto" {
+				return ErrPricingGroupDefaultInvalid
 			}
 		}
-		return nil
 	}
-	if defaultIndex >= 0 {
-		return nil
-	}
-	for i := range rows {
-		if rows[i].Visible && rows[i].GroupName == userGroup {
-			rows[i].IsDefault = true
-			return nil
-		}
-	}
-	return ErrDefaultPricingGroupRequired
+	return nil
 }
 
 // SaveUserPricingGroups atomically replaces the user's grants and increments the
@@ -1796,7 +1777,7 @@ func saveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion 
 		if user.PricingGroupVersion != expectedVersion {
 			return ErrPricingGroupVersionConflict
 		}
-		if err := normalizePricingGroupDefaults(rows, user.Group); err != nil {
+		if err := normalizePricingGroupDefaults(rows); err != nil {
 			return err
 		}
 		if err := tx.Where("user_id = ?", userId).Order("group_name").Find(&change.Before).Error; err != nil {
@@ -1812,6 +1793,9 @@ func saveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion 
 			var group PricingGroup
 			var found bool
 			if row.GroupName == "auto" {
+				if row.IsDefault {
+					return ErrPricingGroupDefaultInvalid
+				}
 				if row.Visible && !previous[row.GroupName].Visible && len(setting.GetAutoGroups()) == 0 {
 					return ErrPricingGroupAutoNotEnabled
 				}
@@ -1826,7 +1810,13 @@ func saveUserPricingGroups(userId int, rows []UserPricingGroup, expectedVersion 
 					continue
 				}
 				if !found {
+					if row.IsDefault {
+						return ErrPricingGroupDefaultInvalid
+					}
 					return gorm.ErrRecordNotFound
+				}
+				if row.IsDefault && group.Status != PricingGroupStatusEnabled {
+					return ErrPricingGroupDefaultInvalid
 				}
 				if row.Visible && !group.UserSelectable && !previous[row.GroupName].Visible {
 					return &PricingGroupNotSelectableError{GroupName: row.GroupName}

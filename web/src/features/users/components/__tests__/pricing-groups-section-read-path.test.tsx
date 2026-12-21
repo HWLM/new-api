@@ -85,7 +85,6 @@ async function renderSection(v4ReadEnabled: boolean) {
         <I18nextProvider i18n={i18n}>
           <UserPricingGroupsSection
             userId={1}
-            userGroup='default'
             onDirtyChange={() => undefined}
           />
         </I18nextProvider>

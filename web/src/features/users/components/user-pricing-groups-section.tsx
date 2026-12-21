@@ -33,7 +33,6 @@ import { UserPricingGroupsEditor } from './user-pricing-groups-editor'
  */
 export function UserPricingGroupsSection(props: {
   userId: number
-  userGroup?: string
   onDirtyChange: (dirty: boolean) => void
 }) {
   const { t } = useTranslation()
@@ -57,7 +56,6 @@ export function UserPricingGroupsSection(props: {
       <UserPricingGroupsEditor
         key={props.userId}
         userId={props.userId}
-        userGroup={props.userGroup}
         onDirtyChange={props.onDirtyChange}
       />
     </SideDrawerSection>
