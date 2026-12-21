@@ -54,6 +54,8 @@ const (
 	RelayModeResponsesCompact
 
 	RelayModeAlphaSearch
+
+	RelayModeGeminiCountTokens
 )
 
 func Path2RelayMode(path string) int {
@@ -91,6 +93,9 @@ func Path2RelayMode(path string) int {
 	} else if strings.HasPrefix(path, "/v1/realtime") {
 		relayMode = RelayModeRealtime
 	} else if strings.HasPrefix(path, "/v1beta/models") || strings.HasPrefix(path, "/v1/models") {
+		if strings.HasSuffix(path, ":countTokens") {
+			return RelayModeGeminiCountTokens
+		}
 		relayMode = RelayModeGemini
 	} else if strings.HasPrefix(path, "/mj") {
 		relayMode = Path2RelayModeMidjourney(path)
