@@ -86,6 +86,7 @@ export interface ChannelSettings {
   proxy?: string
   pass_through_body_enabled?: boolean
   pure_claude?: boolean
+  pure_claude_kiro_compat?: boolean
   identity_override?: boolean
   signature_guard?: 'off' | 'observe' | 'enforce' | string
   system_prompt?: string

@@ -169,3 +169,29 @@ describe('Seedance channel routes', () => {
     ).toEqual({ task: '{data.task}', data: null })
   })
 })
+
+describe('Pure Claude Kiro compatibility', () => {
+  it('stores and restores the switch', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: true,
+      pure_claude_kiro_compat: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.pure_claude_kiro_compat).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.pure_claude_kiro_compat).toBe(true)
+  })
+
+  it('defaults to off for channels without the field', () => {
+    const defaults = transformChannelToFormDefaults({
+      setting: JSON.stringify({ pure_claude: true }),
+      channel_info: {},
+    } as Channel)
+    expect(defaults.pure_claude_kiro_compat).toBe(false)
+  })
+})

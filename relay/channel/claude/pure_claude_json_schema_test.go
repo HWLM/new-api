@@ -102,18 +102,38 @@ func TestApplyPureClaudeJSONSchemaInjectsTool(t *testing.T) {
 	}
 	originalCfg := string(req.OutputConfig)
 
-	require.True(t, applyPureClaudeJSONSchema(c, req))
+	require.True(t, applyPureClaudeJSONSchema(c, req, true))
 
-	// Tool path: no system text added, output_config preserved.
-	assert.Nil(t, req.System)
+	// Tool path: one system instruction added, output_config preserved.
 	assert.Equal(t, originalCfg, string(req.OutputConfig))
-	// One tool injected with the schema as input_schema, and forced tool_choice.
+	blocks, ok := req.System.([]dto.ClaudeMediaMessage)
+	require.True(t, ok)
+	require.Len(t, blocks, 1)
+	assert.Contains(t, blocks[0].GetText(), pureClaudeJSONSchemaToolName)
+	// One tool injected with the schema as input_schema. Kiro rejects forced
+	// tool_choice, so the choice stays "auto" and the instruction asks for the call.
 	tools := req.GetTools()
 	require.Len(t, tools, 1)
 	tool, ok := tools[0].(dto.Tool)
 	require.True(t, ok)
 	assert.Equal(t, pureClaudeJSONSchemaToolName, tool.Name)
 	assert.Equal(t, "object", tool.InputSchema["type"])
+	assert.Equal(t, map[string]any{"type": "auto"}, req.ToolChoice)
+}
+
+func TestApplyPureClaudeJSONSchemaKiroCompatOffForcesInjectedTool(t *testing.T) {
+	c, _ := testSchemaContext()
+	req := &dto.ClaudeRequest{
+		Model:        "claude-test",
+		OutputConfig: testOutputConfig(testJSONSchema()),
+	}
+
+	require.True(t, applyPureClaudeJSONSchema(c, req, false))
+
+	// Without the Kiro compatibility switch the injected tool is forced, as before
+	// the compatibility extras were introduced.
+	assert.Nil(t, req.System)
+	require.Len(t, req.GetTools(), 1)
 	assert.Equal(t, map[string]any{"type": "tool", "name": pureClaudeJSONSchemaToolName}, req.ToolChoice)
 }
 
@@ -126,7 +146,7 @@ func TestApplyPureClaudeJSONSchemaFallsBackToPromptWithTools(t *testing.T) {
 	}
 	req.AddTool(dto.Tool{Name: "existing_tool", InputSchema: map[string]any{"type": "object"}})
 
-	require.True(t, applyPureClaudeJSONSchema(c, req))
+	require.True(t, applyPureClaudeJSONSchema(c, req, false))
 
 	// Fallback: no forced tool_choice, no injected tool; system gets the instruction.
 	assert.Nil(t, req.ToolChoice)
@@ -145,7 +165,7 @@ func TestApplyPureClaudeJSONSchemaNotTriggered(t *testing.T) {
 	c, _ := gin.CreateTestContext(w)
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 	req := &dto.ClaudeRequest{Model: "claude-test"}
-	assert.False(t, applyPureClaudeJSONSchema(c, req))
+	assert.False(t, applyPureClaudeJSONSchema(c, req, false))
 	assert.Nil(t, req.System)
 	_, ok := pureClaudeJSONSchemaFromContext(c)
 	assert.False(t, ok)
@@ -271,8 +291,8 @@ func TestPureClaudeEnforceJSONSchemaNonStreamInvalid(t *testing.T) {
 	c, _ := testSchemaContext()
 	freeText := "这是自由格式的列表，不是 JSON。"
 	resp := &dto.ClaudeResponse{
-		Type:      "message",
-		Content:   []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &freeText}},
+		Type:       "message",
+		Content:    []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &freeText}},
 		StopReason: "end_turn",
 	}
 
@@ -351,8 +371,8 @@ func TestHandleClaudeResponseDataSchemaDisablesTruncation(t *testing.T) {
 
 	longText := `{"customer":"张三张三张三张三张三张三张三张三张三张三","items":[{"name":"苹果","quantity":2}]}`
 	resp := dto.ClaudeResponse{
-		Type:      "message",
-		Content:   []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &longText}},
+		Type:       "message",
+		Content:    []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &longText}},
 		StopReason: "end_turn",
 		Usage:      &dto.ClaudeUsage{InputTokens: 20, OutputTokens: 30},
 	}

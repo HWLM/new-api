@@ -36,9 +36,14 @@ const (
 
 	// pureClaudeJSONSchemaToolName is the fixed internal tool name used to ask the
 	// model for a structured result. The channel (Kiro) proved far more reliable at
-	// emitting schema-conforming JSON through a forced tool call than through a
-	// prompt, so this is the primary path.
+	// emitting schema-conforming JSON through a tool call than through a prompt,
+	// so this is the primary path.
 	pureClaudeJSONSchemaToolName = "submit_result"
+
+	// pureClaudeJSONSchemaToolInstruction asks the model to call the injected tool.
+	// Kiro rejects forced tool_choice, so tool_choice stays "auto" and this system
+	// instruction carries the request instead.
+	pureClaudeJSONSchemaToolInstruction = "You must call the submit_result tool with the final structured result conforming to the required JSON Schema. Do not answer with plain text."
 
 	// pureClaudeJSONSchemaToolDescription is the tool description sent upstream.
 	pureClaudeJSONSchemaToolDescription = "Submit the final structured result, conforming to the required JSON Schema."
@@ -116,11 +121,14 @@ func pureClaudeHasTools(request *dto.ClaudeRequest) bool {
 
 // applyPureClaudeJSONSchema rewrites the request for the structured-output fallback.
 // It keeps output_config untouched and asks the model for a schema-conforming JSON
-// result: by default it injects a forced tool whose input_schema is the caller's
-// schema; when the request already has tools it falls back to a system prompt
-// instruction. It stashes the schema in the gin context so the response phase can
-// validate and reshape the output. It returns true when the fallback triggered.
-func applyPureClaudeJSONSchema(c *gin.Context, request *dto.ClaudeRequest) bool {
+// result: by default it injects a tool whose input_schema is the caller's schema;
+// with kiroCompat it also adds a system instruction to call it and keeps
+// tool_choice "auto" (Kiro rejects forced tool_choice); without kiroCompat it
+// forces the injected tool as before. When the request already has tools it falls
+// back to a system prompt instruction. It stashes the schema in the gin context so
+// the response phase can validate and reshape the output. It returns true when the
+// fallback triggered.
+func applyPureClaudeJSONSchema(c *gin.Context, request *dto.ClaudeRequest, kiroCompat bool) bool {
 	if request == nil {
 		return false
 	}
@@ -142,7 +150,12 @@ func applyPureClaudeJSONSchema(c *gin.Context, request *dto.ClaudeRequest) bool 
 			Description: pureClaudeJSONSchemaToolDescription,
 			InputSchema: schema,
 		})
-		request.ToolChoice = map[string]any{"type": "tool", "name": pureClaudeJSONSchemaToolName}
+		if kiroCompat {
+			request.ToolChoice = map[string]any{"type": "auto"}
+			appendPureClaudeSystemText(request, pureClaudeJSONSchemaToolInstruction)
+		} else {
+			request.ToolChoice = map[string]any{"type": "tool", "name": pureClaudeJSONSchemaToolName}
+		}
 	}
 	common.SetContextKey(c, constant.ContextKeyPureClaudeJSONSchema, schema)
 	return true

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 
 	"github.com/ledongthuc/pdf"
@@ -28,15 +29,29 @@ const (
 	pureClaudeDocumentTextLimit = 200000
 )
 
+// pureClaudeKiroCompat reports whether the Kiro compatibility extras are enabled
+// for this channel: PureClaude handling on and its Kiro compatibility switch on.
+func pureClaudeKiroCompat(info *relaycommon.RelayInfo) bool {
+	if info == nil || info.ChannelMeta == nil {
+		return false
+	}
+	return info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat
+}
+
 // ApplyPureClaudeTransforms rewrites an Anthropic-native request into the shape
 // the Kiro-backed upstream actually accepts. It only ever touches the request;
 // responses, including thinking signatures, are passed through untouched.
-func ApplyPureClaudeTransforms(request *dto.ClaudeRequest) {
+// kiroCompat enables the extras gated by pure_claude_kiro_compat (forced
+// tool_choice rewrite).
+func ApplyPureClaudeTransforms(request *dto.ClaudeRequest, kiroCompat bool) {
 	if request == nil {
 		return
 	}
 	applyPureClaudeMaxTokens(request)
 	applyPureClaudeThinking(request)
+	if kiroCompat {
+		applyPureClaudeToolChoice(request)
+	}
 	applyPureClaudeDocuments(request)
 }
 
@@ -107,6 +122,40 @@ func pureClaudeEffortForBudget(budget int) string {
 		return "high"
 	default:
 		return "xhigh"
+	}
+}
+
+// applyPureClaudeToolChoice rewrites the two forced tool_choice modes the
+// Kiro-backed upstream rejects ("tool" and "any") into "auto" plus a system
+// instruction that asks for the same call. "auto", "none" and absent choices
+// pass through untouched.
+func applyPureClaudeToolChoice(request *dto.ClaudeRequest) {
+	if request == nil || request.ToolChoice == nil {
+		return
+	}
+	choice, ok := request.ToolChoice.(map[string]any)
+	if !ok {
+		return
+	}
+	kind, _ := choice["type"].(string)
+	if kind != "tool" && kind != "any" {
+		return
+	}
+	auto := map[string]any{"type": "auto"}
+	if disableParallel, exists := choice["disable_parallel_tool_use"]; exists {
+		auto["disable_parallel_tool_use"] = disableParallel
+	}
+	request.ToolChoice = auto
+	if kind == "tool" {
+		name, _ := choice["name"].(string)
+		if name != "" {
+			appendPureClaudeSystemText(request, "You must respond by calling the tool \""+name+"\". Do not answer with plain text.")
+			return
+		}
+		kind = "any"
+	}
+	if kind == "any" {
+		appendPureClaudeSystemText(request, "You must respond by calling one of the available tools. Do not answer with plain text.")
 	}
 }
 

@@ -4842,6 +4842,8 @@
     "Routing Reliability": "ルーティング信頼性",
     "Routing Strategy": "ルーティング戦略",
   "Pure Claude handling": "純血 Claude 処理",
+  "Kiro compatibility": "Kiro 互換",
+  "Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling": "Kiro の tool_choice、stop_sequences、max_tokens 切り詰め互換（純血 Claude 処理が必要）",
   "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "このチャネルへリクエストを転送する前に Kiro 互換変換（max_tokens 下限、adaptive 思考、PDF 文書のテキスト化）を適用します",
   "Enforce max tokens": "max_tokens の強制切り詰め",
   "When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client": "この上流がリクエストの max_tokens を無視する場合、クライアントに返す前にその上限で出力を切り詰めます",

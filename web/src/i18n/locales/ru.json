@@ -4842,6 +4842,8 @@
     "Routing Reliability": "Надежность маршрутизации",
     "Routing Strategy": "Стратегия маршрутизации",
   "Pure Claude handling": "Обработка чистого Claude",
+  "Kiro compatibility": "Совместимость с Kiro",
+  "Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling": "Совместимость с Kiro: tool_choice, stop_sequences и обрезка max_tokens; требуется обработка чистого Claude",
   "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "Применять преобразования совместимости с Kiro (нижняя граница max_tokens, адаптивное мышление, преобразование PDF в текст) перед отправкой запросов в этот канал",
   "Enforce max tokens": "Принудительное ограничение max_tokens",
   "When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client": "Если этот вышестоящий сервис игнорирует запрошенный max_tokens, обрезать вывод по этому пределу до возврата клиенту",

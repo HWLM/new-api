@@ -31,6 +31,13 @@ func testEnforceInfo(enabled bool, threshold int) *relaycommon.RelayInfo {
 	}
 }
 
+func testKiroCompatEnforceInfo(enabled bool, threshold int) *relaycommon.RelayInfo {
+	info := testEnforceInfo(enabled, threshold)
+	info.ChannelSetting.PureClaude = true
+	info.ChannelSetting.PureClaudeKiroCompat = true
+	return info
+}
+
 func setCallerMaxTokens(c *gin.Context, n int) {
 	common.SetContextKey(c, constant.ContextKeyCallerMaxTokens, n)
 }
@@ -239,4 +246,112 @@ func TestEnforceStreamStepOpenAITruncates(t *testing.T) {
 	assert.Contains(t, body, `"finish_reason":"length"`)
 	// The truncated forward must not contain the full long sentence.
 	assert.NotContains(t, body, "tiny budget.")
+}
+
+func TestEnforceNonStreamPreservesThinkingAndTruncatesText(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	long := "This is a very long piece of English text that should span many more tokens than the tiny budget we give it."
+	thinking := "Let me think about this."
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	setCallerMaxTokens(c, 5)
+	resp := &dto.ClaudeResponse{
+		Type:       "message",
+		StopReason: "end_turn",
+		Content: []dto.ClaudeMediaMessage{
+			{Type: "thinking", Thinking: &thinking, Signature: "sig"},
+			{Type: "text", Text: &long},
+		},
+		Usage: &dto.ClaudeUsage{InputTokens: 19, OutputTokens: 100},
+	}
+
+	require.True(t, enforceNonStream(c, testKiroCompatEnforceInfo(true, 64), resp))
+
+	require.Len(t, resp.Content, 2)
+	assert.Equal(t, "thinking", resp.Content[0].Type)
+	assert.Equal(t, thinking, *resp.Content[0].Thinking)
+	assert.Equal(t, "sig", resp.Content[0].Signature)
+	assert.LessOrEqual(t, service.EstimateTokenByModel("claude-opus-4-8", resp.Content[1].GetText()), 5)
+	assert.Equal(t, "max_tokens", resp.StopReason)
+}
+
+func TestEnforceNonStreamKiroCompatOffSkipsThinkingResponse(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	long := "This is a very long piece of English text that should span many more tokens than the tiny budget we give it."
+	thinking := "Let me think about this."
+	c, _ := gin.CreateTestContext(httptest.NewRecorder())
+	setCallerMaxTokens(c, 5)
+	resp := &dto.ClaudeResponse{
+		Type:       "message",
+		StopReason: "end_turn",
+		Content: []dto.ClaudeMediaMessage{
+			{Type: "thinking", Thinking: &thinking, Signature: "sig"},
+			{Type: "text", Text: &long},
+		},
+		Usage: &dto.ClaudeUsage{InputTokens: 19, OutputTokens: 100},
+	}
+
+	require.False(t, enforceNonStream(c, testEnforceInfo(true, 64), resp))
+
+	require.Len(t, resp.Content, 2)
+	assert.Equal(t, long, *resp.Content[1].Text)
+	assert.Equal(t, "end_turn", resp.StopReason)
+}
+
+func TestEnforceStreamStepHandlesThinkingBlocks(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		messageStart   = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-8","usage":{"input_tokens":19,"output_tokens":0}}}`
+		thinkingStart  = `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`
+		thinkingDelta  = `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think"}}`
+		thinkingStop   = `{"type":"content_block_stop","index":0}`
+		textBlockStart = `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`
+		textDelta      = `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"This is a very long piece of English text that should span many more tokens than the tiny budget."}}`
+	)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	setCallerMaxTokens(c, 5)
+	info := testKiroCompatEnforceInfo(true, 64)
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	for _, event := range []string{messageStart, thinkingStart, thinkingDelta, thinkingStop, textBlockStart, textDelta} {
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+	}
+
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped))
+	assert.True(t, claudeInfo.Done)
+	body := w.Body.String()
+	assert.Contains(t, body, "Let me think")
+	assert.Contains(t, body, `"stop_reason":"max_tokens"`)
+	assert.NotContains(t, body, "tiny budget.")
+}
+
+func TestEnforceStreamStepKiroCompatOffSkipsThinkingStream(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	const (
+		messageStart   = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-4-8","usage":{"input_tokens":19,"output_tokens":0}}}`
+		thinkingStart  = `{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`
+		thinkingDelta  = `{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"Let me think"}}`
+		thinkingStop   = `{"type":"content_block_stop","index":0}`
+		textBlockStart = `{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`
+		textDelta      = `{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"This is a very long piece of English text that should span many more tokens than the tiny budget."}}`
+	)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	setCallerMaxTokens(c, 5)
+	info := testEnforceInfo(true, 64)
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	for _, event := range []string{messageStart, thinkingStart, thinkingDelta, thinkingStop, textBlockStart, textDelta} {
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+	}
+
+	assert.False(t, common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped))
+	assert.False(t, claudeInfo.Done)
+	assert.Contains(t, w.Body.String(), "tiny budget.")
 }
