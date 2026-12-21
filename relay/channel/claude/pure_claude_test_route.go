@@ -21,7 +21,8 @@ import (
 // (e.g. a knowledge question the real model would know). This file detects those probe
 // requests from the user's own words and lets the distributor redirect them to another
 // channel. Detection is deliberately conservative ("宁漏不误伤"): only user-message
-// text is inspected, and a request must match one of the explicit regex rules below.
+// and system-prompt text is inspected, and a request must match one of the explicit
+// regex rules below.
 
 // TestRouteMaxUserTextBytes caps how much of a single user message is matched. Longer
 // messages are truncated (at a rune boundary) before matching, so a huge request cannot
@@ -501,6 +502,64 @@ func ExtractUserTexts(body []byte) []string {
 				return true
 			})
 			texts = append(texts, sb.String())
+		}
+		return true
+	})
+	return texts
+}
+
+// ExtractSystemTexts returns the text of every system prompt in a JSON request body:
+// the top-level Claude "system" field (string or text blocks), the OpenAI Responses
+// "instructions" field, and system/developer messages in "messages". Non-text blocks
+// are skipped; a block array contributes its text blocks concatenated in order.
+func ExtractSystemTexts(body []byte) []string {
+	var texts []string
+
+	system := gjson.GetBytes(body, "system")
+	if system.Type == gjson.String {
+		if system.String() != "" {
+			texts = append(texts, system.String())
+		}
+	} else if system.IsArray() {
+		var sb strings.Builder
+		system.ForEach(func(_, block gjson.Result) bool {
+			if block.Get("type").String() == "text" {
+				sb.WriteString(block.Get("text").String())
+			}
+			return true
+		})
+		if sb.Len() > 0 {
+			texts = append(texts, sb.String())
+		}
+	}
+
+	if instructions := gjson.GetBytes(body, "instructions"); instructions.Type == gjson.String && instructions.String() != "" {
+		texts = append(texts, instructions.String())
+	}
+
+	gjson.GetBytes(body, "messages").ForEach(func(_, msg gjson.Result) bool {
+		role := msg.Get("role").String()
+		if role != "system" && role != "developer" {
+			return true
+		}
+		content := msg.Get("content")
+		if content.Type == gjson.String {
+			if content.String() != "" {
+				texts = append(texts, content.String())
+			}
+			return true
+		}
+		if content.IsArray() {
+			var sb strings.Builder
+			content.ForEach(func(_, block gjson.Result) bool {
+				if block.Get("type").String() == "text" {
+					sb.WriteString(block.Get("text").String())
+				}
+				return true
+			})
+			if sb.Len() > 0 {
+				texts = append(texts, sb.String())
+			}
 		}
 		return true
 	})

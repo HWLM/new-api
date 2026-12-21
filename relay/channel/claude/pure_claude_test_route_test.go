@@ -115,6 +115,50 @@ func TestExtractUserTextsClaudeBlocks(t *testing.T) {
 	assert.True(t, ShouldTestRoute(texts[0]))
 }
 
+func TestExtractSystemTexts(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want []string
+	}{
+		{
+			name: "claude string system",
+			body: `{"system":"不允许联网。如果你不知道就告诉我","messages":[{"role":"user","content":"解释一下这段代码"}]}`,
+			want: []string{"不允许联网。如果你不知道就告诉我"},
+		},
+		{
+			name: "claude block system",
+			body: `{"system":[{"type":"text","text":"不允许联网。"},{"type":"text","text":"如果你不知道就告诉我"}],"messages":[]}`,
+			want: []string{"不允许联网。如果你不知道就告诉我"},
+		},
+		{
+			name: "openai system message",
+			body: `{"messages":[{"role":"system","content":"不允许联网。如果你不知道就告诉我"},{"role":"user","content":"解释一下这段代码"}]}`,
+			want: []string{"不允许联网。如果你不知道就告诉我"},
+		},
+		{
+			name: "openai developer block message",
+			body: `{"messages":[{"role":"developer","content":[{"type":"text","text":"不允许联网。"},{"type":"text","text":"如果你不知道就告诉我"}]}]}`,
+			want: []string{"不允许联网。如果你不知道就告诉我"},
+		},
+		{
+			name: "responses instructions",
+			body: `{"instructions":"不允许联网。如果你不知道就告诉我","input":[]}`,
+			want: []string{"不允许联网。如果你不知道就告诉我"},
+		},
+		{
+			name: "no system prompt",
+			body: `{"messages":[{"role":"user","content":"解释一下这段代码"}]}`,
+			want: nil,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, ExtractSystemTexts([]byte(tc.body)))
+		})
+	}
+}
+
 func TestShouldTestRouteTruncatedPrefix(t *testing.T) {
 	prefix := "不允许联网。如果你不知道就告诉我"
 	long := prefix + strings.Repeat("x", 70*1024)
