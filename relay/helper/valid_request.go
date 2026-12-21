@@ -25,7 +25,12 @@ func GetAndValidateRequest(c *gin.Context, format types.RelayFormat) (request dt
 	case types.RelayFormatOpenAI:
 		request, err = GetAndValidateTextRequest(c, relayMode)
 	case types.RelayFormatGemini:
-		if strings.Contains(c.Request.URL.Path, ":embedContent") {
+		if relayMode == relayconstant.RelayModeGeminiCountTokens {
+			// The upstream accepts both contents and generateContentRequest.
+			// Keep the body in the shared bounded storage, not a generation DTO.
+			_, err = common.GetBodyStorage(c)
+			request = &dto.BaseRequest{}
+		} else if strings.Contains(c.Request.URL.Path, ":embedContent") {
 			request, err = GetAndValidateGeminiEmbeddingRequest(c)
 		} else if strings.Contains(c.Request.URL.Path, ":batchEmbedContents") {
 			request, err = GetAndValidateGeminiBatchEmbeddingRequest(c)

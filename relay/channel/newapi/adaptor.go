@@ -4,6 +4,7 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/claude"
@@ -30,6 +31,14 @@ func (a *Adaptor) Init(info *relaycommon.RelayInfo) {
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	if info.RelayMode == relayconstant.RelayModeGeminiCountTokens {
+		// Sub2API also uses this adaptor. Rebuild the mapped path without client credentials.
+		prefix := "/v1beta"
+		if strings.HasPrefix(info.RequestURLPath, "/v1/models/") {
+			prefix = "/v1"
+		}
+		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, prefix+"/models/"+info.UpstreamModelName+":countTokens", info.ChannelType), nil
+	}
 	if info.RelayMode == relayconstant.RelayModeAlphaSearch {
 		return relaycommon.GetFullRequestURL(info.ChannelBaseUrl, "/v1/alpha/search", info.ChannelType), nil
 	}

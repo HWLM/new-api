@@ -1,6 +1,7 @@
 package relay
 
 import (
+	"bytes"
 	"fmt"
 	"io"
 	"net/http"
@@ -49,6 +50,52 @@ func trimModelThinking(modelName string) string {
 		}
 	}
 	return modelName
+}
+
+// GeminiCountTokensResponse keeps the wire response separate from retry and channel errors.
+type GeminiCountTokensResponse struct {
+	StatusCode  int
+	ContentType string
+	Body        []byte
+}
+
+func GeminiCountTokensHandler(c *gin.Context, info *relaycommon.RelayInfo, body common.BodyStorage) (*GeminiCountTokensResponse, *types.NewAPIError) {
+	info.InitChannelMeta(c)
+	if err := helper.ModelMappedHelper(c, info, nil); err != nil {
+		return nil, types.NewError(err, types.ErrorCodeChannelModelMappedError, types.ErrOptionWithSkipRetry())
+	}
+	// Only use adaptors that explicitly implement the native action. A generic
+	// chat fallback here would turn an unbilled count into inference.
+	switch info.ChannelType {
+	case constant.ChannelTypeGemini, constant.ChannelTypeVertexAi, constant.ChannelTypeNewAPI, constant.ChannelTypeSub2API:
+	default:
+		return nil, types.NewErrorWithStatusCode(fmt.Errorf("channel type %d does not support Gemini countTokens", info.ChannelType), types.ErrorCodeInvalidApiType, http.StatusBadGateway)
+	}
+	if info.UpstreamModelName == "" || strings.ContainsAny(info.UpstreamModelName, ":/?#%\\") {
+		return nil, types.NewErrorWithStatusCode(fmt.Errorf("invalid countTokens model name"), types.ErrorCodeInvalidRequest, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
+	}
+	adaptor := GetAdaptor(info.ApiType)
+	adaptor.Init(info)
+	info.UpstreamRequestBodySize = body.Size()
+	resp, err := adaptor.DoRequest(c, info, common.ReaderOnly(body))
+	if err != nil {
+		return nil, types.NewOpenAIError(err, types.ErrorCodeDoRequestFailed, http.StatusBadGateway)
+	}
+	upstream := resp.(*http.Response)
+	defer service.CloseResponseBodyGracefully(upstream)
+	data, err := io.ReadAll(upstream.Body)
+	if err != nil {
+		return nil, types.NewErrorWithStatusCode(err, types.ErrorCodeReadResponseBodyFailed, http.StatusBadGateway)
+	}
+	result := &GeminiCountTokensResponse{StatusCode: upstream.StatusCode, ContentType: upstream.Header.Get("Content-Type"), Body: data}
+	if upstream.StatusCode >= http.StatusBadRequest {
+		// Parse a copy for the normal retry/disable policy, never for the client.
+		errorResp := &http.Response{StatusCode: upstream.StatusCode, Body: io.NopCloser(bytes.NewReader(data))}
+		apiErr := service.RelayErrorHandler(c.Request.Context(), errorResp, false)
+		service.ResetStatusCode(apiErr, c.GetString("status_code_mapping"))
+		return result, apiErr
+	}
+	return result, nil
 }
 
 func GeminiHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
