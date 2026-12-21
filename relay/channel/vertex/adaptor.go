@@ -168,6 +168,9 @@ func (a *Adaptor) getRequestUrl(info *relaycommon.RelayInfo, modelName, suffix s
 }
 
 func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
+	if info.RelayMode == constant.RelayModeGeminiCountTokens && a.RequestMode != RequestModeGemini {
+		return "", errors.New("countTokens requires a Vertex Gemini model")
+	}
 	suffix := ""
 	if a.RequestMode == RequestModeGemini {
 		if model_setting.GetGeminiSettings().ThinkingAdapterEnabled &&
@@ -185,6 +188,9 @@ func (a *Adaptor) GetRequestURL(info *relaycommon.RelayInfo) (string, error) {
 			}
 		}
 
+		if info.RelayMode == constant.RelayModeGeminiCountTokens {
+			return a.getRequestUrl(info, info.UpstreamModelName, "countTokens")
+		}
 		if info.IsStream {
 			suffix = "streamGenerateContent?alt=sse"
 		} else {
