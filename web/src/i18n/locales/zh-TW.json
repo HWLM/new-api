@@ -4771,6 +4771,8 @@
   "Pure Claude handling": "純血 Claude 處理",
   "Kiro compatibility": "Kiro 相容",
   "Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling": "相容 Kiro 的 tool_choice、stop_sequences 與 max_tokens 截斷（需開啟純血 Claude 處理）",
+  "Claude response identifier masking": "Claude 回應標識脫敏",
+  "Mask the Message ID, Tool Use ID and Request ID in /v1/messages responses with stable HMAC aliases that keep the official Claude format and length; tool use IDs are restored automatically before the next request is sent upstream. Off by default; when off responses pass through unchanged. Requires Pure Claude handling": "開啟後對該渠道 /v1/messages 回應的 Message ID、Tool Use ID 與 Request ID 進行脫敏（使用穩定的 HMAC 別名，保持 Claude 官方格式與長度）；工具調用 ID 會在下一輪請求發往上游前自動還原。預設關閉，關閉時原樣透傳；需開啟純血 Claude 處理",
   "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "轉發到該渠道前執行 Kiro 相容處理（max_tokens 下限、adaptive 思考、PDF 文件轉文字）",
   "Enforce max tokens": "強制截斷",
   "When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client": "該渠道的上游不遵守請求的 max_tokens 時，由 new-api 按呼叫方要求的 max_tokens 截斷輸出後再回傳給用戶端",

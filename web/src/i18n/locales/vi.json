@@ -4771,6 +4771,8 @@
   "Pure Claude handling": "Xử lý Claude thuần",
   "Kiro compatibility": "Tương thích Kiro",
   "Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling": "Tương thích Kiro cho tool_choice, stop_sequences và cắt max_tokens; cần bật xử lý Claude thuần",
+  "Claude response identifier masking": "Che khuất định danh phản hồi Claude",
+  "Mask the Message ID, Tool Use ID and Request ID in /v1/messages responses with stable HMAC aliases that keep the official Claude format and length; tool use IDs are restored automatically before the next request is sent upstream. Off by default; when off responses pass through unchanged. Requires Pure Claude handling": "Khi bật, thay Message ID, Tool Use ID và Request ID trong phản hồi /v1/messages của kênh này bằng bí danh HMAC ổn định, giữ nguyên định dạng và độ dài chính thức của Claude; ID gọi công cụ sẽ được khôi phục tự động trước khi gửi yêu cầu kế tiếp lên upstream. Mặc định tắt; khi tắt phản hồi được truyền nguyên vẹn. Yêu cầu xử lý Claude thuần",
   "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "Áp dụng chuyển đổi tương thích Kiro (sàn max_tokens, suy luận thích ứng, chuyển PDF thành văn bản) trước khi chuyển tiếp yêu cầu tới kênh này",
   "Enforce max tokens": "Buộc cắt theo max_tokens",
   "When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client": "Khi upstream này bỏ qua max_tokens của yêu cầu, cắt đầu ra theo giới hạn đó trước khi trả về cho client",

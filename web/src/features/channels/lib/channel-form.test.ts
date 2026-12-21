@@ -195,3 +195,29 @@ describe('Pure Claude Kiro compatibility', () => {
     expect(defaults.pure_claude_kiro_compat).toBe(false)
   })
 })
+
+describe('Claude response identifier masking', () => {
+  it('stores and restores the switch', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: true,
+      claude_id_sanitization: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.claude_id_sanitization).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.claude_id_sanitization).toBe(true)
+  })
+
+  it('defaults to off for channels without the field', () => {
+    const defaults = transformChannelToFormDefaults({
+      setting: JSON.stringify({ pure_claude: true }),
+      channel_info: {},
+    } as Channel)
+    expect(defaults.claude_id_sanitization).toBe(false)
+  })
+})

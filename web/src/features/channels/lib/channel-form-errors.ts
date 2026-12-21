@@ -40,6 +40,7 @@ const ADVANCED_SETTINGS_FIELDS = new Set<FieldPath<ChannelFormValues>>([
   'pass_through_body_enabled',
   'pure_claude',
   'pure_claude_kiro_compat',
+  'claude_id_sanitization',
   'identity_override',
   'signature_guard',
   'enforce_max_tokens',

@@ -4771,6 +4771,8 @@
   "Pure Claude handling": "Pure Claude handling",
   "Kiro compatibility": "Kiro compatibility",
   "Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling": "Kiro compatibility for tool_choice, stop_sequences and max_tokens truncation; requires Pure Claude handling",
+  "Claude response identifier masking": "Claude response identifier masking",
+  "Mask the Message ID, Tool Use ID and Request ID in /v1/messages responses with stable HMAC aliases that keep the official Claude format and length; tool use IDs are restored automatically before the next request is sent upstream. Off by default; when off responses pass through unchanged. Requires Pure Claude handling": "Mask the Message ID, Tool Use ID and Request ID in /v1/messages responses with stable HMAC aliases that keep the official Claude format and length; tool use IDs are restored automatically before the next request is sent upstream. Off by default; when off responses pass through unchanged. Requires Pure Claude handling",
   "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel": "Apply Kiro compatibility transforms (max_tokens floor, adaptive thinking, PDF document to text) before forwarding requests to this channel",
   "Enforce max tokens": "Enforce max tokens",
   "When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client": "When this upstream ignores the requested max_tokens, truncate the output to that limit before returning it to the client",

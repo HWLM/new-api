@@ -146,6 +146,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			}
 		}
 		countClaudeStreamBillableTools(c, info, &claudeResponse)
+		data = SanitizeClaudeStreamEventData(c, info, data)
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		if enforceStreamStepOpenAI(c, info, claudeInfo, &claudeResponse) {
@@ -344,6 +345,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		} else {
 			responseData = data
 		}
+		responseData = SanitizeClaudeResponseBody(c, info, responseData)
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {
@@ -356,6 +358,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		}
 	}
 
+	SanitizeClaudeResponseIDHeaders(c, httpResp, info)
 	service.IOCopyBytesGracefully(c, httpResp, responseData)
 	return nil
 }
