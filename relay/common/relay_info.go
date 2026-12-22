@@ -218,6 +218,10 @@ type RelayInfo struct {
 	// Kiro-compatible pure-Claude channel. Nil when the switch is off.
 	KiroClaudeCache *KiroClaudeCacheState
 
+	// KiroClaudeIdentity is the per-attempt streaming state for rewriting the
+	// upstream "Kiro" identity to "Claude" in response text. Nil when off.
+	KiroClaudeIdentity *KiroClaudeIdentityState
+
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options
 

@@ -109,6 +109,19 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
 	detectPureClaudeIdentityInStreamEvent(c, info, &claudeResponse)
+	if kiroClaudeIdentityRewriteEnabled(info) {
+		if apiErr := applyKiroClaudeIdentityStreamEvent(c, info, claudeInfo, &claudeResponse, &data); apiErr != nil {
+			return apiErr
+		}
+		if kiroIdentityStreamTerminated(c) {
+			return nil
+		}
+		if claudeResponse.Type == "content_block_delta" && claudeResponse.Delta != nil &&
+			claudeResponse.Delta.Type == "text_delta" && claudeResponse.Delta.Text != nil &&
+			*claudeResponse.Delta.Text == "" {
+			return nil
+		}
+	}
 	if claudeResponse.Type == "content_block_start" {
 		c.Set(claudeStreamContentBlockSeenKey, true)
 	}
@@ -348,6 +361,9 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if schemaErr != nil {
 		return schemaErr
 	}
+	if !schemaTriggered {
+		rewriteKiroClaudeResponseContent(info, &claudeResponse)
+	}
 	kiroCacheApplied := false
 	if kiroClaudeCacheEnrichmentActive(info) && claudeResponse.Usage != nil {
 		modelName := kiroClaudeUsageModelName(info, claudeResponse.Model, "")
@@ -399,6 +415,9 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 				IncludeService:  true,
 				IncludeThinking: true,
 			}))
+		}
+		if !schemaTriggered {
+			responseData = patchKiroClaudeIdentityResponseBody(info, &claudeResponse, responseData)
 		}
 	}
 

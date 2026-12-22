@@ -29,6 +29,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	// Each upstream attempt starts with a fresh simulated cache plan; a retry
 	// on another channel must not reuse the previous attempt's plan.
 	info.KiroClaudeCache = nil
+	info.KiroClaudeIdentity = nil
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 
