@@ -329,6 +329,33 @@ func TestClaudeIDSanitizationWiredIntoNonStreamResponseAndHeaders(t *testing.T) 
 	assert.Equal(t, "upstream-xreq-1", disabled.Header().Get("X-Request-Id"))
 }
 
+func TestEnsureClaudeRequestIDHeaderFollowsSanitizationSwitch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	shape := regexp.MustCompile(`^req_01[A-Za-z0-9]{22}$`)
+	run := func(info *relaycommon.RelayInfo, existing string) string {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		if existing != "" {
+			c.Writer.Header().Set(claudeLocalRequestIDHeader, existing)
+		}
+		EnsureClaudeRequestIDHeader(c, info)
+		return w.Header().Get(claudeLocalRequestIDHeader)
+	}
+	enabled := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+	assert.Regexp(t, shape, run(enabled, ""))
+	assert.Equal(t, "upstream-req", run(enabled, "upstream-req"), "existing header must be kept")
+	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, false), ""))
+	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, false, true), ""))
+	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatOpenAI, true, true), ""))
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	EnsureClaudeRequestIDHeader(c, enabled)
+	require.Regexp(t, shape, w.Header().Get(claudeLocalRequestIDHeader))
+	EnsureClaudeRequestIDHeader(c, newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, false))
+	assert.Empty(t, w.Header().Get(claudeLocalRequestIDHeader), "a retry onto a channel without the switch must not keep the generated header")
+}
+
 func TestEnsureClaudeOrganizationIDHeader(t *testing.T) {
 	gin.SetMode(gin.TestMode)
 	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)

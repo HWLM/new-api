@@ -22,7 +22,11 @@ import (
 	"github.com/google/uuid"
 )
 
-const claudeOrganizationIDHeader = "Anthropic-Organization-Id"
+const (
+	claudeOrganizationIDHeader     = "Anthropic-Organization-Id"
+	claudeLocalRequestIDHeader     = "Request-Id"
+	claudeLocalRequestIDContextKey = "claude_local_request_id_generated"
+)
 
 // Claude 响应标识脱敏：把上游返回的 Message ID、Tool Use ID、Request ID
 // 替换为 HMAC-SHA256 确定性别名（同一源 ID 稳定映射同一别名，保持 Claude
@@ -672,6 +676,30 @@ func SanitizeClaudeStreamEventData(c *gin.Context, info *relaycommon.RelayInfo, 
 		return data
 	}
 	return currentClaudeIDSanitizer().SanitizeStreamEventData(requestContext(c), data)
+}
+
+// EnsureClaudeRequestIDHeader generates an Anthropic-shaped Request-Id for a
+// claude_id_sanitization channel when no upstream or earlier value exists. It
+// runs after channel selection so channels without the switch keep their
+// previous headers. An upstream Request-Id still overrides this on the
+// non-streaming path and is HMAC-aliased when sanitization is on.
+func EnsureClaudeRequestIDHeader(c *gin.Context, info *relaycommon.RelayInfo) {
+	if c == nil || c.Writer == nil {
+		return
+	}
+	enabled := info != nil && info.RelayFormat == types.RelayFormatClaude && ClaudeIDSanitizationEnabled(info)
+	if !enabled {
+		if c.GetBool(claudeLocalRequestIDContextKey) {
+			c.Writer.Header().Del(claudeLocalRequestIDHeader)
+			c.Set(claudeLocalRequestIDContextKey, false)
+		}
+		return
+	}
+	if headerNonEmpty(c.Writer.Header(), claudeLocalRequestIDHeader) {
+		return
+	}
+	c.Writer.Header().Set(claudeLocalRequestIDHeader, common.NewClaudeRequestId())
+	c.Set(claudeLocalRequestIDContextKey, true)
 }
 
 // EnsureClaudeOrganizationIDHeader fills Anthropic-Organization-Id with a
