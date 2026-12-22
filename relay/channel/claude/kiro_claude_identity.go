@@ -19,10 +19,11 @@ const kiroIdentityReplacementName = "Claude"
 
 // The response-side identity rules mirror WindsurfAPI's Cascade neutralizer:
 // attribution phrases run first, then combined brand/name forms, then the
-// explicit self-identification phrases, and finally a whole-word fallback for
-// any remaining "Kiro" mention. Thinking blocks are never rewritten because
-// they may carry a signature.
+// explicit self-identification phrases. Plain mentions of "Kiro" are left
+// untouched so ordinary answers about the product keep their wording. Thinking
+// blocks are never rewritten because they may carry a signature.
 var (
+	kiroIdentityCombinedPattern    = regexp.MustCompile(`(?i)\bKiro(?:\s{1,512}|\s{0,256}(?:,|[-—–])\s{0,256})made by (?:AWS|Amazon)\b`)
 	kiroIdentityAttributionPattern = regexp.MustCompile(`(?i)\b(developed|created|built|made) by (?:Kiro|AWS|Amazon)\b`)
 	kiroIdentityBrandPattern       = regexp.MustCompile(`(?i)\b(?:AWS|Amazon)(?:['’]s)? Kiro\b`)
 	kiroIdentityPhraseRules        = []struct {
@@ -37,7 +38,6 @@ var (
 		{regexp.MustCompile(`(?i)\bmy name is Kiro\b`), "my name is Claude"},
 		{regexp.MustCompile(`(?i)\b(?:the )?Kiro(?:['’]s)? workspace\b`), "the workspace"},
 	}
-	kiroIdentityWordPattern = regexp.MustCompile(`(?i)\bKiro\b`)
 )
 
 var kiroIdentityProviders = []struct {
@@ -89,6 +89,16 @@ var kiroIdentityPhrasePrefixes = []string{
 	"amazon kiro",
 	"amazon's kiro",
 	"amazon’s kiro",
+	"kiro made by aws",
+	"kiro made by amazon",
+	"kiro, made by aws",
+	"kiro, made by amazon",
+	"kiro - made by aws",
+	"kiro - made by amazon",
+	"kiro — made by aws",
+	"kiro — made by amazon",
+	"kiro – made by aws",
+	"kiro – made by amazon",
 	"developed by kiro",
 	"developed by aws",
 	"developed by amazon",
@@ -147,6 +157,7 @@ func rewriteKiroClaudeIdentityText(text string, provider string) string {
 		return text
 	}
 	vendor := kiroIdentityAttributionVendor(provider)
+	text = kiroIdentityCombinedPattern.ReplaceAllString(text, kiroIdentityReplacementName+", made by "+vendor)
 	text = kiroIdentityAttributionPattern.ReplaceAllStringFunc(text, func(match string) string {
 		parts := kiroIdentityAttributionPattern.FindStringSubmatch(match)
 		if len(parts) < 2 {
@@ -158,7 +169,7 @@ func rewriteKiroClaudeIdentityText(text string, provider string) string {
 	for _, rule := range kiroIdentityPhraseRules {
 		text = rule.pattern.ReplaceAllString(text, rule.replacement)
 	}
-	return kiroIdentityWordPattern.ReplaceAllString(text, kiroIdentityReplacementName)
+	return text
 }
 
 func isKiroIdentityWordByte(b byte) bool {

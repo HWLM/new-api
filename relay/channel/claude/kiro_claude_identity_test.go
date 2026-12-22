@@ -55,12 +55,16 @@ func TestRewriteKiroClaudeIdentityText(t *testing.T) {
 		{name: "developed by kiro", provider: "Anthropic", input: "developed by Kiro", expected: "developed by Anthropic"},
 		{name: "created by aws", provider: "Anthropic", input: "Created by AWS", expected: "created by Anthropic"},
 		{name: "built by amazon", provider: "Anthropic", input: "built by Amazon", expected: "built by Anthropic"},
-		{name: "made by kiro", provider: "Anthropic", input: "Kiro made by AWS", expected: "Claude made by Anthropic"},
+		{name: "made by kiro", provider: "Anthropic", input: "Kiro made by AWS", expected: "Claude, made by Anthropic"},
+		{name: "brand attribution comma", provider: "Anthropic", input: "Kiro, made by Amazon", expected: "Claude, made by Anthropic"},
+		{name: "brand attribution dash", provider: "Anthropic", input: "Kiro — made by AWS", expected: "Claude, made by Anthropic"},
 		{name: "aws kiro", provider: "Anthropic", input: "AWS Kiro", expected: "Claude"},
 		{name: "amazon possessive", provider: "Anthropic", input: "Amazon's Kiro", expected: "Claude"},
 		{name: "workspace", provider: "Anthropic", input: "the Kiro workspace", expected: "the workspace"},
 		{name: "possessive workspace", provider: "Anthropic", input: "Kiro's workspace", expected: "the workspace"},
-		{name: "standalone fallback", provider: "Anthropic", input: "Kiro is here", expected: "Claude is here"},
+		{name: "standalone mention untouched", provider: "Anthropic", input: "Kiro is here", expected: "Kiro is here"},
+		{name: "introduce kiro untouched", provider: "Anthropic", input: "Here is an introduction to Kiro: it is a coding assistant by AWS.", expected: "Here is an introduction to Kiro: it is a coding assistant by AWS."},
+		{name: "chinese mention untouched", provider: "Anthropic", input: "我来介绍一下Kiro这个工具。", expected: "我来介绍一下Kiro这个工具。"},
 		{name: "product token untouched", provider: "Anthropic", input: "kiro2api", expected: "kiro2api"},
 		{name: "embedded word untouched", provider: "Anthropic", input: "MyKiro", expected: "MyKiro"},
 		{name: "unknown provider falls back", provider: "", input: "developed by Kiro", expected: "developed by Claude"},
@@ -125,7 +129,8 @@ func TestHandleStreamResponseDataRewritesKiroIdentity(t *testing.T) {
 		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
 		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"OK. I'm Ki"}}`,
 		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ro, built on Claude (Anthropic)."}}`,
-		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" I am Kiro"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":" Kiro made by AW"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"S."}}`,
 		`{"type":"content_block_stop","index":0}`,
 		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
 		`{"type":"message_stop"}`,
@@ -162,11 +167,11 @@ func TestHandleStreamResponseDataRewritesKiroIdentity(t *testing.T) {
 			}
 
 			if kiroCompat {
-				assert.Equal(t, "OK. I'm Claude, built on Claude (Anthropic). I am Claude", text.String())
+				assert.Equal(t, "OK. I'm Claude, built on Claude (Anthropic). Claude, made by Anthropic.", text.String())
 				assert.NotContains(t, w.Body.String(), "Kiro")
 				assert.NotContains(t, claudeInfo.ResponseText.String(), "Kiro")
 			} else {
-				assert.Equal(t, "OK. I'm Kiro, built on Claude (Anthropic). I am Kiro", text.String())
+				assert.Equal(t, "OK. I'm Kiro, built on Claude (Anthropic). Kiro made by AWS.", text.String())
 				assert.Contains(t, w.Body.String(), "Kiro")
 			}
 		})
