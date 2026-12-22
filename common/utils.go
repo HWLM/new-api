@@ -282,6 +282,22 @@ func NewRequestId() string {
 	return GetTimeString() + requestIdPrefix + GetRandomString(8)
 }
 
+const claudeRequestIdAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+
+// NewClaudeRequestId generates a local Anthropic-shaped request id
+// (req_01 + 22 base62 chars) for responses whose upstream did not supply a
+// Request-Id header.
+func NewClaudeRequestId() string {
+	suffix := make([]byte, 22)
+	if _, err := crand.Read(suffix); err != nil {
+		return "req_01" + GetRandomString(22)
+	}
+	for i := range suffix {
+		suffix[i] = claudeRequestIdAlphabet[int(suffix[i])%len(claudeRequestIdAlphabet)]
+	}
+	return "req_01" + string(suffix)
+}
+
 func Max(a int, b int) int {
 	if a >= b {
 		return a
