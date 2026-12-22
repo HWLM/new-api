@@ -2,8 +2,10 @@ package claude
 
 import (
 	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"sync"
 	"testing"
@@ -325,6 +327,57 @@ func TestClaudeIDSanitizationWiredIntoNonStreamResponseAndHeaders(t *testing.T) 
 	assert.Equal(t, string(body), disabled.Body.String(), "switch off must pass the body through byte-for-byte")
 	assert.Equal(t, "upstream-req-1", disabled.Header().Get("Request-Id"))
 	assert.Equal(t, "upstream-xreq-1", disabled.Header().Get("X-Request-Id"))
+}
+
+func TestEnsureClaudeOrganizationIDHeader(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	run := func(info *relaycommon.RelayInfo, upstream string) string {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		resp := &http.Response{StatusCode: http.StatusOK, Header: http.Header{}}
+		if upstream != "" {
+			resp.Header.Set(claudeOrganizationIDHeader, upstream)
+		}
+		EnsureClaudeOrganizationIDHeader(c, resp, info)
+		return w.Header().Get(claudeOrganizationIDHeader)
+	}
+	enabled := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+	assert.Regexp(t, uuidV4, run(enabled, ""))
+	const upstreamOrg = "1e6ed43a-ba93-48e8-bc1d-54adbae1b371"
+	assert.Equal(t, upstreamOrg, run(enabled, upstreamOrg), "upstream value must be kept")
+	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, false), ""))
+	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, false, true), ""))
+	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatOpenAI, true, true), ""))
+}
+
+func TestDoResponseFillsOrganizationIDUnderSanitizationSwitch(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	clock := time.Date(2026, 12, 21, 12, 0, 0, 0, time.UTC)
+	store := newMemoryClaudeIDAliasStore()
+	store.secret = testClaudeIDSecretHex
+	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	body := `{"id":"msg_01UpstreamOrg","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
+
+	run := func(sanitization bool) *httptest.ResponseRecorder {
+		resp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": {"application/json"}},
+			Body:       io.NopCloser(strings.NewReader(body)),
+		}
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+		info := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, sanitization)
+		info.ChannelMeta.UpstreamModelName = "claude-x"
+		_, err := (&Adaptor{}).DoResponse(c, resp, info)
+		require.Nil(t, err)
+		return w
+	}
+
+	assert.Regexp(t, uuidV4, run(true).Header().Get(claudeOrganizationIDHeader))
+	assert.Empty(t, run(false).Header().Get(claudeOrganizationIDHeader), "switch off must not add the header")
 }
 
 func TestClaudeIDSanitizationWiredIntoStreamEvents(t *testing.T) {

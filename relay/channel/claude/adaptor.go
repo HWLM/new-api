@@ -162,6 +162,9 @@ func (a *Adaptor) DoResponse(c *gin.Context, resp *http.Response, info *relaycom
 	// pure_claude channels: strip upstream internal response headers before the
 	// response is forwarded to the client. No-op when the switch is off.
 	ApplyPureClaudeResponseSanitization(c, resp, info)
+	// claude_id_sanitization channels: fill Anthropic-Organization-Id when the
+	// response does not carry one (covers both streaming and non-streaming).
+	EnsureClaudeOrganizationIDHeader(c, resp, info)
 	// Start a fresh identity-override detection state for this response attempt.
 	resetPureClaudeIdentityDetector(c, info)
 	if info.IsStream {

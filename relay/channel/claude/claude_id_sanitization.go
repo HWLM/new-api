@@ -19,7 +19,10 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/gin-gonic/gin"
+	"github.com/google/uuid"
 )
+
+const claudeOrganizationIDHeader = "Anthropic-Organization-Id"
 
 // Claude 响应标识脱敏：把上游返回的 Message ID、Tool Use ID、Request ID
 // 替换为 HMAC-SHA256 确定性别名（同一源 ID 稳定映射同一别名，保持 Claude
@@ -669,6 +672,47 @@ func SanitizeClaudeStreamEventData(c *gin.Context, info *relaycommon.RelayInfo, 
 		return data
 	}
 	return currentClaudeIDSanitizer().SanitizeStreamEventData(requestContext(c), data)
+}
+
+// EnsureClaudeOrganizationIDHeader fills Anthropic-Organization-Id with a
+// standard lowercase UUID v4 when the response lacks it, under the same
+// pure_claude + claude_id_sanitization switch as the other Claude identifier
+// handling. An upstream value, when present, is kept as-is.
+func EnsureClaudeOrganizationIDHeader(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) {
+	if !ClaudeIDSanitizationEnabled(info) || info.RelayFormat != types.RelayFormatClaude {
+		return
+	}
+	if c == nil || c.Writer == nil {
+		return
+	}
+	if headerNonEmpty(c.Writer.Header(), claudeOrganizationIDHeader) {
+		return
+	}
+	if resp != nil {
+		if value := headerValue(resp.Header, claudeOrganizationIDHeader); value != "" {
+			c.Writer.Header().Set(claudeOrganizationIDHeader, value)
+			return
+		}
+	}
+	c.Writer.Header().Set(claudeOrganizationIDHeader, uuid.NewString())
+}
+
+func headerNonEmpty(header http.Header, name string) bool {
+	return headerValue(header, name) != ""
+}
+
+func headerValue(header http.Header, name string) string {
+	for key, values := range header {
+		if !strings.EqualFold(key, name) {
+			continue
+		}
+		for _, value := range values {
+			if trimmed := strings.TrimSpace(value); trimmed != "" {
+				return trimmed
+			}
+		}
+	}
+	return ""
 }
 
 // SanitizeClaudeResponseIDHeaders rewrites upstream request-id / x-request-id
