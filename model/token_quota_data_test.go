@@ -1,6 +1,8 @@
 package model
 
 import (
+	"net/http"
+	"net/http/httptest"
 	"testing"
 	"time"
 
@@ -110,7 +112,8 @@ func TestTokenQuotaDataRecordedWhenDataExportDisabled(t *testing.T) {
 		common.DataExportEnabled = originalDataExportEnabled
 	})
 
-	ctx, _ := gin.CreateTestContext(nil)
+	ctx, _ := gin.CreateTestContext(httptest.NewRecorder())
+	ctx.Request = httptest.NewRequest(http.MethodPost, "/", nil)
 	ctx.Set("username", "token-stats-test")
 	RecordConsumeLog(ctx, 101, RecordConsumeLogParams{
 		TokenId:          201,

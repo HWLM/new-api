@@ -396,6 +396,7 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		if err != nil {
 			return nil, err
 		}
+		model.InvalidatePricingGroupCaches()
 
 		// Perform post-transaction tasks (logs, sidebar config, inviter rewards)
 		user.FinalizeOAuthUserCreation(inviterId)
@@ -425,6 +426,7 @@ func findOrCreateOAuthUser(c *gin.Context, provider oauth.Provider, oauthUser *o
 		if err != nil {
 			return nil, err
 		}
+		model.InvalidatePricingGroupCaches()
 
 		// Perform post-transaction tasks
 		user.FinalizeOAuthUserCreation(inviterId)

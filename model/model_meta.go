@@ -153,7 +153,7 @@ func GetBoundChannelsByModelsMap(modelNames []string) (map[string][]BoundChannel
 	var rows []row
 	err := DB.Table("channels").
 		Select("abilities.model as model, channels.name as name, channels.type as type").
-		Joins("JOIN abilities ON abilities.channel_id = channels.id").
+		Joins("JOIN abilities ON abilities.channel_id = channels.id AND abilities.model <> ''").
 		Where("abilities.model IN ? AND abilities.enabled = ?", modelNames, true).
 		Distinct().
 		Scan(&rows).Error
@@ -183,7 +183,7 @@ func normalizeLookupValues(values []string) []string {
 	return normalized
 }
 
-func GetPreferredModelOwnerChannelTypes(modelNames []string, groups []string) (map[string]int, error) {
+func GetPreferredModelOwnerChannelTypes(modelNames []string, groups []string, v4 bool) (map[string]int, error) {
 	result := make(map[string]int)
 	modelNames = normalizeLookupValues(modelNames)
 	if len(modelNames) == 0 {
@@ -196,7 +196,7 @@ func GetPreferredModelOwnerChannelTypes(modelNames []string, groups []string) (m
 	}
 	var rows []row
 
-	query := DB.Table("abilities").
+	query := scopeRoutingAbilities(DB.Table("abilities"), v4).
 		Select("abilities.model as model, channels.type as channel_type").
 		Joins("JOIN channels ON abilities.channel_id = channels.id").
 		Where("abilities.model IN ? AND abilities.enabled = ? AND channels.status = ?", modelNames, true, common.ChannelStatusEnabled).

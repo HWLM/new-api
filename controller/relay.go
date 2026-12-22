@@ -27,6 +27,7 @@ import (
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
 	"github.com/samber/lo"
@@ -184,6 +185,12 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		priceData, err := helper.ModelPriceHelper(c, relayInfo, tokens, meta)
 		if err != nil {
+			// 定价分组/授权表读取失败是可重试的服务端故障，重试路径（getChannel 之后）
+			// 已经回 503，这里不能把它和真正的配置错误一起当成 400。
+			if errors.Is(err, service.ErrPricingGroupsUnavailable) {
+				newAPIError = types.NewError(err, types.ErrorCodePricingGroupUnavailable, types.ErrOptionWithStatusCode(http.StatusServiceUnavailable))
+				return
+			}
 			newAPIError = types.NewError(err, types.ErrorCodeModelPriceError, types.ErrOptionWithStatusCode(http.StatusBadRequest))
 			return
 		}
@@ -234,7 +241,35 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 		}
 		addUsedChannel(c, channel.Id)
 		if !countTokens {
+			// v4：重试可能换到另一个定价分组。先按本次实际选中的分组重新解析倍率并写回
+			// PriceData，后面的补预扣 / 分段计费才能用上本次分组，而不是上一轮的快照。
+			if relayInfo.GroupRatioFrozen {
+				ratio, source, ratioErr := service.ResolveRelayGroupRatio(c, relayInfo)
+				if ratioErr != nil {
+					newAPIError = types.NewError(
+						ratioErr,
+						types.ErrorCodePricingGroupUnavailable,
+						types.ErrOptionWithStatusCode(http.StatusServiceUnavailable),
+					)
+					break
+				}
+				relayInfo.PriceData.GroupRatioInfo.GroupRatio = ratio
+				// 换组后 special 也要一起换：日志里的 user_group_ratio 取自这两个字段，
+				// 只改 GroupRatio 会让它停在第一个分组的值上，与实扣倍率不符。
+				if source == pricing_group_setting.RatioSourceUser {
+					relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio = ratio
+					relayInfo.PriceData.GroupRatioInfo.HasSpecialRatio = true
+				} else {
+					relayInfo.PriceData.GroupRatioInfo.GroupSpecialRatio = -1
+					relayInfo.PriceData.GroupRatioInfo.HasSpecialRatio = false
+				}
+			}
 			if billingErr := service.PrepareTieredBillingForSelectedGroup(c, relayInfo); billingErr != nil {
+				newAPIError = billingErr
+				break
+			}
+			// v4 重试换到更贵的分组：按新倍率补齐预扣，避免结算时大额补扣失败。
+			if billingErr := service.ReserveForSwitchedGroup(c, relayInfo); billingErr != nil {
 				newAPIError = billingErr
 				break
 			}
@@ -367,13 +402,29 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
+		// 授权/定价分组配置读不到是可重试的服务端故障：标成可重试，
+		// 不要和「渠道确实不存在」一样直接判死。
+		if errors.Is(err, service.ErrPricingGroupsUnavailable) {
+			return nil, types.NewErrorWithStatusCode(
+				fmt.Errorf("读取分组 %s 的授权配置失败（retry）: %s", selectGroup, err.Error()),
+				types.ErrorCodeGetChannelFailed, http.StatusServiceUnavailable,
+			)
+		}
 		return nil, types.NewError(fmt.Errorf("获取分组 %s 下模型 %s 的可用渠道失败（retry）: %s", selectGroup, info.OriginModelName, err.Error()), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 	if channel == nil {
 		return nil, types.NewError(fmt.Errorf("分组 %s 下模型 %s 的可用渠道不存在（retry）", selectGroup, info.OriginModelName), types.ErrorCodeGetChannelFailed, types.ErrOptionWithSkipRetry())
 	}
 
-	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
+	groupRatioInfo, ratioErr := helper.HandleGroupRatio(c, info)
+	if ratioErr != nil {
+		return nil, types.NewError(
+			ratioErr,
+			types.ErrorCodePricingGroupUnavailable,
+			types.ErrOptionWithStatusCode(http.StatusServiceUnavailable),
+		)
+	}
+	info.PriceData.GroupRatioInfo = groupRatioInfo
 
 	newAPIError := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName)
 	if newAPIError != nil {
@@ -393,7 +444,22 @@ func setupTestRouteFallbackChannel(c *gin.Context, info *relaycommon.RelayInfo, 
 		logger.LogInfo(c, fmt.Sprintf("test route: original channel %d is no longer available, selecting another channel", channelID))
 		return nil, nil
 	}
-	info.PriceData.GroupRatioInfo = helper.HandleGroupRatio(c, info)
+	groupRatioInfo, ratioErr := helper.HandleGroupRatio(c, info)
+	if ratioErr != nil {
+		if errors.Is(ratioErr, service.ErrPricingGroupsUnavailable) {
+			return nil, types.NewError(
+				ratioErr,
+				types.ErrorCodePricingGroupUnavailable,
+				types.ErrOptionWithStatusCode(http.StatusServiceUnavailable),
+			)
+		}
+		return nil, types.NewError(
+			ratioErr,
+			types.ErrorCodeModelPriceError,
+			types.ErrOptionWithStatusCode(http.StatusBadRequest),
+		)
+	}
+	info.PriceData.GroupRatioInfo = groupRatioInfo
 	if apiErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName); apiErr != nil {
 		return nil, apiErr
 	}
@@ -682,9 +748,11 @@ func RelayTask(c *gin.Context) {
 		// 显式关掉 PerCallBilling 以免结算被短路。快照 + 冻结的 vars +
 		// 原始请求体一起写进 BillingContext，供轮询阶段重跑表达式。
 		tiered := relayInfo.TieredBillingSnapshot != nil
+		// 分组倍率以指针冻结：0 是合法值（免费分组），不能与「没有快照」混淆。
+		groupRatio := relayInfo.PriceData.GroupRatioInfo.GroupRatio
 		billingCtx := &model.TaskBillingContext{
 			ModelPrice:      relayInfo.PriceData.ModelPrice,
-			GroupRatio:      relayInfo.PriceData.GroupRatioInfo.GroupRatio,
+			GroupRatio:      &groupRatio,
 			ModelRatio:      relayInfo.PriceData.ModelRatio,
 			OtherRatios:     relayInfo.PriceData.OtherRatios(),
 			OriginModelName: relayInfo.OriginModelName,

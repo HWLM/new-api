@@ -28,6 +28,16 @@ export function sleep(ms: number = 1000) {
 }
 
 /**
+ * 倍率展示：去掉浮点尾巴（如 0.9900000000000001 → 0.99），最多保留 4 位小数。
+ * 非数字（如「自动」）原样返回。
+ */
+export function formatRatio(ratio: number | string | null | undefined): string {
+  if (ratio === null || ratio === undefined || ratio === '') return ''
+  if (typeof ratio !== 'number' || !Number.isFinite(ratio)) return String(ratio)
+  return String(Math.round(ratio * 10000) / 10000)
+}
+
+/**
  * 清理 CSS 变量名，替换特殊字符
  * 用于将模型名称（如 gpt-3.5-turbo）转换为有效的 CSS 变量名（gpt-3-5-turbo）
  * @param name - 原始名称

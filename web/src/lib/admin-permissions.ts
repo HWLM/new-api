@@ -27,6 +27,7 @@ export const ADMIN_PERMISSION_RESOURCES = {
   CHANNEL: 'channel',
   USER: 'user',
   CREDIT_STATS: 'credit_stats',
+  PRICING_GROUP: 'pricing_group',
 } as const
 
 export const ADMIN_PERMISSION_ACTIONS = {
@@ -37,6 +38,9 @@ export const ADMIN_PERMISSION_ACTIONS = {
   SENSITIVE_WRITE: 'sensitive_write',
   SECRET_VIEW: 'secret_view',
   REPAYMENT_EDIT: 'repayment_edit',
+  PRICING_GROUP_AUTHORIZE: 'pricing_group_authorize',
+  PRICING_GROUP_WRITE: 'pricing_group_write',
+  PRICING_GROUP_MIGRATE: 'pricing_group_migrate',
 } as const
 
 // The role whose baseline grants are used as defaults in the permission editor.

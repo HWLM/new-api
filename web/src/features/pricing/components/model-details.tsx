@@ -1391,10 +1391,20 @@ export function ModelDetailsContent(props: ModelDetailsContentProps) {
   const isDynamic =
     props.model.billing_mode === "tiered_expr" &&
     Boolean(props.model.billing_expr);
-  const visibleGroups = useMemo(
-    () => getAvailableGroups(props.model, props.usableGroup || {}),
-    [props.model, props.usableGroup],
-  );
+  // usable_group 在 v4 下只含 "auto"（候选不展开进可见集），仅靠它算分组会得到空表。
+  // 详情页把 auto 候选与模型实际可用分组取交集后并进来：只展示这个模型真有渠道的组，
+  // 且这些组只用于展示，不会变成显式授权。
+  const visibleGroups = useMemo(() => {
+    const groups = getAvailableGroups(props.model, props.usableGroup || {});
+    const enableGroups = Array.isArray(props.model.enable_groups)
+      ? props.model.enable_groups
+      : [];
+    for (const group of props.autoGroups || []) {
+      if (!enableGroups.includes(group) || groups.includes(group)) continue;
+      groups.push(group);
+    }
+    return groups;
+  }, [props.model, props.usableGroup, props.autoGroups]);
 
   return (
     <div className="@container/details space-y-4">

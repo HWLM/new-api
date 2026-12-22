@@ -31,6 +31,7 @@ import (
 	"github.com/QuantumNous/new-api/service/authz"
 	"github.com/QuantumNous/new-api/setting"
 	_ "github.com/QuantumNous/new-api/setting/performance_setting"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 	"github.com/QuantumNous/new-api/setting/ratio_setting"
 
 	"github.com/bytedance/gopkg/util/gopool"
@@ -400,6 +401,7 @@ func InitResources() error {
 
 	// 加载环境变量
 	common.InitEnv()
+	pricing_group_setting.InitEnv()
 
 	logger.SetupLogger()
 
@@ -439,12 +441,21 @@ func InitResources() error {
 	if err != nil {
 		return err
 	}
+	// 启动迁移阶段（日志库就绪前）产生的定价分组系统审计在这里补写。
+	model.FlushPendingPricingGroupGrantAudits()
 
 	// Initialize Redis
 	err = common.InitRedisClient()
 	if err != nil {
 		return err
 	}
+
+	// 定价分组读取缓存的跨节点失效广播（未启用 Redis 时自动跳过）
+	model.StartPricingGroupCacheInvalidation()
+	// 管理端统计缓存 TTL（PRICING_GROUP_STATS_CACHE_SECONDS）。
+	model.InitPricingGroupStatsTTL()
+	// 上次进程退出时未完成的旧配置授权重建：接着跑，避免留下混合授权。
+	service.ResumeLegacyPricingGrantSync()
 
 	perfmetrics.Init()
 

@@ -95,6 +95,10 @@ func T(c *gin.Context, key string, args ...map[string]any) string {
 // Translate translates a message key for the specified language
 func Translate(lang, key string, args ...map[string]any) string {
 	loc := GetLocalizer(lang)
+	if loc == nil {
+		// i18n 尚未初始化（启动早期、部分测试）：直接回 key，不要空指针 panic。
+		return key
+	}
 
 	config := &i18n.LocalizeConfig{
 		MessageID: key,

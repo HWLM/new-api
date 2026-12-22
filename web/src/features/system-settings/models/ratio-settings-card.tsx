@@ -27,12 +27,14 @@ import * as z from 'zod'
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 
-import { resetModelRatios } from '../api'
+import { resetModelRatios, updateLegacyGroupOptionsBatch } from '../api'
 import { SettingsPageTitleStatusPortal } from '../components/settings-page-context'
 import { SettingsSection } from '../components/settings-section'
+import { useSystemOptions } from '../hooks/use-system-options'
 import { useUpdateOption } from '../hooks/use-update-option'
 import { GroupRatioForm } from './group-ratio-form'
 import { ModelRatioForm } from './model-ratio-form'
+import { requestPricingGroupsRefresh } from './pricing-groups-api'
 import { ToolPriceSettings } from './tool-price-settings'
 import { UpstreamRatioSync } from './upstream-ratio-sync'
 import {
@@ -168,6 +170,14 @@ export function RatioSettingsCard({
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
   const queryClient = useQueryClient()
+  const { data: systemOptions } = useSystemOptions()
+  // 切到 v4 读路径后旧分组配置进入只读：避免保存后“看起来成功但计费不生效”。
+  // 取不到该开关时按只读处理（fail-closed）：放开编辑只会让人改完在保存时被
+  // 后端以 ErrLegacyPricingFrozen 拒绝，改动全部白做。
+  const v2ReadOption = systemOptions?.data?.find(
+    (item) => item.key === 'PricingGroupV2Read'
+  )
+  const legacyReadOnly = v2ReadOption ? v2ReadOption.value === 'true' : true
   const [confirmOpen, setConfirmOpen] = useState(false)
 
   const resetMutation = useMutation({
@@ -186,7 +196,7 @@ export function RatioSettingsCard({
     },
   })
 
-  const modelNormalizedDefaults = useRef({
+  const [savedModelValues, setSavedModelValues] = useState(() => ({
     ModelPrice: normalizeJsonString(modelDefaults.ModelPrice),
     ModelRatio: normalizeJsonString(modelDefaults.ModelRatio),
     CacheRatio: normalizeJsonString(modelDefaults.CacheRatio),
@@ -200,10 +210,8 @@ export function RatioSettingsCard({
     ExposeRatioEnabled: modelDefaults.ExposeRatioEnabled,
     BillingMode: normalizeJsonString(modelDefaults.BillingMode),
     BillingExpr: normalizeJsonString(modelDefaults.BillingExpr),
-  })
-  const [savedModelValues, setSavedModelValues] = useState(
-    modelNormalizedDefaults.current
-  )
+  }))
+  const modelNormalizedDefaults = useRef(savedModelValues)
 
   const groupNormalizedDefaults = useRef({
     GroupRatio: normalizeJsonString(groupDefaults.GroupRatio),
@@ -245,6 +253,7 @@ export function RatioSettingsCard({
 
   const groupForm = useForm<GroupFormValues>({
     resolver: zodResolver(groupSchema),
+    shouldFocusError: false,
     mode: 'onChange',
     defaultValues: {
       ...groupDefaults,
@@ -314,20 +323,23 @@ export function RatioSettingsCard({
       ),
     }
 
-    groupForm.reset({
-      ...groupDefaults,
-      GroupRatio: formatJsonForTextarea(groupDefaults.GroupRatio),
-      TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
-      UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
-      GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
-      AutoGroups: formatJsonForTextarea(groupDefaults.AutoGroups),
-      GroupSpecialUsableGroup: formatJsonForTextarea(
-        groupDefaults.GroupSpecialUsableGroup
-      ),
-      UserGroupVisibleGroups: formatJsonForTextarea(
-        groupDefaults.UserGroupVisibleGroups
-      ),
-    })
+    groupForm.reset(
+      {
+        ...groupDefaults,
+        GroupRatio: formatJsonForTextarea(groupDefaults.GroupRatio),
+        TopupGroupRatio: formatJsonForTextarea(groupDefaults.TopupGroupRatio),
+        UserUsableGroups: formatJsonForTextarea(groupDefaults.UserUsableGroups),
+        GroupGroupRatio: formatJsonForTextarea(groupDefaults.GroupGroupRatio),
+        AutoGroups: formatJsonForTextarea(groupDefaults.AutoGroups),
+        GroupSpecialUsableGroup: formatJsonForTextarea(
+          groupDefaults.GroupSpecialUsableGroup
+        ),
+        UserGroupVisibleGroups: formatJsonForTextarea(
+          groupDefaults.UserGroupVisibleGroups
+        ),
+      },
+      { keepDirtyValues: true, keepErrors: true }
+    )
   }, [groupDefaults, groupForm])
 
   const saveModelRatios = useCallback(
@@ -404,41 +416,120 @@ export function RatioSettingsCard({
         (key) => normalized[key] !== groupNormalizedDefaults.current[key]
       )
 
-      for (const key of updates) {
-        const apiKey = apiKeyMap[key] || key
-        await updateOption.mutateAsync({ key: apiKey, value: normalized[key] })
-      }
-    },
-    [updateOption]
-  )
-
-  const saveVisibleGroupAssociations = useCallback(
-    async (visibleGroups: string): Promise<boolean> => {
-      const normalizedVisibleGroups = normalizeJsonString(visibleGroups)
-      const visibleGroupsChanged =
-        normalizedVisibleGroups !==
-        groupNormalizedDefaults.current.UserGroupVisibleGroups
-      if (!visibleGroupsChanged) {
-        return true
-      }
-
-      try {
-        const result = await updateOption.mutateAsync({
-          key: 'group_ratio_setting.user_group_visible_groups',
-          value: normalizedVisibleGroups,
-        })
-        if (!result.success) return false
-
-        groupNormalizedDefaults.current = {
-          ...groupNormalizedDefaults.current,
-          UserGroupVisibleGroups: normalizedVisibleGroups,
+      const legacyGroupKeys: Array<keyof typeof normalized> = [
+        'GroupRatio',
+        'UserUsableGroups',
+        'TopupGroupRatio',
+        'UserGroupVisibleGroups',
+      ]
+      const legacyGroupUpdates = updates.filter((key) =>
+        legacyGroupKeys.includes(key)
+      )
+      // 是否有配置项真的落了库。调用方（关联弹窗）据此决定关不关弹窗，
+      // 「没有改动」和「保存失败」都必须返回 false。
+      let savedAny = false
+      if (legacyGroupUpdates.length > 0) {
+        // 只提交真正改过的配置项：整批写回会把长开页面里的旧值覆盖到
+        // 别的管理员刚保存的修改上。
+        const payload: {
+          GroupRatio?: string
+          UserUsableGroups?: string
+          TopupGroupRatio?: string
+          UserGroupVisibleGroups?: string
+        } = {}
+        if (legacyGroupUpdates.includes('GroupRatio')) {
+          payload.GroupRatio = normalized.GroupRatio
         }
-        return true
-      } catch {
-        return false
+        if (legacyGroupUpdates.includes('UserUsableGroups')) {
+          payload.UserUsableGroups = normalized.UserUsableGroups
+        }
+        if (legacyGroupUpdates.includes('TopupGroupRatio')) {
+          payload.TopupGroupRatio = normalized.TopupGroupRatio
+        }
+        if (legacyGroupUpdates.includes('UserGroupVisibleGroups')) {
+          payload.UserGroupVisibleGroups = normalized.UserGroupVisibleGroups
+        }
+        try {
+          const result = await updateLegacyGroupOptionsBatch(payload)
+          if (!result.success) {
+            for (const key of legacyGroupUpdates) {
+              groupForm.setError(key, {
+                type: 'server',
+                message: result.message || t('Failed to update setting'),
+              })
+            }
+          } else {
+            savedAny = true
+            toast.success(t('Setting updated successfully'))
+            // 用户授权在后台分批重建：明确提示，否则管理员当场抽查会看到旧授权。
+            if (result.sync_pending) {
+              toast.info(
+                t(
+                  'User pricing grants are being rebuilt in the background. Wait for it to finish before checking results or enabling the v4 read path.'
+                )
+              )
+            }
+            queryClient.invalidateQueries({ queryKey: ['system-options'] })
+            // 旧配置保存会在后端同步更新 pricing_groups 行，但定价分组面板用的是
+            // 组件本地 state，invalidate 打不到它。不通知它重取，管理员接着编辑
+            // 另一处时会用旧的 default_ratio 把刚同步的值改回去。
+            requestPricingGroupsRefresh()
+            for (const key of legacyGroupUpdates) {
+              groupNormalizedDefaults.current = {
+                ...groupNormalizedDefaults.current,
+                [key]: normalized[key],
+              }
+              groupForm.resetField(key, { defaultValue: values[key] })
+            }
+          }
+        } catch {
+          for (const key of legacyGroupUpdates) {
+            groupForm.setError(key, {
+              type: 'server',
+              message: t('Failed to update setting'),
+            })
+          }
+        }
       }
+
+      for (const key of updates) {
+        if (legacyGroupKeys.includes(key)) continue
+        const apiKey = apiKeyMap[key] || key
+        try {
+          const result = await updateOption.mutateAsync({
+            key: apiKey,
+            value: normalized[key],
+          })
+          if (!result.success) {
+            groupForm.setError(key, {
+              type: 'server',
+              message: result.message || t('Failed to update setting'),
+            })
+            continue
+          }
+          groupNormalizedDefaults.current = {
+            ...groupNormalizedDefaults.current,
+            [key]: normalized[key],
+          }
+          savedAny = true
+          groupForm.resetField(key, { defaultValue: values[key] })
+        } catch {
+          groupForm.setError(key, {
+            type: 'server',
+            message: t('Failed to update setting'),
+          })
+        }
+      }
+      for (const key of Object.keys(groupForm.formState.dirtyFields) as Array<
+        keyof GroupFormValues
+      >) {
+        if (!updates.includes(key)) {
+          groupForm.resetField(key, { defaultValue: values[key] })
+        }
+      }
+      return savedAny
     },
-    [updateOption]
+    [groupForm, queryClient, t, updateOption]
   )
 
   const handleResetRatios = useCallback(() => {
@@ -486,8 +577,8 @@ export function RatioSettingsCard({
         <GroupRatioForm
           form={groupForm}
           onSave={saveGroupRatios}
-          onSaveVisibleGroups={saveVisibleGroupAssociations}
           isSaving={updateOption.isPending}
+          legacyReadOnly={legacyReadOnly}
         />
       )
     }

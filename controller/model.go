@@ -3,6 +3,7 @@ package controller
 import (
 	"fmt"
 	"net/http"
+	"slices"
 	"strings"
 	"time"
 
@@ -20,6 +21,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/operation_setting"
+	"github.com/QuantumNous/new-api/setting/ratio_setting"
 	"github.com/gin-gonic/gin"
 	"github.com/samber/lo"
 )
@@ -128,8 +130,8 @@ func channelOwnerName(channelType int) string {
 	return strings.ToLower(constant.GetChannelTypeName(channelType))
 }
 
-func getPreferredModelOwners(modelNames []string, groups []string) map[string]string {
-	channelTypes, err := model.GetPreferredModelOwnerChannelTypes(modelNames, groups)
+func getPreferredModelOwners(modelNames []string, groups []string, v4 bool) map[string]string {
+	channelTypes, err := model.GetPreferredModelOwnerChannelTypes(modelNames, groups, v4)
 	if err != nil {
 		common.SysLog(fmt.Sprintf("GetPreferredModelOwnerChannelTypes error: %v", err))
 		return map[string]string{}
@@ -188,6 +190,14 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 
 	ownerGroups := service.ResolveTokenGroupList(c, tokenGroup, userGroup)
 	if len(ownerGroups) == 0 {
+		// v4：用户分组不再是授权集合。令牌未指定分组时，只列该用户已授权且启用的
+		// 定价分组下的模型，避免从模型列表侧反推出未授权的分组。
+		if service.RequestUsesV4Pricing(c, c.GetInt("id"), userGroup) && tokenGroup == "" {
+			usable := service.GetUserUsableGroupsForMode(c.GetInt("id"), userGroup, c.GetInt("role"), true)
+			ownerGroups = service.AuthorizedBillingGroups(usable, true)
+		}
+	}
+	if len(ownerGroups) == 0 && !service.RequestUsesV4Pricing(c, c.GetInt("id"), userGroup) {
 		ownerGroups = []string{userGroup}
 	}
 	return modelListGroups{
@@ -197,7 +207,11 @@ func getModelListGroups(c *gin.Context) (modelListGroups, error) {
 	}, nil
 }
 
-func ListModels(c *gin.Context, modelType int) {
+func pricingV4Request(c *gin.Context) bool {
+	return service.RequestUsesV4Pricing(c, c.GetInt("id"), common.GetContextKeyString(c, constant.ContextKeyUserGroup))
+}
+
+func listAccessibleModels(c *gin.Context, ownerGroups []string) []string {
 	acceptUnsetRatioModel := operation_setting.SelfUseModeEnabled
 	if !acceptUnsetRatioModel {
 		userId := c.GetInt("id")
@@ -210,25 +224,25 @@ func ListModels(c *gin.Context, modelType int) {
 	}
 
 	userModelNames := make([]string, 0)
-	groups, err := getModelListGroups(c)
-	if err != nil {
-		c.JSON(http.StatusOK, gin.H{
-			"success": false,
-			"message": "get user group failed",
-		})
-		return
-	}
-	ownerGroups := groups.ownerGroups
 	modelLimitEnable := common.GetContextKeyBool(c, constant.ContextKeyTokenModelLimitEnabled)
-	if modelLimitEnable {
-		s, ok := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
-		var tokenModelLimit map[string]bool
-		if ok {
-			tokenModelLimit = s.(map[string]bool)
-		} else {
-			tokenModelLimit = map[string]bool{}
+	tokenModelLimit, _ := common.GetContextKey(c, constant.ContextKeyTokenModelLimit)
+	allowed, _ := tokenModelLimit.(map[string]bool)
+	if pricingV4Request(c) {
+		seen := make(map[string]bool)
+		for _, group := range ownerGroups {
+			for _, name := range model.GetRoutablePricingGroupModels(group) {
+				if seen[name] || (modelLimitEnable && !allowed[ratio_setting.FormatMatchingModelName(name)]) ||
+					(!acceptUnsetRatioModel && !helper.HasModelBillingConfig(name)) {
+					continue
+				}
+				userModelNames = append(userModelNames, name)
+				seen[name] = true
+			}
 		}
-		for allowModel, _ := range tokenModelLimit {
+		return userModelNames
+	}
+	if modelLimitEnable {
+		for allowModel := range allowed {
 			if !acceptUnsetRatioModel {
 				if !helper.HasModelBillingConfig(allowModel) {
 					continue
@@ -247,10 +261,20 @@ func ListModels(c *gin.Context, modelType int) {
 			userModelNames = append(userModelNames, modelName)
 		}
 	}
+	return userModelNames
+}
 
+func ListModels(c *gin.Context, modelType int) {
+	groups, err := getModelListGroups(c)
+	if err != nil {
+		c.JSON(http.StatusOK, gin.H{"success": false, "message": "get user group failed"})
+		return
+	}
+	ownerGroups := groups.ownerGroups
+	userModelNames := listAccessibleModels(c, ownerGroups)
 	ownerByModel := map[string]string{}
 	if len(ownerGroups) > 0 {
-		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups)
+		ownerByModel = getPreferredModelOwners(userModelNames, ownerGroups, pricingV4Request(c))
 	}
 	userOpenAiModels := make([]dto.OpenAIModels, 0, len(userModelNames))
 	for _, modelName := range userModelNames {
@@ -268,12 +292,17 @@ func ListModels(c *gin.Context, modelType int) {
 				Type:        "model",
 			}
 		}
-		c.JSON(200, gin.H{
+		response := gin.H{
 			"data":     useranthropicModels,
-			"first_id": useranthropicModels[0].ID,
 			"has_more": false,
-			"last_id":  useranthropicModels[len(useranthropicModels)-1].ID,
-		})
+			"first_id": nil,
+			"last_id":  nil,
+		}
+		if len(useranthropicModels) > 0 {
+			response["first_id"] = useranthropicModels[0].ID
+			response["last_id"] = useranthropicModels[len(useranthropicModels)-1].ID
+		}
+		c.JSON(200, response)
 	case constant.ChannelTypeGemini:
 		userGeminiModels := make([]dto.GeminiModel, len(userOpenAiModels))
 		for i, model := range userOpenAiModels {
@@ -318,7 +347,15 @@ func EnabledListModels(c *gin.Context) {
 
 func RetrieveModel(c *gin.Context, modelType int) {
 	modelId := c.Param("model")
-	if aiModel, ok := openAIModelsMap[modelId]; ok {
+	aiModel, ok := openAIModelsMap[modelId]
+	if pricingV4Request(c) {
+		groups, err := getModelListGroups(c)
+		ok = err == nil && slices.Contains(listAccessibleModels(c, groups.ownerGroups), modelId)
+		if ok {
+			aiModel = buildOpenAIModel(modelId, getPreferredModelOwners([]string{modelId}, groups.ownerGroups, true))
+		}
+	}
+	if ok {
 		switch modelType {
 		case constant.ChannelTypeAnthropic:
 			c.JSON(200, dto.AnthropicModel{

@@ -11,6 +11,15 @@ import (
 func cacheSetToken(token Token) error {
 	key := common.GenerateHMAC(token.Key)
 	token.Clean()
+	// Redis hashes decode empty pointer values as nil. A comma parses as
+	// zero candidates and can never match an individual group name.
+	emptyGroupList := ","
+	if token.LegacyGroupCandidates != nil && *token.LegacyGroupCandidates == "" {
+		token.LegacyGroupCandidates = &emptyGroupList
+	}
+	if token.LegacyGroupPlaceholder != nil && *token.LegacyGroupPlaceholder == "" {
+		token.LegacyGroupPlaceholder = &emptyGroupList
+	}
 	err := common.RedisHSetObj(fmt.Sprintf("token:%s", key), &token, time.Duration(common.RedisKeyCacheSeconds())*time.Second)
 	if err != nil {
 		return err
@@ -61,5 +70,13 @@ func cacheGetTokenByKey(key string) (*Token, error) {
 		return nil, err
 	}
 	token.Key = key
+	if token.LegacyGroupCandidates != nil && *token.LegacyGroupCandidates == "," {
+		empty := ""
+		token.LegacyGroupCandidates = &empty
+	}
+	if token.LegacyGroupPlaceholder != nil && *token.LegacyGroupPlaceholder == "," {
+		empty := ""
+		token.LegacyGroupPlaceholder = &empty
+	}
 	return &token, nil
 }

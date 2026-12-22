@@ -50,6 +50,9 @@ const (
 	ErrorCodeDoRequestFailed    ErrorCode = "do_request_failed"
 	ErrorCodeGetChannelFailed   ErrorCode = "get_channel_failed"
 	ErrorCodeGenRelayInfoFailed ErrorCode = "gen_relay_info_failed"
+	// ErrorCodePricingGroupUnavailable：定价分组/授权表读取失败。
+	// 这是可重试的服务端故障，不能按兜底倍率继续计费。
+	ErrorCodePricingGroupUnavailable ErrorCode = "pricing_group_unavailable"
 
 	// channel error
 	ErrorCodeChannelNoAvailableKey        ErrorCode = "channel:no_available_key"

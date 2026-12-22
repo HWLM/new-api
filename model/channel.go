@@ -468,7 +468,11 @@ func BatchInsertChannels(channels []Channel) error {
 			}
 		}
 	}
-	return tx.Commit().Error
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	InvalidateV4RoutingCaches()
+	return nil
 }
 
 func BatchDeleteChannels(ids []int) (int64, error) {
@@ -496,6 +500,8 @@ func BatchDeleteChannels(ids []int) (int64, error) {
 	if err := tx.Commit().Error; err != nil {
 		return 0, err
 	}
+	// 批量导入/删除的渠道要立刻对 v4 路由可见，不能等缓存 TTL 过期。
+	InvalidateV4RoutingCaches()
 	return deletedCount, nil
 }
 
@@ -545,6 +551,9 @@ func (channel *Channel) Insert() error {
 		return err
 	}
 	err = channel.AddAbilities(nil)
+	if err == nil {
+		InvalidateV4RoutingCaches()
+	}
 	return err
 }
 
@@ -623,12 +632,10 @@ func (channel *Channel) UpdateBalance(balance float64) {
 }
 
 func (channel *Channel) Delete() error {
-	var err error
-	err = DB.Delete(channel).Error
-	if err != nil {
-		return err
+	if channel.Id <= 0 {
+		return gorm.ErrMissingWhereClause
 	}
-	err = channel.DeleteAbilities()
+	_, err := BatchDeleteChannels([]int{channel.Id})
 	return err
 }
 
@@ -803,6 +810,9 @@ func UpdateChannelStatus(channelId int, usingKey string, status int, reason stri
 		if err != nil {
 			common.SysLog(fmt.Sprintf("failed to update channel status: channel_id=%d, status=%d, error=%v", channel.Id, status, err))
 			return false
+		}
+		if !shouldUpdateAbilities {
+			InvalidateV4RoutingCaches()
 		}
 	}
 	return true
@@ -1114,7 +1124,13 @@ func BatchSetChannelTag(ids []int, tag *string) error {
 	}
 
 	// 提交事务
-	return tx.Commit().Error
+	if err := tx.Commit().Error; err != nil {
+		return err
+	}
+	// 走事务路径重建 abilities 时 UpdateAbilities 自己不会失效 v4 路由缓存，
+	// 这里在提交成功后补一次，避免改了分组 / 模型后本节点与其他节点长时间路由不到。
+	InvalidateV4RoutingCaches()
+	return nil
 }
 
 // CountAllChannels returns total channels in DB
