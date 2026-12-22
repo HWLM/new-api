@@ -17,6 +17,9 @@ type ClaudeResponseInfo struct {
 	Created      int64
 	Model        string
 	ResponseText strings.Builder
+	// ThinkingText accumulates only thinking deltas, so callers can estimate
+	// output_tokens_details.thinking_tokens without re-parsing the stream.
+	ThinkingText strings.Builder
 	Usage        *dto.Usage
 	Done         bool
 }
@@ -359,6 +362,7 @@ func FormatClaudeResponseInfo(claudeResponse *dto.ClaudeResponse, oaiResponse *d
 			}
 			if claudeResponse.Delta.Thinking != nil {
 				claudeInfo.ResponseText.WriteString(*claudeResponse.Delta.Thinking)
+				claudeInfo.ThinkingText.WriteString(*claudeResponse.Delta.Thinking)
 			}
 		}
 	} else if claudeResponse.Type == "message_delta" {

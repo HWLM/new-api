@@ -131,6 +131,21 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		return nil
 	}
 	if info.RelayFormat == types.RelayFormatClaude {
+		kiroCacheApplied := false
+		if kiroClaudeCacheEnrichmentActive(info) {
+			switch claudeResponse.Type {
+			case "message_start":
+				if claudeResponse.Message != nil && claudeResponse.Message.Usage != nil {
+					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Message.Usage, 0, false)
+				}
+			case "message_delta":
+				if claudeResponse.Usage != nil {
+					modelName := kiroClaudeUsageModelName(info, claudeResponse.Model, claudeInfo.Model)
+					thinkingTokens := service.CountKiroThinkingTokens(claudeInfo.ThinkingText.String(), modelName)
+					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage, thinkingTokens, true)
+				}
+			}
+		}
 		FormatClaudeResponseInfo(&claudeResponse, nil, claudeInfo)
 
 		if claudeResponse.Type == "message_start" {
@@ -147,6 +162,24 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		}
 		countClaudeStreamBillableTools(c, info, &claudeResponse)
 		data = SanitizeClaudeStreamEventData(c, info, data)
+		if kiroClaudeCacheEnrichmentActive(info) {
+			switch claudeResponse.Type {
+			case "message_start":
+				if claudeResponse.Message != nil && claudeResponse.Message.Usage != nil {
+					data = patchKiroClaudeUsageJSON(data, claudeResponse.Message.Usage, "message.usage", kiroClaudeUsagePatchOptions{
+						IncludeCache:   kiroCacheApplied,
+						IncludeService: true,
+					})
+				}
+			case "message_delta":
+				if claudeResponse.Usage != nil {
+					data = patchKiroClaudeUsageJSON(data, claudeResponse.Usage, "usage", kiroClaudeUsagePatchOptions{
+						IncludeCache:    kiroCacheApplied,
+						IncludeThinking: true,
+					})
+				}
+			}
+		}
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		if enforceStreamStepOpenAI(c, info, claudeInfo, &claudeResponse) {
@@ -244,6 +277,10 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 			return nil, apiErr
 		}
 		HandleStreamFinalResponse(c, info, claudeInfo)
+		if kiroClaudeCacheEnrichmentActive(info) &&
+			common.GetContextKeyString(c, constant.ContextKeyBillingExemptReason) == "" {
+			service.CommitKiroClaudeCache(c.Request.Context(), info)
+		}
 		return claudeInfo.Usage, nil
 	}
 	var err *types.NewAPIError
@@ -275,6 +312,10 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 	}
 
 	HandleStreamFinalResponse(c, info, claudeInfo)
+	if kiroClaudeCacheEnrichmentActive(info) &&
+		common.GetContextKeyString(c, constant.ContextKeyBillingExemptReason) == "" {
+		service.CommitKiroClaudeCache(c.Request.Context(), info)
+	}
 	return claudeInfo.Usage, nil
 }
 
@@ -306,6 +347,12 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	schemaRewritten, schemaErr := pureClaudeEnforceJSONSchemaNonStream(c, &claudeResponse)
 	if schemaErr != nil {
 		return schemaErr
+	}
+	kiroCacheApplied := false
+	if kiroClaudeCacheEnrichmentActive(info) && claudeResponse.Usage != nil {
+		modelName := kiroClaudeUsageModelName(info, claudeResponse.Model, "")
+		thinkingTokens := service.CountKiroThinkingTokens(claudeThinkingText(claudeResponse.Content), modelName)
+		kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage, thinkingTokens, true)
 	}
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
@@ -346,6 +393,13 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			responseData = data
 		}
 		responseData = SanitizeClaudeResponseBody(c, info, responseData)
+		if kiroClaudeCacheEnrichmentActive(info) && claudeResponse.Usage != nil {
+			responseData = []byte(patchKiroClaudeUsageJSON(string(responseData), claudeResponse.Usage, "usage", kiroClaudeUsagePatchOptions{
+				IncludeCache:    kiroCacheApplied,
+				IncludeService:  true,
+				IncludeThinking: true,
+			}))
+		}
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {
@@ -359,6 +413,10 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 
 	SanitizeClaudeResponseIDHeaders(c, httpResp, info)
+	if kiroClaudeCacheEnrichmentActive(info) &&
+		common.GetContextKeyString(c, constant.ContextKeyBillingExemptReason) == "" {
+		service.CommitKiroClaudeCache(c.Request.Context(), info)
+	}
 	service.IOCopyBytesGracefully(c, httpResp, responseData)
 	return nil
 }

@@ -1,0 +1,208 @@
+package claude
+
+import (
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"testing"
+
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
+	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
+
+	"github.com/gin-gonic/gin"
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+	"github.com/tidwall/gjson"
+)
+
+func kiroCacheTestRelayInfo() *relaycommon.RelayInfo {
+	return &relaycommon.RelayInfo{
+		OriginModelName: "claude-opus-5-5",
+		RelayFormat:     types.RelayFormatClaude,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:         73,
+			UpstreamModelName: "claude-opus-5-5",
+			ChannelSetting: dto.ChannelSettings{
+				PureClaude:           true,
+				PureClaudeKiroCompat: true,
+			},
+		},
+		KiroClaudeCache: &relaycommon.KiroClaudeCacheState{
+			TotalSimulatedInput:         1000,
+			SimulatedUncachedInput:      100,
+			SimulatedCacheCreationInput: 900,
+			SimulatedEphemeral5mInput:   900,
+		},
+	}
+}
+
+func TestPatchKiroClaudeUsageJSONPreservesUnknownFields(t *testing.T) {
+	data := `{"type":"message","id":"msg_1","usage":{"input_tokens":10,"output_tokens":20},"extra":"keep"}`
+	usage := &dto.ClaudeUsage{
+		InputTokens:              4,
+		CacheCreationInputTokens: 5,
+		CacheReadInputTokens:     3,
+		CacheCreation: &dto.ClaudeCacheCreationUsage{
+			Ephemeral5mInputTokens: 2,
+			Ephemeral1hInputTokens: 3,
+		},
+		OutputTokens:        20,
+		OutputTokensDetails: &dto.ClaudeOutputTokensDetails{ThinkingTokens: 6},
+		ServiceTier:         "standard",
+		InferenceGeo:        "global",
+		Speed:               "standard",
+	}
+
+	patched := patchKiroClaudeUsageJSON(data, usage, "usage", kiroClaudeUsagePatchOptions{
+		IncludeCache:    true,
+		IncludeService:  true,
+		IncludeThinking: true,
+	})
+
+	assert.Equal(t, "keep", gjson.Get(patched, "extra").String())
+	assert.EqualValues(t, 4, gjson.Get(patched, "usage.input_tokens").Int())
+	assert.EqualValues(t, 5, gjson.Get(patched, "usage.cache_creation_input_tokens").Int())
+	assert.EqualValues(t, 3, gjson.Get(patched, "usage.cache_read_input_tokens").Int())
+	assert.EqualValues(t, 2, gjson.Get(patched, "usage.cache_creation.ephemeral_5m_input_tokens").Int())
+	assert.EqualValues(t, 3, gjson.Get(patched, "usage.cache_creation.ephemeral_1h_input_tokens").Int())
+	assert.EqualValues(t, 6, gjson.Get(patched, "usage.output_tokens_details.thinking_tokens").Int())
+	assert.Equal(t, "standard", gjson.Get(patched, "usage.service_tier").String())
+	assert.Equal(t, "global", gjson.Get(patched, "usage.inference_geo").String())
+	assert.Equal(t, "standard", gjson.Get(patched, "usage.speed").String())
+	assert.EqualValues(t, 20, gjson.Get(patched, "usage.output_tokens").Int())
+}
+
+func TestHandleStreamResponseDataInjectsKiroCacheUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := kiroCacheTestRelayInfo()
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":1100,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":"","signature":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"step by step reasoning"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"answer"}}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":50}}`,
+	}
+	for _, event := range events {
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+	}
+
+	byType := make(map[string]string)
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if !strings.HasPrefix(line, "data: ") {
+			continue
+		}
+		data := strings.TrimPrefix(line, "data: ")
+		eventType := gjson.Get(data, "type").String()
+		byType[eventType] = data
+	}
+
+	start, ok := byType["message_start"]
+	require.True(t, ok)
+	assert.EqualValues(t, 110, gjson.Get(start, "message.usage.input_tokens").Int())
+	assert.EqualValues(t, 990, gjson.Get(start, "message.usage.cache_creation_input_tokens").Int())
+	assert.EqualValues(t, 0, gjson.Get(start, "message.usage.cache_read_input_tokens").Int())
+	assert.EqualValues(t, 990, gjson.Get(start, "message.usage.cache_creation.ephemeral_5m_input_tokens").Int())
+	assert.EqualValues(t, 0, gjson.Get(start, "message.usage.cache_creation.ephemeral_1h_input_tokens").Int())
+	assert.Equal(t, "standard", gjson.Get(start, "message.usage.service_tier").String())
+	assert.Equal(t, "global", gjson.Get(start, "message.usage.inference_geo").String())
+	assert.Equal(t, "standard", gjson.Get(start, "message.usage.speed").String())
+
+	delta, ok := byType["message_delta"]
+	require.True(t, ok)
+	assert.EqualValues(t, 50, gjson.Get(delta, "usage.output_tokens").Int())
+	assert.EqualValues(t, 110, gjson.Get(delta, "usage.input_tokens").Int())
+	assert.EqualValues(t, 990, gjson.Get(delta, "usage.cache_creation_input_tokens").Int())
+	thinkingTokens := gjson.Get(delta, "usage.output_tokens_details.thinking_tokens").Int()
+	assert.Greater(t, thinkingTokens, int64(0))
+	assert.LessOrEqual(t, thinkingTokens, int64(50))
+
+	assert.Equal(t, 110, claudeInfo.Usage.PromptTokens)
+	assert.Equal(t, 50, claudeInfo.Usage.CompletionTokens)
+	assert.Equal(t, 0, claudeInfo.Usage.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 990, claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens)
+	assert.Equal(t, 990, claudeInfo.Usage.ClaudeCacheCreation5mTokens)
+	assert.NotNil(t, claudeInfo.Usage.BillingUsage)
+}
+
+func TestHandleClaudeResponseDataInjectsKiroCacheUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := kiroCacheTestRelayInfo()
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+	body := `{"type":"message","id":"msg_1","model":"claude-opus-5-5","content":[{"type":"thinking","thinking":"some thinking","signature":"sig"},{"type":"text","text":"hello"}],"usage":{"input_tokens":1100,"output_tokens":50},"extra":"keep"}`
+
+	err := HandleClaudeResponseData(c, info, claudeInfo, nil, []byte(body))
+
+	require.Nil(t, err)
+	responseText := w.Body.String()
+	assert.Equal(t, "keep", gjson.Get(responseText, "extra").String())
+	assert.EqualValues(t, 110, gjson.Get(responseText, "usage.input_tokens").Int())
+	assert.EqualValues(t, 990, gjson.Get(responseText, "usage.cache_creation_input_tokens").Int())
+	assert.EqualValues(t, 0, gjson.Get(responseText, "usage.cache_read_input_tokens").Int())
+	assert.EqualValues(t, 990, gjson.Get(responseText, "usage.cache_creation.ephemeral_5m_input_tokens").Int())
+	assert.EqualValues(t, 50, gjson.Get(responseText, "usage.output_tokens").Int())
+	thinkingTokens := gjson.Get(responseText, "usage.output_tokens_details.thinking_tokens").Int()
+	assert.Greater(t, thinkingTokens, int64(0))
+	assert.LessOrEqual(t, thinkingTokens, int64(50))
+	assert.Equal(t, "standard", gjson.Get(responseText, "usage.service_tier").String())
+	assert.Equal(t, "global", gjson.Get(responseText, "usage.inference_geo").String())
+	assert.Equal(t, "standard", gjson.Get(responseText, "usage.speed").String())
+	assert.NotContains(t, responseText, "claude_cache_creation_5_m_tokens")
+	assert.NotContains(t, responseText, "claude_cache_creation_1_h_tokens")
+
+	assert.Equal(t, 110, claudeInfo.Usage.PromptTokens)
+	assert.Equal(t, 50, claudeInfo.Usage.CompletionTokens)
+	assert.Equal(t, 0, claudeInfo.Usage.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 990, claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens)
+	assert.Equal(t, 990, claudeInfo.Usage.ClaudeCacheCreation5mTokens)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage)
+	require.NotNil(t, claudeInfo.Usage.BillingUsage.ClaudeUsage)
+	assert.Equal(t, 110, claudeInfo.Usage.BillingUsage.ClaudeUsage.InputTokens)
+	assert.Equal(t, 990, claudeInfo.Usage.BillingUsage.ClaudeUsage.CacheCreationInputTokens)
+}
+
+func TestApplyKiroClaudeCacheToStreamReduction(t *testing.T) {
+	info := kiroCacheTestRelayInfo()
+	reduced := &pureClaudeStreamReduction{
+		model:        "claude-opus-5-5",
+		inputTokens:  1100,
+		outputTokens: 50,
+	}
+
+	applyKiroClaudeCacheToStreamReduction(info, reduced)
+
+	require.NotNil(t, reduced.enrichedUsage)
+	assert.Equal(t, 110, reduced.inputTokens)
+	assert.Equal(t, 990, reduced.cacheCreation)
+	assert.Equal(t, 990, reduced.cacheCreation5m)
+	assert.Equal(t, 0, reduced.cacheCreation1h)
+	assert.Equal(t, 0, reduced.cacheRead)
+	assert.Equal(t, "standard", reduced.enrichedUsage.ServiceTier)
+	assert.Equal(t, "global", reduced.enrichedUsage.InferenceGeo)
+	assert.Equal(t, "standard", reduced.enrichedUsage.Speed)
+	require.NotNil(t, reduced.enrichedUsage.OutputTokensDetails)
+	assert.Equal(t, 0, reduced.enrichedUsage.OutputTokensDetails.ThinkingTokens)
+}
+
+func TestClaudeThinkingText(t *testing.T) {
+	first := "first "
+	second := "second"
+	answer := "answer"
+	content := []dto.ClaudeMediaMessage{
+		{Type: "thinking", Thinking: &first},
+		{Type: "redacted_thinking"},
+		{Type: "thinking", Thinking: &second},
+		{Type: "text", Text: &answer},
+	}
+	assert.Equal(t, "first second", claudeThinkingText(content))
+}

@@ -214,6 +214,10 @@ type RelayInfo struct {
 
 	StreamStatus *StreamStatus
 
+	// KiroClaudeCache is the per-attempt simulated prompt-cache state for a
+	// Kiro-compatible pure-Claude channel. Nil when the switch is off.
+	KiroClaudeCache *KiroClaudeCacheState
+
 	// convOptions caches the converter settings snapshot (see ConvOptions).
 	convOptions *convmeta.Options
 

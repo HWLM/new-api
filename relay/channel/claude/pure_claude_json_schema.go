@@ -567,6 +567,9 @@ type pureClaudeStreamReduction struct {
 	cacheCreation5m int
 	cacheCreation1h int
 	thinking        []claudeEmitEvent
+	// enrichedUsage is set when the Kiro-compatible cache simulator filled the
+	// usage; replay uses it instead of the upstream's sparse numbers.
+	enrichedUsage *dto.ClaudeUsage
 }
 
 // claudeEmitEvent is one replayed SSE event: the parsed response (for its type) and
@@ -791,6 +794,7 @@ func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *r
 		}
 	}
 
+	applyKiroClaudeCacheToStreamReduction(info, reduced)
 	populateClaudeInfoForJSONSchemaStream(info, claudeInfo, reduced)
 
 	detectPureClaudeIdentityOverride(c, info, pureClaudeIdentityStructuredStreamText(reduced, compact), reduced.model)
@@ -838,7 +842,21 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 		Role:  "assistant",
 		Model: r.model,
 	}
-	if r.inputTokens > 0 || r.cacheRead > 0 || r.cacheCreation > 0 || r.cacheCreation5m > 0 || r.cacheCreation1h > 0 {
+	if r.enrichedUsage != nil {
+		usage := &dto.ClaudeUsage{
+			InputTokens:              r.enrichedUsage.InputTokens,
+			CacheReadInputTokens:     r.enrichedUsage.CacheReadInputTokens,
+			CacheCreationInputTokens: r.enrichedUsage.CacheCreationInputTokens,
+			ServiceTier:              r.enrichedUsage.ServiceTier,
+			InferenceGeo:             r.enrichedUsage.InferenceGeo,
+			Speed:                    r.enrichedUsage.Speed,
+		}
+		if r.enrichedUsage.CacheCreation != nil {
+			cacheCreation := *r.enrichedUsage.CacheCreation
+			usage.CacheCreation = &cacheCreation
+		}
+		msg.Usage = usage
+	} else if r.inputTokens > 0 || r.cacheRead > 0 || r.cacheCreation > 0 || r.cacheCreation5m > 0 || r.cacheCreation1h > 0 {
 		usage := &dto.ClaudeUsage{
 			InputTokens:              r.inputTokens,
 			CacheReadInputTokens:     r.cacheRead,
@@ -900,7 +918,20 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 		Type:  "message_delta",
 		Delta: &dto.ClaudeMediaMessage{StopReason: &stopReason},
 	}
-	if r.outputTokens > 0 {
+	if r.enrichedUsage != nil {
+		usage := &dto.ClaudeUsage{
+			OutputTokens:             r.outputTokens,
+			InputTokens:              r.enrichedUsage.InputTokens,
+			CacheCreationInputTokens: r.enrichedUsage.CacheCreationInputTokens,
+			CacheReadInputTokens:     r.enrichedUsage.CacheReadInputTokens,
+			OutputTokensDetails:      r.enrichedUsage.OutputTokensDetails,
+		}
+		if r.enrichedUsage.CacheCreation != nil {
+			cacheCreation := *r.enrichedUsage.CacheCreation
+			usage.CacheCreation = &cacheCreation
+		}
+		deltaResp.Usage = usage
+	} else if r.outputTokens > 0 {
 		deltaResp.Usage = &dto.ClaudeUsage{OutputTokens: r.outputTokens}
 	}
 	if err := emit(claudeEmitEvent{resp: deltaResp}); err != nil {

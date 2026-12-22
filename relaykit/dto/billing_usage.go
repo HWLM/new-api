@@ -172,6 +172,10 @@ func cloneClaudeUsage(usage *ClaudeUsage) *ClaudeUsage {
 		cacheCreation := *usage.CacheCreation
 		clone.CacheCreation = &cacheCreation
 	}
+	if usage.OutputTokensDetails != nil {
+		outputTokensDetails := *usage.OutputTokensDetails
+		clone.OutputTokensDetails = &outputTokensDetails
+	}
 	if usage.ServerToolUse != nil {
 		serverToolUse := *usage.ServerToolUse
 		clone.ServerToolUse = &serverToolUse

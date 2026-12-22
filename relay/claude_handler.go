@@ -26,6 +26,9 @@ import (
 func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 
 	info.InitChannelMeta(c)
+	// Each upstream attempt starts with a fresh simulated cache plan; a retry
+	// on another channel must not reuse the previous attempt's plan.
+	info.KiroClaudeCache = nil
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 
@@ -162,7 +165,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	}
 
 	var requestBody io.Reader
+	var cacheRequest *dto.ClaudeRequest
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
+		cacheRequest = request
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
@@ -185,6 +190,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+		if converted, ok := convertedRequest.(*dto.ClaudeRequest); ok {
+			cacheRequest = converted
+		}
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
@@ -214,6 +222,12 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		jsonData = nil
 		info.UpstreamRequestBodySize = size
 		requestBody = body
+	}
+
+	if info.RelayFormat == types.RelayFormatClaude &&
+		info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat &&
+		cacheRequest != nil {
+		service.PrepareKiroClaudeCache(c.Request.Context(), info, cacheRequest)
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")
