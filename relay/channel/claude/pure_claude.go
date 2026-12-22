@@ -4,11 +4,14 @@ import (
 	"bytes"
 	"context"
 	"encoding/base64"
+	"fmt"
+	"net/http"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 
 	"github.com/ledongthuc/pdf"
 	"github.com/pdfcpu/pdfcpu/pkg/api"
@@ -27,7 +30,57 @@ const (
 	// pureClaudeDocumentTextLimit bounds how much extracted PDF text may replace
 	// a document block, so one attachment cannot blow up the context window.
 	pureClaudeDocumentTextLimit = 200000
+	// pureClaudeOpus55ModelMarker identifies the Opus 5.5 family, which only
+	// accepts adaptive thinking upstream.
+	pureClaudeOpus55ModelMarker = "opus-5-5"
+	// pureClaudeAdaptiveThinkingRequiredFmt mirrors the upstream 400 message
+	// for a budget-based thinking request on Opus 5.5.
+	pureClaudeAdaptiveThinkingRequiredFmt = "%s requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort"
 )
+
+// pureClaudeRequestModelName returns the model the upstream request targets.
+func pureClaudeRequestModelName(request *dto.ClaudeRequest, info *relaycommon.RelayInfo) string {
+	if request != nil && request.Model != "" {
+		return request.Model
+	}
+	if info != nil {
+		if name := info.GetUpstreamModelName(); name != "" {
+			return name
+		}
+		return info.GetOriginModelName()
+	}
+	return ""
+}
+
+func pureClaudeIsOpus55Model(model string) bool {
+	return strings.Contains(strings.ToLower(model), pureClaudeOpus55ModelMarker)
+}
+
+// rejectPureClaudeOpus55EnabledThinking mirrors the upstream 400 for Opus 5.5:
+// budget-based thinking ("enabled") is rejected; adaptive or omitted is allowed.
+func rejectPureClaudeOpus55EnabledThinking(model string, request *dto.ClaudeRequest) *types.NewAPIError {
+	if request == nil || request.Thinking == nil || request.Thinking.Type != "enabled" || !pureClaudeIsOpus55Model(model) {
+		return nil
+	}
+	return types.WithClaudeError(types.ClaudeError{
+		Type:    "invalid_request_error",
+		Message: fmt.Sprintf(pureClaudeAdaptiveThinkingRequiredFmt, model),
+	}, http.StatusBadRequest,
+		types.ErrOptionWithSkipRetry(),
+		types.ErrOptionWithLocalError(),
+		types.ErrOptionWithRequestIdInBody(),
+	)
+}
+
+// applyPureClaudeDefaultThinking enables adaptive thinking for Opus 5.5 when
+// the caller did not specify thinking, so upstream returns a thinking block and
+// its signature. An explicit "disabled" stays off.
+func applyPureClaudeDefaultThinking(model string, request *dto.ClaudeRequest) {
+	if request == nil || request.Thinking != nil || !pureClaudeIsOpus55Model(model) {
+		return
+	}
+	request.Thinking = &dto.Thinking{Type: "adaptive"}
+}
 
 // pureClaudeKiroCompat reports whether the Kiro compatibility extras are enabled
 // for this channel: PureClaude handling on and its Kiro compatibility switch on.

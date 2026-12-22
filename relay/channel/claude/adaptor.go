@@ -29,13 +29,19 @@ func (a *Adaptor) ConvertGeminiRequest(*gin.Context, *relaycommon.RelayInfo, *dt
 
 func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) (any, error) {
 	if info != nil && info.ChannelSetting.PureClaude {
+		kiroCompat := info.ChannelSetting.PureClaudeKiroCompat
+		modelName := pureClaudeRequestModelName(request, info)
+		// Opus 5.5 rejects budget-based thinking upstream; mirror that 400
+		// instead of rewriting "enabled" into adaptive for this model.
+		if apiErr := rejectPureClaudeOpus55EnabledThinking(modelName, request); apiErr != nil {
+			return nil, apiErr
+		}
 		// Signature structure guard runs before the pure_claude transforms and the
 		// identity instruction; enforce mode stops the request here (never
 		// forwarded upstream).
 		if apiErr := checkPureClaudeSignatureGuard(c, info, request); apiErr != nil {
 			return nil, apiErr
 		}
-		kiroCompat := info.ChannelSetting.PureClaudeKiroCompat
 		// A caller asking for a tiny max_tokens on a channel that enforces it gets
 		// no extended thinking: Kiro would otherwise spend the upstream budget on
 		// thinking (and the pure transform would raise max_tokens to its floor).
@@ -48,6 +54,9 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 				request.Thinking = &dto.Thinking{Type: "disabled"}
 			}
 		}
+		// Opus 5.5 defaults to adaptive thinking unless the caller explicitly
+		// disabled it, so upstream returns a thinking block with a signature.
+		applyPureClaudeDefaultThinking(modelName, request)
 		ApplyPureClaudeTransforms(request, kiroCompat)
 		applyPureClaudeJSONSchema(c, request, kiroCompat)
 		if kiroCompat {
