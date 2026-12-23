@@ -803,6 +803,7 @@ func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *r
 	}
 
 	applyKiroClaudeCacheToStreamReduction(info, reduced)
+	applyClaudeDBSignatureToStreamReduction(c, info, reduced)
 	populateClaudeInfoForJSONSchemaStream(info, claudeInfo, reduced)
 
 	detectPureClaudeIdentityOverride(c, info, pureClaudeIdentityStructuredStreamText(reduced, compact), reduced.model)
@@ -899,7 +900,7 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 	}
 
 	// merged JSON text block
-	index := 0
+	index := nextClaudeStreamBlockIndex(r.thinking)
 	emptyText := ""
 	text := compactJSON
 	if err := emit(claudeEmitEvent{resp: dto.ClaudeResponse{

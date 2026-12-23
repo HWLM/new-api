@@ -1054,6 +1054,8 @@
     "Claude CLI Header Passthrough": "Проброс заголовков Claude CLI",
     "Claude Messages": "Сообщения Claude",
     "Claude response identifier masking": "Маскирование идентификаторов ответа Claude",
+    "Use database signature": "Использовать подпись из базы данных",
+    "When the caller explicitly passes thinking, replace or inject thinking block signatures from the claude_signatures table and backfill thinking_tokens (both streaming and non-streaming); works independently of Pure Claude handling": "Применяется только когда в запросе явно передан thinking: заменяет или добавляет подпись блока размышления из таблицы claude_signatures и заполняет thinking_tokens в usage (стриминг и обычный режим); работает независимо от обработки Pure Claude",
     "Save Claude signature": "Сохранять подпись Claude",
     "Asynchronously persist thinking block signatures returned by Claude-series models on this channel (both streaming and non-streaming); works independently of Pure Claude handling": "Асинхронно сохраняет подписи блоков размышления, возвращаемые моделями серии Claude на этом канале (стриминг и обычный режим); работает независимо от обработки Pure Claude",
     "Clean": "Без конфликта",

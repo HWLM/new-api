@@ -303,6 +303,7 @@ const SENSITIVE_FORM_FIELDS = [
   'claude_id_sanitization',
   'identity_override',
   'signature_guard',
+  'use_db_claude_signature',
   'save_claude_signature',
   'enforce_max_tokens',
   'enforce_max_tokens_threshold',
@@ -364,6 +365,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.claude_id_sanitization ||
     values.identity_override ||
     (values.signature_guard && values.signature_guard !== 'off') ||
+    values.use_db_claude_signature ||
     values.save_claude_signature ||
     values.enforce_max_tokens ||
     values.system_prompt_override ||
@@ -792,6 +794,7 @@ export function ChannelMutateDrawer({
   const currentClaudeIDSanitization = form.watch('claude_id_sanitization')
   const currentIdentityOverride = form.watch('identity_override')
   const currentSignatureGuard = form.watch('signature_guard')
+  const currentUseDBClaudeSignature = form.watch('use_db_claude_signature')
   const currentSaveClaudeSignature = form.watch('save_claude_signature')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentTestRouteEnabled = form.watch('test_route_enabled')
@@ -1085,6 +1088,7 @@ export function ChannelMutateDrawer({
     currentClaudeIDSanitization ||
     currentIdentityOverride ||
     (currentSignatureGuard && currentSignatureGuard !== 'off') ||
+    currentUseDBClaudeSignature ||
     currentSaveClaudeSignature ||
     currentDisableTaskPollingSleep ||
     currentProxy?.trim() ||
@@ -4196,6 +4200,31 @@ export function ChannelMutateDrawer({
                                 )}
                               />
                             </div>
+
+                            <FormField
+                              control={form.control}
+                              name='use_db_claude_signature'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t('Use database signature')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'When the caller explicitly passes thinking, replace or inject thinking block signatures from the claude_signatures table and backfill thinking_tokens (both streaming and non-streaming); works independently of Pure Claude handling'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
 
                             <FormField
                               control={form.control}

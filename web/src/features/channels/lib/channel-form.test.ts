@@ -222,6 +222,32 @@ describe('Claude response identifier masking', () => {
   })
 })
 
+describe('Use database Claude signature', () => {
+  it('stores and restores the switch independently of pure_claude', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: false,
+      use_db_claude_signature: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.use_db_claude_signature).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.use_db_claude_signature).toBe(true)
+  })
+
+  it('defaults to off for channels without the field', () => {
+    const defaults = transformChannelToFormDefaults({
+      setting: JSON.stringify({}),
+      channel_info: {},
+    } as Channel)
+    expect(defaults.use_db_claude_signature).toBe(false)
+  })
+})
+
 describe('Save Claude signature', () => {
   it('stores and restores the switch independently of pure_claude', () => {
     const payload = transformFormDataToCreatePayload({

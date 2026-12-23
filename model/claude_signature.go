@@ -7,9 +7,15 @@ import (
 	"errors"
 	"strings"
 	"time"
+	"unicode/utf8"
 
+	"gorm.io/gorm"
 	"gorm.io/gorm/clause"
 )
+
+// MaxClaudeSignatureLength is the maximum character (rune) length accepted for
+// persisting Claude thinking signatures; longer signatures are ignored.
+const MaxClaudeSignatureLength = 4000
 
 // ClaudeSignature stores thinking block signatures returned by Claude models
 // for channels with save_claude_signature enabled.
@@ -34,9 +40,10 @@ func ComputeClaudeSignatureHash(signature string) string {
 }
 
 // NewClaudeSignature constructs a ClaudeSignature row with computed hash and timestamp.
+// Returns nil when signature is empty or exceeds MaxClaudeSignatureLength characters.
 func NewClaudeSignature(channelID int, modelName, signature string) *ClaudeSignature {
 	trimmed := strings.TrimSpace(signature)
-	if trimmed == "" {
+	if trimmed == "" || utf8.RuneCountInString(trimmed) > MaxClaudeSignatureLength {
 		return nil
 	}
 	model := strings.TrimSpace(modelName)
@@ -68,7 +75,7 @@ func BatchInsertClaudeSignatures(ctx context.Context, rows []*ClaudeSignature) e
 			continue
 		}
 		sig := strings.TrimSpace(r.Signature)
-		if sig == "" {
+		if sig == "" || utf8.RuneCountInString(sig) > MaxClaudeSignatureLength {
 			continue
 		}
 		r.Signature = sig
@@ -93,4 +100,53 @@ func BatchInsertClaudeSignatures(ctx context.Context, rows []*ClaudeSignature) e
 			DoNothing: true,
 		}).
 		CreateInBatches(dedup, 100).Error
+}
+
+// GetRandomClaudeSignature selects a random signature from claude_signatures.
+// It prefers a row matching modelName; if none is found for that model, it falls
+// back to a random row from any model. Returns ("", nil) when the table is empty.
+func GetRandomClaudeSignature(ctx context.Context, modelName string) (string, error) {
+	if DB == nil {
+		return "", errors.New("database not initialized")
+	}
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	randomExpr := "RANDOM()"
+	if DB.Dialector != nil && strings.EqualFold(DB.Dialector.Name(), "mysql") {
+		randomExpr = "RAND()"
+	}
+
+	model := strings.TrimSpace(modelName)
+	if model != "" {
+		var row ClaudeSignature
+		err := DB.WithContext(ctx).
+			Select("signature").
+			Where("model_name = ? AND signature <> ''", model).
+			Order(randomExpr).
+			Limit(1).
+			Take(&row).Error
+		if err == nil {
+			if sig := strings.TrimSpace(row.Signature); sig != "" {
+				return sig, nil
+			}
+		} else if !errors.Is(err, gorm.ErrRecordNotFound) {
+			return "", err
+		}
+	}
+
+	var fallback ClaudeSignature
+	err := DB.WithContext(ctx).
+		Select("signature").
+		Where("signature <> ''").
+		Order(randomExpr).
+		Limit(1).
+		Take(&fallback).Error
+	if err == nil {
+		return strings.TrimSpace(fallback.Signature), nil
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return "", nil
+	}
+	return "", err
 }

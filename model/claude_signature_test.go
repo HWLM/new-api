@@ -60,3 +60,59 @@ func TestBatchInsertClaudeSignaturesDeduplicatesAndIgnoresConflicts(t *testing.T
 	assert.Equal(t, sig2, rows[1].Signature)
 	assert.Equal(t, sig3, rows[2].Signature)
 }
+
+func TestClaudeSignatureMaxLengthFilter(t *testing.T) {
+	setupClaudeSignatureTestDB(t)
+	ctx := context.Background()
+
+	exactMax := strings.Repeat("a", MaxClaudeSignatureLength)
+	overMax := strings.Repeat("b", MaxClaudeSignatureLength+1)
+
+	rowOK := NewClaudeSignature(75, "claude-opus-5-5", exactMax)
+	require.NotNil(t, rowOK)
+	assert.Equal(t, exactMax, rowOK.Signature)
+
+	rowTooLong := NewClaudeSignature(75, "claude-opus-5-5", overMax)
+	assert.Nil(t, rowTooLong)
+
+	// Even if a caller constructs ClaudeSignature directly, BatchInsertClaudeSignatures filters > 4000 chars.
+	err := BatchInsertClaudeSignatures(ctx, []*ClaudeSignature{
+		rowOK,
+		{ChannelId: 75, ModelName: "claude-opus-5-5", Signature: overMax},
+	})
+	require.NoError(t, err)
+
+	var rows []ClaudeSignature
+	require.NoError(t, DB.Find(&rows).Error)
+	require.Len(t, rows, 1)
+	assert.Equal(t, exactMax, rows[0].Signature)
+}
+
+func TestGetRandomClaudeSignatureSameModelAndFallback(t *testing.T) {
+	setupClaudeSignatureTestDB(t)
+	ctx := context.Background()
+
+	// Empty table -> ("", nil)
+	sig, err := GetRandomClaudeSignature(ctx, "claude-opus-5-5")
+	require.NoError(t, err)
+	assert.Equal(t, "", sig)
+
+	err = BatchInsertClaudeSignatures(ctx, []*ClaudeSignature{
+		NewClaudeSignature(75, "claude-opus-5-5", "sig_opus_1"),
+		NewClaudeSignature(75, "claude-opus-5-5", "sig_opus_2"),
+		NewClaudeSignature(75, "claude-sonnet-4-6", "sig_sonnet_1"),
+	})
+	require.NoError(t, err)
+
+	// Same-model lookup returns one of the model's signatures.
+	for i := 0; i < 10; i++ {
+		got, err := GetRandomClaudeSignature(ctx, "claude-opus-5-5")
+		require.NoError(t, err)
+		assert.Contains(t, []string{"sig_opus_1", "sig_opus_2"}, got)
+	}
+
+	// Missing model falls back to any available signature in claude_signatures.
+	gotFallback, err := GetRandomClaudeSignature(ctx, "claude-nonexistent-9")
+	require.NoError(t, err)
+	assert.Contains(t, []string{"sig_opus_1", "sig_opus_2", "sig_sonnet_1"}, gotFallback)
+}

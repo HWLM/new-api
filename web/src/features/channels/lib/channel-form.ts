@@ -293,6 +293,7 @@ export const channelFormSchema = z
     claude_id_sanitization: z.boolean().optional(),
     identity_override: z.boolean().optional(),
     signature_guard: z.enum(['off', 'observe', 'enforce']).optional(),
+    use_db_claude_signature: z.boolean().optional(),
     save_claude_signature: z.boolean().optional(),
     enforce_max_tokens: z.boolean().optional(),
     enforce_max_tokens_threshold: z.number().optional(),
@@ -557,6 +558,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_id_sanitization: false,
   identity_override: false,
   signature_guard: 'off',
+  use_db_claude_signature: false,
   save_claude_signature: false,
   enforce_max_tokens: ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
   enforce_max_tokens_threshold: ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
@@ -626,6 +628,7 @@ export function transformChannelToFormDefaults(
     claude_id_sanitization: false,
     identity_override: false,
     signature_guard: 'off' as 'off' | 'observe' | 'enforce',
+    use_db_claude_signature: false,
     save_claude_signature: false,
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
       ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
@@ -661,6 +664,7 @@ export function transformChannelToFormDefaults(
           parsed.signature_guard === 'enforce'
             ? (parsed.signature_guard as 'observe' | 'enforce')
             : 'off',
+        use_db_claude_signature: parsed.use_db_claude_signature === true,
         save_claude_signature: parsed.save_claude_signature === true,
         [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
           parsed[ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled] === true,
@@ -903,6 +907,7 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     claude_id_sanitization: formData.claude_id_sanitization === true,
     identity_override: formData.identity_override === true,
     signature_guard: formData.signature_guard || 'off',
+    use_db_claude_signature: formData.use_db_claude_signature === true,
     save_claude_signature: formData.save_claude_signature === true,
     // 表单里显示的值原样写入，不因取默认值而省略，
     // 保证界面所见与后端读到的阈值一致。

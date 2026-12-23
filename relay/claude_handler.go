@@ -31,6 +31,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 	// on another channel must not reuse the previous attempt's plan.
 	info.KiroClaudeCache = nil
 	info.KiroClaudeIdentity = nil
+	claudechannel.ResetClaudeDBSignatureState(c)
 
 	claudeReq, ok := info.Request.(*dto.ClaudeRequest)
 
@@ -59,6 +60,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewError(fmt.Errorf("invalid api type: %d", info.ApiType), types.ErrorCodeInvalidApiType, types.ErrOptionWithSkipRetry())
 	}
 	adaptor.Init(info)
+	// Arm DB signature rewriting strictly based on the caller's original
+	// request (before suffix/pure_claude transforms may synthesize thinking).
+	claudechannel.PrepareClaudeDBSignature(c, info, claudeReq)
 
 	if request.MaxTokens == nil || *request.MaxTokens == 0 {
 		defaultMaxTokens := uint(model_setting.GetClaudeSettings().GetDefaultMaxTokens(request.Model))

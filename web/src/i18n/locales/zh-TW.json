@@ -1054,6 +1054,8 @@
     "Claude CLI Header Passthrough": "Claude CLI 請求頭透傳",
     "Claude Messages": "Claude 訊息",
     "Claude response identifier masking": "Claude 回應標識脫敏",
+    "Use database signature": "使用資料庫簽名",
+    "When the caller explicitly passes thinking, replace or inject thinking block signatures from the claude_signatures table and backfill thinking_tokens (both streaming and non-streaming); works independently of Pure Claude handling": "僅在請求顯式傳遞 thinking 參數時生效：優先複用上游 thinking 內容並將 signature 替換為資料庫簽名，上游未回傳 thinking 區塊時補充空 thinking 與資料庫簽名，並補全 usage 中的 thinking_tokens（同時支援串流與非串流），獨立生效，不依賴「純血 Claude 處理」",
     "Save Claude signature": "儲存 Claude 簽名",
     "Asynchronously persist thinking block signatures returned by Claude-series models on this channel (both streaming and non-streaming); works independently of Pure Claude handling": "非同步儲存該渠道 Claude 系列模型回傳中的思考簽名（同時支援串流與非串流），獨立生效，不依賴「純血 Claude 處理」",
     "Clean": "無衝突",

@@ -43,6 +43,7 @@ const ADVANCED_SETTINGS_FIELDS = new Set<FieldPath<ChannelFormValues>>([
   'claude_id_sanitization',
   'identity_override',
   'signature_guard',
+  'use_db_claude_signature',
   'save_claude_signature',
   'enforce_max_tokens',
   'enforce_max_tokens_threshold',

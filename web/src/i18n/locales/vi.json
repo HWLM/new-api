@@ -1054,6 +1054,8 @@
     "Claude CLI Header Passthrough": "Chuyển tiếp header Claude CLI",
     "Claude Messages": "Claude Messages",
     "Claude response identifier masking": "Che khuất định danh phản hồi Claude",
+    "Use database signature": "Sử dụng chữ ký từ cơ sở dữ liệu",
+    "When the caller explicitly passes thinking, replace or inject thinking block signatures from the claude_signatures table and backfill thinking_tokens (both streaming and non-streaming); works independently of Pure Claude handling": "Chỉ có hiệu lực khi yêu cầu truyền tường minh tham số thinking: thay thế hoặc bổ sung chữ ký khối suy nghĩ từ bảng claude_signatures và điền thinking_tokens trong usage (hỗ trợ cả stream và không stream); hoạt động độc lập với xử lý Pure Claude",
     "Save Claude signature": "Lưu chữ ký Claude",
     "Asynchronously persist thinking block signatures returned by Claude-series models on this channel (both streaming and non-streaming); works independently of Pure Claude handling": "Lưu bất đồng bộ chữ ký khối suy nghĩ do các mô hình dòng Claude trả về trên kênh này (hỗ trợ cả stream và không stream); hoạt động độc lập với xử lý Pure Claude",
     "Clean": "Không xung đột",

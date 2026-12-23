@@ -133,6 +133,13 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 		maybeMarkClaudeRefusal(c, *claudeResponse.Delta.StopReason, streamHasContent, claudeResponse.Usage)
 	}
+	if info.RelayFormat == types.RelayFormatClaude {
+		var skip bool
+		data, skip = applyClaudeDBSignatureStreamEvent(c, info, &claudeResponse, data)
+		if skip {
+			return nil
+		}
+	}
 	if info.RelayFormat == types.RelayFormatClaude && pureClaudeStopSequenceStreamStep(c, info, claudeInfo, &claudeResponse) {
 		// Local stop_sequences enforcement either consumed the text delta or
 		// emitted its terminal events (and marked the context so the stream
@@ -416,6 +423,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		if !schemaTriggered {
 			responseData = patchKiroClaudeIdentityResponseBody(info, &claudeResponse, responseData)
 		}
+		responseData = applyClaudeDBSignatureNonStream(c, info, &claudeResponse, responseData)
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {

@@ -53,6 +53,11 @@ type ChannelSettings struct {
 	// is on. Applies to Claude-format requests only; OpenAI-format requests are
 	// not checked.
 	SignatureGuard string `json:"signature_guard,omitempty"`
+	// UseDBClaudeSignature replaces or injects Claude thinking block signatures
+	// from claude_signatures when the caller explicitly passes thinking.
+	// Works independently of PureClaude for both streaming and non-streaming
+	// Claude-format responses. Off by default.
+	UseDBClaudeSignature bool `json:"use_db_claude_signature,omitempty"`
 	// SaveClaudeSignature asynchronously persists thinking block signatures
 	// returned by Claude-series models on this channel into claude_signatures.
 	// Works independently of PureClaude for both streaming and non-streaming
