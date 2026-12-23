@@ -190,8 +190,7 @@ func TestApplyKiroClaudeCacheToStreamReduction(t *testing.T) {
 	assert.Equal(t, "standard", reduced.enrichedUsage.ServiceTier)
 	assert.Equal(t, "global", reduced.enrichedUsage.InferenceGeo)
 	assert.Equal(t, "standard", reduced.enrichedUsage.Speed)
-	require.NotNil(t, reduced.enrichedUsage.OutputTokensDetails)
-	assert.Equal(t, 0, reduced.enrichedUsage.OutputTokensDetails.ThinkingTokens)
+	assert.Nil(t, reduced.enrichedUsage.OutputTokensDetails, "non-thinking stream reduction must omit output_tokens_details")
 }
 
 func TestClaudeThinkingText(t *testing.T) {

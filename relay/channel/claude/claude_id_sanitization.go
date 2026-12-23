@@ -2,10 +2,10 @@ package claude
 
 import (
 	"context"
-	"crypto/hmac"
 	"crypto/rand"
-	"crypto/sha256"
+	"encoding/binary"
 	"encoding/hex"
+	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -26,18 +26,22 @@ const (
 	claudeOrganizationIDHeader     = "Anthropic-Organization-Id"
 	claudeLocalRequestIDHeader     = "Request-Id"
 	claudeLocalRequestIDContextKey = "claude_local_request_id_generated"
+	claudeIDRequestStateContextKey = "claude_id_sanitization_request_state"
 )
 
+// claudeOrganizationIDNamespace is the fixed RFC 4122 namespace UUID used to
+// derive deterministic per-channel Anthropic-Organization-Id (UUIDv5) values.
+var claudeOrganizationIDNamespace = uuid.MustParse("7c9e6679-7425-40de-944b-e07fc1f90ae7")
+
 // Claude 响应标识脱敏：把上游返回的 Message ID、Tool Use ID、Request ID
-// 替换为 HMAC-SHA256 确定性别名（同一源 ID 稳定映射同一别名，保持 Claude
-// 官方格式/长度）。Tool Use ID 额外保存 7 天逆向映射，客户端下一轮请求带回
-// 别名时在转发上游前还原。
+// 替换为符合 Anthropic 官方规范的 RFC 9562 UUIDv7 + Bitcoin Base58 标识，
+// 并为 Anthropic-Organization-Id 提供渠道级稳定的 RFC 4122 UUIDv5（支持渠道配置覆盖）。
 //
-// 语义与 sub2api / hw_gateway 的 claude_id_sanitization 对齐：
-//   - Message ID: 固定 msg_01 + 22 位 base62
-//   - Tool Use ID: 普通工具固定 toolu_01 + 22 位，服务端工具固定 srvtoolu_01 + 22 位
-//   - Request ID: 固定 req_01 + 22 位
-//   - 后缀由 HMAC-SHA256(kind + 0x00 + 原始 ID) 确定性生成，输出长度固定
+// 编码规则：
+//   - Message ID: msg_01 + 22 位 Bitcoin Base58（UUIDv7，与同请求 Request-Id 时间前缀一致且略晚）
+//   - Tool Use ID: 普通工具 toolu_01 + 22 位，服务端工具 srvtoolu_01 + 22 位（UUIDv7，落库 7 天逆向映射）
+//   - Request ID: req_01 + 22 位 Bitcoin Base58（UUIDv7，时间单调递增）
+//   - Organization ID: 上游透传 > 渠道配置 claude_organization_id > 渠道级确定性 UUIDv5
 //
 // 所有路径 fail-open：密钥/数据库不可用时保留上游原 ID。
 // 仅在渠道同时开启 pure_claude 与 claude_id_sanitization 时生效。
@@ -47,7 +51,7 @@ const (
 	claudeIDPruneBatch     = 1000
 	claudeIDSecretRetryGap = 5 * time.Second
 	claudeIDDBOpTimeout    = 3 * time.Second
-	claudeIDAlphabet       = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+	claudeIDAlphabet       = common.ClaudeIDBase58Alphabet
 	claudeIDFixedSuffixLen = 22
 )
 
@@ -102,12 +106,54 @@ type claudeIDCacheEntry struct {
 	expiresAt  time.Time
 }
 
+type claudeIDToolKey struct {
+	original   string
+	serverHint bool
+}
+
+type claudeIDRequestState struct {
+	mu          sync.Mutex
+	reqTsMs     int64
+	reqID       string
+	msgAliases  map[string]string
+	reqAliases  map[string]string
+	toolAliases map[claudeIDToolKey]string
+}
+
+func getClaudeIDRequestState(c *gin.Context) *claudeIDRequestState {
+	if c == nil {
+		return nil
+	}
+	v, ok := c.Get(claudeIDRequestStateContextKey)
+	if !ok || v == nil {
+		return nil
+	}
+	state, _ := v.(*claudeIDRequestState)
+	return state
+}
+
+func getOrCreateClaudeIDRequestState(c *gin.Context) *claudeIDRequestState {
+	if c == nil {
+		return nil
+	}
+	if state := getClaudeIDRequestState(c); state != nil {
+		return state
+	}
+	state := &claudeIDRequestState{}
+	c.Set(claudeIDRequestStateContextKey, state)
+	return state
+}
+
 type claudeIDSanitizer struct {
 	store claudeIDAliasStore
 
 	secret            atomic.Pointer[[32]byte]
 	secretMu          sync.Mutex
 	lastSecretAttempt time.Time
+
+	v7Mu      sync.Mutex
+	lastV7Ms  int64
+	lastV7Seq uint16
 
 	cache sync.Map // alias -> claudeIDCacheEntry
 
@@ -214,44 +260,143 @@ func (s *claudeIDSanitizer) ensureSecret(ctx context.Context) *[32]byte {
 	return &key
 }
 
-// ── HMAC 别名生成 ────────────────────────────────────────────────────────────
+// ── RFC 9562 UUIDv7 + Base58 标识生成 ───────────────────────────────────────
 
-func claudeIDHMACDigest(secret *[32]byte, kind, original string) [32]byte {
-	mac := hmac.New(sha256.New, secret[:])
-	mac.Write([]byte(kind))
-	mac.Write([]byte{0})
-	mac.Write([]byte(original))
-	var out [32]byte
-	copy(out[:], mac.Sum(nil))
-	return out
-}
-
-func encodeClaudeIDBase62Suffix(digest [32]byte, length int) string {
-	var b strings.Builder
-	b.Grow(length)
-	for i := 0; i < length; i++ {
-		b.WriteByte(claudeIDAlphabet[int(digest[i%32])%len(claudeIDAlphabet)])
+func claudeCryptoRandBytes(buf []byte) {
+	if _, err := rand.Read(buf); err != nil {
+		u := uuid.New()
+		for i := range buf {
+			buf[i] = u[i%len(u)]
+		}
 	}
-	return b.String()
 }
 
-func aliasClaudeMessageID(secret *[32]byte, original string) string {
-	digest := claudeIDHMACDigest(secret, "msg", original)
-	return "msg_01" + encodeClaudeIDBase62Suffix(digest, claudeIDFixedSuffixLen)
+func claudeCryptoRandUint16() uint16 {
+	var b [2]byte
+	claudeCryptoRandBytes(b[:])
+	return binary.BigEndian.Uint16(b[:])
 }
 
-func aliasClaudeRequestID(secret *[32]byte, original string) string {
-	digest := claudeIDHMACDigest(secret, "req", original)
-	return "req_01" + encodeClaudeIDBase62Suffix(digest, claudeIDFixedSuffixLen)
-}
-
-func aliasClaudeToolID(secret *[32]byte, original string, serverHint bool) string {
-	prefix := "toolu_01"
-	if serverHint {
-		prefix = "srvtoolu_01"
+func (s *claudeIDSanitizer) nextV7IDWithMin(prefix string, minMs int64) (string, int64) {
+	nowMs := s.clock().UnixMilli()
+	if nowMs < minMs {
+		nowMs = minMs
 	}
-	digest := claudeIDHMACDigest(secret, "tool", original)
-	return prefix + encodeClaudeIDBase62Suffix(digest, claudeIDFixedSuffixLen)
+
+	s.v7Mu.Lock()
+	if nowMs > s.lastV7Ms {
+		s.lastV7Ms = nowMs
+		// Clear top bit of 12-bit rand_a so up to 2048 sequential calls in the
+		// same millisecond stay monotonic without advancing the millisecond.
+		s.lastV7Seq = claudeCryptoRandUint16() & 0x07ff
+	} else {
+		s.lastV7Seq++
+		if s.lastV7Seq > 0x0fff {
+			s.lastV7Ms++
+			s.lastV7Seq = claudeCryptoRandUint16() & 0x07ff
+		}
+	}
+	ms := s.lastV7Ms
+	seq := s.lastV7Seq
+	s.v7Mu.Unlock()
+
+	var randB [8]byte
+	claudeCryptoRandBytes(randB[:])
+	return common.FormatClaudeUUIDv7(prefix, ms, seq, randB), ms
+}
+
+func (s *claudeIDSanitizer) nextV7ID(prefix string) (string, int64) {
+	return s.nextV7IDWithMin(prefix, 0)
+}
+
+func (s *claudeIDSanitizer) newV7IDAtMs(prefix string, tsMs int64) string {
+	var raw [10]byte
+	claudeCryptoRandBytes(raw[:])
+	randA := binary.BigEndian.Uint16(raw[0:2]) & 0x0fff
+	var randB [8]byte
+	copy(randB[:], raw[2:10])
+	return common.FormatClaudeUUIDv7(prefix, tsMs, randA, randB)
+}
+
+func (s *claudeIDSanitizer) resolveMessageID(state *claudeIDRequestState, original string) string {
+	if state != nil {
+		state.mu.Lock()
+		if existing, ok := state.msgAliases[original]; ok {
+			state.mu.Unlock()
+			return existing
+		}
+		reqTsMs := state.reqTsMs
+		state.mu.Unlock()
+
+		var alias string
+		if reqTsMs > 0 {
+			nowMs := s.clock().UnixMilli()
+			var targetMs int64
+			if nowMs > reqTsMs && nowMs <= reqTsMs+50 {
+				targetMs = nowMs
+			} else {
+				// Anchor message creation 1..4ms after Request-Id so non-streaming
+				// responses match official req_ -> msg_ timestamp alignment.
+				targetMs = reqTsMs + 1 + int64(claudeCryptoRandUint16()%4)
+			}
+			alias = s.newV7IDAtMs("msg_01", targetMs)
+		} else {
+			alias, _ = s.nextV7ID("msg_01")
+		}
+
+		state.mu.Lock()
+		if state.msgAliases == nil {
+			state.msgAliases = make(map[string]string, 2)
+		}
+		if existing, ok := state.msgAliases[original]; ok {
+			state.mu.Unlock()
+			return existing
+		}
+		state.msgAliases[original] = alias
+		state.mu.Unlock()
+		return alias
+	}
+	alias, _ := s.nextV7ID("msg_01")
+	return alias
+}
+
+func (s *claudeIDSanitizer) resolveRequestID(state *claudeIDRequestState, original string) string {
+	if state != nil {
+		state.mu.Lock()
+		if existing, ok := state.reqAliases[original]; ok {
+			state.mu.Unlock()
+			return existing
+		}
+		var alias string
+		if state.reqID != "" && len(state.reqAliases) == 0 {
+			alias = state.reqID
+		} else if state.reqTsMs > 0 {
+			alias = s.newV7IDAtMs("req_01", state.reqTsMs)
+		} else {
+			var tsMs int64
+			alias, tsMs = s.nextV7ID("req_01")
+			state.reqTsMs = tsMs
+			if state.reqID == "" {
+				state.reqID = alias
+			}
+		}
+		if state.reqAliases == nil {
+			state.reqAliases = make(map[string]string, 2)
+		}
+		state.reqAliases[original] = alias
+		state.mu.Unlock()
+		return alias
+	}
+	alias, _ := s.nextV7ID("req_01")
+	return alias
+}
+
+func (s *claudeIDSanitizer) channelOrganizationID(ctx context.Context, channelID int) string {
+	ns := claudeOrganizationIDNamespace
+	if secret := s.ensureSecret(ctx); secret != nil {
+		ns = uuid.NewSHA1(claudeOrganizationIDNamespace, secret[:])
+	}
+	return uuid.NewSHA1(ns, []byte(fmt.Sprintf("channel:%d", channelID))).String()
 }
 
 // ── JSON 站点扫描 ────────────────────────────────────────────────────────────
@@ -371,7 +516,7 @@ type claudeIDSiteKey struct {
 	serverHint bool
 }
 
-func (s *claudeIDSanitizer) applyClaudeIDSites(ctx context.Context, root any, sites []claudeIDSite) int {
+func (s *claudeIDSanitizer) applyClaudeIDSites(ctx context.Context, state *claudeIDRequestState, root any, sites []claudeIDSite) int {
 	if s == nil || len(sites) == 0 {
 		return 0
 	}
@@ -388,13 +533,13 @@ func (s *claudeIDSanitizer) applyClaudeIDSites(ctx context.Context, root any, si
 		}
 		switch site.kind {
 		case claudeIDKindMessage:
-			alias := aliasClaudeMessageID(secret, site.original)
+			alias := s.resolveMessageID(state, site.original)
 			computed[key] = &alias
 		case claudeIDKindRequest:
-			alias := aliasClaudeRequestID(secret, site.original)
+			alias := s.resolveRequestID(state, site.original)
 			computed[key] = &alias
 		case claudeIDKindTool:
-			computed[key] = s.aliasToolAndPersist(ctx, secret, site.original, site.serverHint)
+			computed[key] = s.aliasToolAndPersist(ctx, state, site.original, site.serverHint)
 		}
 	}
 
@@ -412,8 +557,26 @@ func (s *claudeIDSanitizer) applyClaudeIDSites(ctx context.Context, root any, si
 	return changed
 }
 
-func (s *claudeIDSanitizer) aliasToolAndPersist(ctx context.Context, secret *[32]byte, upstreamID string, serverHint bool) *string {
-	alias := aliasClaudeToolID(secret, upstreamID, serverHint)
+func (s *claudeIDSanitizer) aliasToolAndPersist(ctx context.Context, state *claudeIDRequestState, upstreamID string, serverHint bool) *string {
+	toolKey := claudeIDToolKey{original: upstreamID, serverHint: serverHint}
+	var minMs int64
+	if state != nil {
+		state.mu.Lock()
+		if existing, ok := state.toolAliases[toolKey]; ok {
+			state.mu.Unlock()
+			return &existing
+		}
+		if state.reqTsMs > 0 {
+			minMs = state.reqTsMs + 2
+		}
+		state.mu.Unlock()
+	}
+
+	prefix := "toolu_01"
+	if serverHint {
+		prefix = "srvtoolu_01"
+	}
+	alias, _ := s.nextV7IDWithMin(prefix, minMs)
 	expiresAt := s.clock().Add(claudeIDAliasTTL)
 	if s.store == nil {
 		logger.LogWarn(ctx, "claude_id_sanitization.store_unavailable_keep_tool_id")
@@ -427,6 +590,14 @@ func (s *claudeIDSanitizer) aliasToolAndPersist(ctx context.Context, secret *[32
 		return nil
 	}
 	s.cache.Store(alias, claudeIDCacheEntry{upstreamID: upstreamID, expiresAt: expiresAt})
+	if state != nil {
+		state.mu.Lock()
+		if state.toolAliases == nil {
+			state.toolAliases = make(map[claudeIDToolKey]string, 4)
+		}
+		state.toolAliases[toolKey] = alias
+		state.mu.Unlock()
+	}
 	return &alias
 }
 
@@ -481,17 +652,17 @@ func appendClaudeMessageSite(value any, sites *[]claudeIDSite) {
 	}
 }
 
-func (s *claudeIDSanitizer) sanitizeBufferedValue(ctx context.Context, value any) int {
+func (s *claudeIDSanitizer) sanitizeBufferedValue(ctx context.Context, state *claudeIDRequestState, value any) int {
 	sites := make([]claudeIDSite, 0, 4)
 	appendClaudeMessageSite(value, &sites)
 	walkClaudeIDSites(value, nil, &sites)
 	if len(sites) == 0 {
 		return 0
 	}
-	return s.applyClaudeIDSites(ctx, value, sites)
+	return s.applyClaudeIDSites(ctx, state, value, sites)
 }
 
-func (s *claudeIDSanitizer) sanitizeSSEValue(ctx context.Context, value any) int {
+func (s *claudeIDSanitizer) sanitizeSSEValue(ctx context.Context, state *claudeIDRequestState, value any) int {
 	sites := make([]claudeIDSite, 0, 4)
 	if root, ok := value.(map[string]any); ok {
 		if typ, _ := root["type"].(string); typ == "message_start" {
@@ -510,12 +681,16 @@ func (s *claudeIDSanitizer) sanitizeSSEValue(ctx context.Context, value any) int
 	if len(sites) == 0 {
 		return 0
 	}
-	return s.applyClaudeIDSites(ctx, value, sites)
+	return s.applyClaudeIDSites(ctx, state, value, sites)
 }
 
 // SanitizeBufferedJSON masks identifiers in a complete JSON response body.
 // Unchanged or unparseable bodies are returned as-is.
 func (s *claudeIDSanitizer) SanitizeBufferedJSON(ctx context.Context, body []byte) []byte {
+	return s.sanitizeBufferedJSONWithState(ctx, nil, body)
+}
+
+func (s *claudeIDSanitizer) sanitizeBufferedJSONWithState(ctx context.Context, state *claudeIDRequestState, body []byte) []byte {
 	if s == nil || len(body) == 0 {
 		return body
 	}
@@ -523,7 +698,7 @@ func (s *claudeIDSanitizer) SanitizeBufferedJSON(ctx context.Context, body []byt
 	if !ok {
 		return body
 	}
-	if s.sanitizeBufferedValue(ctx, value) == 0 {
+	if s.sanitizeBufferedValue(ctx, state, value) == 0 {
 		return body
 	}
 	encoded, err := common.MarshalNoEscapeHTML(value)
@@ -536,6 +711,10 @@ func (s *claudeIDSanitizer) SanitizeBufferedJSON(ctx context.Context, body []byt
 // SanitizeStreamEventData masks identifiers in one SSE data payload (the JSON
 // after "data:"). The original string is returned when nothing changes.
 func (s *claudeIDSanitizer) SanitizeStreamEventData(ctx context.Context, data string) string {
+	return s.sanitizeStreamEventDataWithState(ctx, nil, data)
+}
+
+func (s *claudeIDSanitizer) sanitizeStreamEventDataWithState(ctx context.Context, state *claudeIDRequestState, data string) string {
 	if s == nil || data == "" {
 		return data
 	}
@@ -543,7 +722,7 @@ func (s *claudeIDSanitizer) SanitizeStreamEventData(ctx context.Context, data st
 	if !ok {
 		return data
 	}
-	if s.sanitizeSSEValue(ctx, value) == 0 {
+	if s.sanitizeSSEValue(ctx, state, value) == 0 {
 		return data
 	}
 	encoded, err := common.MarshalNoEscapeHTML(value)
@@ -556,6 +735,10 @@ func (s *claudeIDSanitizer) SanitizeStreamEventData(ctx context.Context, data st
 // SanitizeRequestIDHeader returns the alias for a request-id / x-request-id
 // response header value; it fails open when the secret is unavailable.
 func (s *claudeIDSanitizer) SanitizeRequestIDHeader(ctx context.Context, value string) string {
+	return s.sanitizeRequestIDHeaderWithState(ctx, nil, value)
+}
+
+func (s *claudeIDSanitizer) sanitizeRequestIDHeaderWithState(ctx context.Context, state *claudeIDRequestState, value string) string {
 	if s == nil || value == "" {
 		return value
 	}
@@ -563,7 +746,7 @@ func (s *claudeIDSanitizer) SanitizeRequestIDHeader(ctx context.Context, value s
 	if secret == nil {
 		return value
 	}
-	return aliasClaudeRequestID(secret, value)
+	return s.resolveRequestID(state, value)
 }
 
 // ── 请求还原 ─────────────────────────────────────────────────────────────────
@@ -666,7 +849,7 @@ func SanitizeClaudeResponseBody(c *gin.Context, info *relaycommon.RelayInfo, bod
 	if !ClaudeIDSanitizationEnabled(info) || info.RelayFormat != types.RelayFormatClaude {
 		return body
 	}
-	return currentClaudeIDSanitizer().SanitizeBufferedJSON(requestContext(c), body)
+	return currentClaudeIDSanitizer().sanitizeBufferedJSONWithState(requestContext(c), getOrCreateClaudeIDRequestState(c), body)
 }
 
 // SanitizeClaudeStreamEventData masks identifiers in one Claude-format SSE data
@@ -675,14 +858,14 @@ func SanitizeClaudeStreamEventData(c *gin.Context, info *relaycommon.RelayInfo, 
 	if !ClaudeIDSanitizationEnabled(info) || info.RelayFormat != types.RelayFormatClaude {
 		return data
 	}
-	return currentClaudeIDSanitizer().SanitizeStreamEventData(requestContext(c), data)
+	return currentClaudeIDSanitizer().sanitizeStreamEventDataWithState(requestContext(c), getOrCreateClaudeIDRequestState(c), data)
 }
 
-// EnsureClaudeRequestIDHeader generates an Anthropic-shaped Request-Id for a
-// claude_id_sanitization channel when no upstream or earlier value exists. It
-// runs after channel selection so channels without the switch keep their
-// previous headers. An upstream Request-Id still overrides this on the
-// non-streaming path and is HMAC-aliased when sanitization is on.
+// EnsureClaudeRequestIDHeader generates an Anthropic-shaped RFC 9562 UUIDv7
+// Request-Id for a claude_id_sanitization channel when no upstream or earlier
+// value exists. It runs after channel selection so channels without the switch
+// keep their previous headers, and records the timestamp on gin.Context so
+// downstream msg_01 identifiers share the same time-ordered prefix.
 func EnsureClaudeRequestIDHeader(c *gin.Context, info *relaycommon.RelayInfo) {
 	if c == nil || c.Writer == nil {
 		return
@@ -692,20 +875,39 @@ func EnsureClaudeRequestIDHeader(c *gin.Context, info *relaycommon.RelayInfo) {
 		if c.GetBool(claudeLocalRequestIDContextKey) {
 			c.Writer.Header().Del(claudeLocalRequestIDHeader)
 			c.Set(claudeLocalRequestIDContextKey, false)
+			c.Set(claudeIDRequestStateContextKey, nil)
 		}
 		return
 	}
 	if headerNonEmpty(c.Writer.Header(), claudeLocalRequestIDHeader) {
 		return
 	}
-	c.Writer.Header().Set(claudeLocalRequestIDHeader, common.NewClaudeRequestId())
+	reqID, tsMs := currentClaudeIDSanitizer().nextV7ID("req_01")
+	c.Writer.Header().Set(claudeLocalRequestIDHeader, reqID)
 	c.Set(claudeLocalRequestIDContextKey, true)
+	c.Set(claudeIDRequestStateContextKey, &claudeIDRequestState{
+		reqTsMs: tsMs,
+		reqID:   reqID,
+	})
 }
 
-// EnsureClaudeOrganizationIDHeader fills Anthropic-Organization-Id with a
-// standard lowercase UUID v4 when the response lacks it, under the same
-// pure_claude + claude_id_sanitization switch as the other Claude identifier
-// handling. An upstream value, when present, is kept as-is.
+// EffectiveClaudeErrorRequestID returns the Request-Id generated under
+// claude_id_sanitization when present on the response header, falling back to
+// fallbackID so non-sanitized channels keep their existing error body behavior.
+func EffectiveClaudeErrorRequestID(c *gin.Context, fallbackID string) string {
+	if c != nil && c.GetBool(claudeLocalRequestIDContextKey) && c.Writer != nil {
+		if id := headerValue(c.Writer.Header(), claudeLocalRequestIDHeader); id != "" {
+			return id
+		}
+	}
+	return fallbackID
+}
+
+// EnsureClaudeOrganizationIDHeader fills Anthropic-Organization-Id under the
+// same pure_claude + claude_id_sanitization switch:
+//  1. existing header or upstream response header is kept as-is;
+//  2. optional valid UUID in ChannelSetting.ClaudeOrganizationID is used;
+//  3. otherwise a stable deterministic channel-scoped RFC 4122 UUIDv5 is derived.
 func EnsureClaudeOrganizationIDHeader(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) {
 	if !ClaudeIDSanitizationEnabled(info) || info.RelayFormat != types.RelayFormatClaude {
 		return
@@ -722,7 +924,14 @@ func EnsureClaudeOrganizationIDHeader(c *gin.Context, resp *http.Response, info 
 			return
 		}
 	}
-	c.Writer.Header().Set(claudeOrganizationIDHeader, uuid.NewString())
+	if configured := strings.TrimSpace(info.ChannelSetting.ClaudeOrganizationID); configured != "" {
+		if parsed, err := uuid.Parse(configured); err == nil {
+			c.Writer.Header().Set(claudeOrganizationIDHeader, parsed.String())
+			return
+		}
+	}
+	orgID := currentClaudeIDSanitizer().channelOrganizationID(requestContext(c), info.GetChannelID())
+	c.Writer.Header().Set(claudeOrganizationIDHeader, orgID)
 }
 
 func headerNonEmpty(header http.Header, name string) bool {
@@ -751,13 +960,14 @@ func SanitizeClaudeResponseIDHeaders(c *gin.Context, resp *http.Response, info *
 	}
 	sanitizer := currentClaudeIDSanitizer()
 	ctx := requestContext(c)
+	state := getOrCreateClaudeIDRequestState(c)
 	for key, values := range resp.Header {
 		if !strings.EqualFold(key, "request-id") && !strings.EqualFold(key, "x-request-id") {
 			continue
 		}
 		masked := make([]string, len(values))
 		for i, value := range values {
-			masked[i] = sanitizer.SanitizeRequestIDHeader(ctx, value)
+			masked[i] = sanitizer.sanitizeRequestIDHeaderWithState(ctx, state, value)
 		}
 		resp.Header[key] = masked
 	}

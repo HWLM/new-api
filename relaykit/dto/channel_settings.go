@@ -28,11 +28,18 @@ type ChannelSettings struct {
 	// also on. Off by default.
 	PureClaudeKiroCompat bool `json:"pure_claude_kiro_compat,omitempty"`
 	// ClaudeIDSanitization masks the Message ID, Tool Use ID and Request ID in
-	// Claude /v1/messages responses with stable HMAC aliases that keep the
-	// official Claude format and length; tool use IDs are restored automatically
-	// before the next request is sent upstream. Only effective when PureClaude is
-	// also on. Off by default.
+	// Claude /v1/messages responses with time-ordered RFC 9562 UUIDv7 Base58
+	// aliases that match official Claude format and length; tool use IDs are
+	// restored automatically before the next request is sent upstream, and
+	// Anthropic-Organization-Id is filled with a stable channel-scoped UUIDv5.
+	// Only effective when PureClaude is also on. Off by default.
 	ClaudeIDSanitization bool `json:"claude_id_sanitization,omitempty"`
+	// ClaudeOrganizationID optionally pins the Anthropic-Organization-Id
+	// response header for this channel when the upstream does not supply one.
+	// Must be a valid UUID string; when empty or invalid, a deterministic
+	// channel-scoped UUIDv5 is derived instead. Only effective when PureClaude
+	// and ClaudeIDSanitization are both on.
+	ClaudeOrganizationID string `json:"claude_organization_id,omitempty"`
 	// IdentityOverride appends an instruction telling the model to answer
 	// identity questions as Claude made by Anthropic, hiding the upstream
 	// proxy's own product identity. Only effective when PureClaude is also on.

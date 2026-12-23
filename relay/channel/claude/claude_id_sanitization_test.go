@@ -2,7 +2,9 @@ package claude
 
 import (
 	"context"
+	"encoding/binary"
 	"io"
+	"math/big"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -105,14 +107,36 @@ func newTestClaudeIDSanitizer(store claudeIDAliasStore, clock *time.Time) *claud
 	return s
 }
 
-func assertClaudeIDAliasShape(t *testing.T, alias, prefix string) {
+func decodeClaudeBase58UUID(t *testing.T, alias, prefix string) ([16]byte, int64) {
 	t.Helper()
 	require.True(t, strings.HasPrefix(alias, prefix), "alias %q must start with %q", alias, prefix)
 	suffix := strings.TrimPrefix(alias, prefix)
 	require.Len(t, suffix, claudeIDFixedSuffixLen, "alias suffix length")
+
+	n := new(big.Int)
+	base := big.NewInt(58)
 	for i := 0; i < len(suffix); i++ {
-		require.Contains(t, claudeIDAlphabet, string(suffix[i]), "suffix must be base62")
+		idx := strings.IndexByte(claudeIDAlphabet, suffix[i])
+		require.NotEqual(t, -1, idx, "char %q in %q must be Bitcoin Base58 (no 0/O/I/l)", suffix[i], alias)
+		n.Mul(n, base)
+		n.Add(n, big.NewInt(int64(idx)))
 	}
+	raw := n.Bytes()
+	require.LessOrEqual(t, len(raw), 16, "decoded UUID must fit in 16 bytes")
+	var b [16]byte
+	copy(b[16-len(raw):], raw)
+
+	// RFC 9562 UUIDv7 version (0111) and variant (10xx) checks.
+	require.Equal(t, byte(0x70), b[6]&0xf0, "alias %q must encode UUID version 7", alias)
+	require.Equal(t, byte(0x80), b[8]&0xc0, "alias %q must encode RFC 9562 variant 10xx", alias)
+
+	tsMs := int64(binary.BigEndian.Uint64([]byte{0, 0, b[0], b[1], b[2], b[3], b[4], b[5]}))
+	return b, tsMs
+}
+
+func assertClaudeIDAliasShape(t *testing.T, alias, prefix string) {
+	t.Helper()
+	decodeClaudeBase58UUID(t, alias, prefix)
 }
 
 func decodeClaudeIDTestJSON(t *testing.T, data string) map[string]any {
@@ -151,12 +175,19 @@ func TestClaudeIDSanitizationMasksResponseIdentifiers(t *testing.T) {
 	assert.NotContains(t, masked, "UpstreamTool")
 	assert.NotContains(t, masked, "req_upstream-1")
 
-	// A second sanitizer instance with the same secret must produce the same aliases.
-	second := newTestClaudeIDSanitizer(store, &clock)
-	assert.Equal(t, masked, string(second.SanitizeBufferedJSON(ctx, body)))
+	_, msgTs1 := decodeClaudeBase58UUID(t, value["id"].(string), "msg_01")
+	assert.Equal(t, clock.UnixMilli(), msgTs1)
+
+	// A later request must produce strictly time-ordered UUIDv7 identifiers.
+	clock = clock.Add(5 * time.Second)
+	masked2 := string(sanitizer.SanitizeBufferedJSON(ctx, body))
+	value2 := decodeClaudeIDTestJSON(t, masked2)
+	_, msgTs2 := decodeClaudeBase58UUID(t, value2["id"].(string), "msg_01")
+	assert.Greater(t, msgTs2, msgTs1)
+	assert.Greater(t, value2["id"].(string), value["id"].(string), "UUIDv7 Base58 IDs must sort chronologically")
 
 	// The tool alias mappings must be persisted for request restoration.
-	require.Len(t, store.aliases, 2)
+	require.GreaterOrEqual(t, len(store.aliases), 2)
 	assert.Equal(t, "toolu_01UpstreamTool", store.aliases[toolUse["id"].(string)].upstreamID)
 	assert.Equal(t, "srvtoolu_01UpstreamServer", store.aliases[serverUse["id"].(string)].upstreamID)
 }
@@ -331,7 +362,11 @@ func TestClaudeIDSanitizationWiredIntoNonStreamResponseAndHeaders(t *testing.T) 
 
 func TestEnsureClaudeRequestIDHeaderFollowsSanitizationSwitch(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	shape := regexp.MustCompile(`^req_01[A-Za-z0-9]{22}$`)
+	clock := time.Date(2026, 12, 23, 5, 30, 0, 0, time.UTC)
+	store := newMemoryClaudeIDAliasStore()
+	store.secret = testClaudeIDSecretHex
+	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
+
 	run := func(info *relaycommon.RelayInfo, existing string) string {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -342,7 +377,16 @@ func TestEnsureClaudeRequestIDHeaderFollowsSanitizationSwitch(t *testing.T) {
 		return w.Header().Get(claudeLocalRequestIDHeader)
 	}
 	enabled := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
-	assert.Regexp(t, shape, run(enabled, ""))
+	req1 := run(enabled, "")
+	_, ts1 := decodeClaudeBase58UUID(t, req1, "req_01")
+	assert.Equal(t, clock.UnixMilli(), ts1)
+
+	clock = clock.Add(2 * time.Second)
+	req2 := run(enabled, "")
+	_, ts2 := decodeClaudeBase58UUID(t, req2, "req_01")
+	assert.Greater(t, ts2, ts1)
+	assert.Greater(t, req2, req1, "Request-Id must be time-ordered")
+
 	assert.Equal(t, "upstream-req", run(enabled, "upstream-req"), "existing header must be kept")
 	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, false), ""))
 	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, false, true), ""))
@@ -351,14 +395,52 @@ func TestEnsureClaudeRequestIDHeaderFollowsSanitizationSwitch(t *testing.T) {
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
 	EnsureClaudeRequestIDHeader(c, enabled)
-	require.Regexp(t, shape, w.Header().Get(claudeLocalRequestIDHeader))
+	generated := w.Header().Get(claudeLocalRequestIDHeader)
+	assertClaudeIDAliasShape(t, generated, "req_01")
+	assert.Equal(t, generated, EffectiveClaudeErrorRequestID(c, "fallback-req"))
 	EnsureClaudeRequestIDHeader(c, newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, false))
 	assert.Empty(t, w.Header().Get(claudeLocalRequestIDHeader), "a retry onto a channel without the switch must not keep the generated header")
+	assert.Equal(t, "fallback-req", EffectiveClaudeErrorRequestID(c, "fallback-req"))
+}
+
+func TestSameRequestAlignmentBetweenRequestIDAndMessageID(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	clock := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	store := newMemoryClaudeIDAliasStore()
+	store.secret = testClaudeIDSecretHex
+	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+	info.ChannelMeta.ChannelId = 73
+
+	EnsureClaudeRequestIDHeader(c, info)
+	reqID := w.Header().Get(claudeLocalRequestIDHeader)
+	_, reqTs := decodeClaudeBase58UUID(t, reqID, "req_01")
+
+	// Simulate a slow 3-second non-streaming upstream response.
+	clock = clock.Add(3 * time.Second)
+	body := []byte(`{"id":"msg_upstream","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}]}`)
+	masked := SanitizeClaudeResponseBody(c, info, body)
+	value := decodeClaudeIDTestJSON(t, string(masked))
+	msgID := value["id"].(string)
+	_, msgTs := decodeClaudeBase58UUID(t, msgID, "msg_01")
+
+	assert.Greater(t, msgTs, reqTs, "msg_ timestamp must be strictly after Request-Id")
+	assert.LessOrEqual(t, msgTs-reqTs, int64(50), "msg_ must share the request's millisecond window")
+	assert.Equal(t, reqID[4:11], msgID[4:11], "req_ and msg_ must share the same time-ordered Base58 prefix")
 }
 
 func TestEnsureClaudeOrganizationIDHeader(t *testing.T) {
 	gin.SetMode(gin.TestMode)
-	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	clock := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	store := newMemoryClaudeIDAliasStore()
+	store.secret = testClaudeIDSecretHex
+	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
+
+	uuidV5 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	run := func(info *relaycommon.RelayInfo, upstream string) string {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -369,10 +451,32 @@ func TestEnsureClaudeOrganizationIDHeader(t *testing.T) {
 		EnsureClaudeOrganizationIDHeader(c, resp, info)
 		return w.Header().Get(claudeOrganizationIDHeader)
 	}
-	enabled := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
-	assert.Regexp(t, uuidV4, run(enabled, ""))
+	ch73 := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+	ch73.ChannelMeta.ChannelId = 73
+	org1 := run(ch73, "")
+	org2 := run(ch73, "")
+	assert.Regexp(t, uuidV5, org1)
+	assert.Equal(t, org1, org2, "same channel must produce a stable deterministic UUIDv5")
+
+	ch74 := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+	ch74.ChannelMeta.ChannelId = 74
+	org74 := run(ch74, "")
+	assert.Regexp(t, uuidV5, org74)
+	assert.NotEqual(t, org1, org74, "different channels must derive distinct organization IDs")
+
+	const configuredOrg = "550e8400-e29b-41d4-a716-446655440000"
+	chConfigured := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+	chConfigured.ChannelMeta.ChannelId = 73
+	chConfigured.ChannelMeta.ChannelSetting.ClaudeOrganizationID = "  550E8400-E29B-41D4-A716-446655440000  "
+	assert.Equal(t, configuredOrg, run(chConfigured, ""), "valid channel override must be normalized and used")
+
+	chInvalidCfg := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+	chInvalidCfg.ChannelMeta.ChannelId = 73
+	chInvalidCfg.ChannelMeta.ChannelSetting.ClaudeOrganizationID = "not-a-uuid"
+	assert.Equal(t, org1, run(chInvalidCfg, ""), "invalid configured UUID must fall back to deterministic UUIDv5")
+
 	const upstreamOrg = "1e6ed43a-ba93-48e8-bc1d-54adbae1b371"
-	assert.Equal(t, upstreamOrg, run(enabled, upstreamOrg), "upstream value must be kept")
+	assert.Equal(t, upstreamOrg, run(chConfigured, upstreamOrg), "upstream value must take precedence")
 	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, false), ""))
 	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatClaude, false, true), ""))
 	assert.Empty(t, run(newClaudeIDTestRelayInfo(types.RelayFormatOpenAI, true, true), ""))
@@ -384,7 +488,7 @@ func TestDoResponseFillsOrganizationIDUnderSanitizationSwitch(t *testing.T) {
 	store := newMemoryClaudeIDAliasStore()
 	store.secret = testClaudeIDSecretHex
 	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
-	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	uuidV5 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	body := `{"id":"msg_01UpstreamOrg","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
 
 	run := func(sanitization bool) *httptest.ResponseRecorder {
@@ -397,14 +501,48 @@ func TestDoResponseFillsOrganizationIDUnderSanitizationSwitch(t *testing.T) {
 		c, _ := gin.CreateTestContext(w)
 		c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
 		info := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, sanitization)
+		info.ChannelMeta.ChannelId = 73
 		info.ChannelMeta.UpstreamModelName = "claude-x"
 		_, err := (&Adaptor{}).DoResponse(c, resp, info)
 		require.Nil(t, err)
 		return w
 	}
 
-	assert.Regexp(t, uuidV4, run(true).Header().Get(claudeOrganizationIDHeader))
+	firstOrg := run(true).Header().Get(claudeOrganizationIDHeader)
+	secondOrg := run(true).Header().Get(claudeOrganizationIDHeader)
+	assert.Regexp(t, uuidV5, firstOrg)
+	assert.Equal(t, firstOrg, secondOrg)
 	assert.Empty(t, run(false).Header().Get(claudeOrganizationIDHeader), "switch off must not add the header")
+}
+
+func TestClaudeIDSanitizationStreamKeepsServerToolConsistentAcrossEvents(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	clock := time.Date(2026, 12, 23, 6, 0, 0, 0, time.UTC)
+	store := newMemoryClaudeIDAliasStore()
+	store.secret = testClaudeIDSecretHex
+	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
+
+	EnsureClaudeRequestIDHeader(c, info)
+	reqID := w.Header().Get(claudeLocalRequestIDHeader)
+	_, reqTs := decodeClaudeBase58UUID(t, reqID, "req_01")
+
+	evStart := SanitizeClaudeStreamEventData(c, info, `{"type":"message_start","message":{"id":"msg_up","type":"message","role":"assistant","content":[]}}`)
+	msgID := decodeClaudeIDTestJSON(t, evStart)["message"].(map[string]any)["id"].(string)
+	_, msgTs := decodeClaudeBase58UUID(t, msgID, "msg_01")
+	assert.Greater(t, msgTs, reqTs)
+
+	evToolUse := SanitizeClaudeStreamEventData(c, info, `{"type":"content_block_start","index":0,"content_block":{"type":"server_tool_use","id":"srvtoolu_up_1","name":"web_search","input":{}}}`)
+	evToolResult := SanitizeClaudeStreamEventData(c, info, `{"type":"content_block_start","index":1,"content_block":{"type":"web_search_tool_result","tool_use_id":"srvtoolu_up_1","content":[]}}`)
+
+	useID := decodeClaudeIDTestJSON(t, evToolUse)["content_block"].(map[string]any)["id"].(string)
+	resultID := decodeClaudeIDTestJSON(t, evToolResult)["content_block"].(map[string]any)["tool_use_id"].(string)
+	assertClaudeIDAliasShape(t, useID, "srvtoolu_01")
+	assert.Equal(t, useID, resultID, "server_tool_use and web_search_tool_result in the same stream must map to the exact same UUIDv7 alias")
 }
 
 func TestClaudeIDSanitizationWiredIntoStreamEvents(t *testing.T) {

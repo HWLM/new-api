@@ -116,7 +116,7 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			case types.RelayFormatOpenAIRealtime:
 				helper.WssError(c, ws, responseError.ToOpenAIError())
 			case types.RelayFormatClaude:
-				c.JSON(responseError.StatusCode, claude.ClaudeErrorResponseBody(responseError, requestId))
+				c.JSON(responseError.StatusCode, claude.ClaudeErrorResponseBody(responseError, claude.EffectiveClaudeErrorRequestID(c, requestId)))
 			default:
 				c.JSON(responseError.StatusCode, gin.H{
 					"error": responseError.ToOpenAIError(),

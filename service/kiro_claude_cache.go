@@ -311,10 +311,7 @@ func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage, 
 		usage.Speed = "standard"
 	}
 
-	if withThinkingDetails && usage.OutputTokensDetails == nil && usage.OutputTokens > 0 {
-		if thinkingTokens < 0 {
-			thinkingTokens = 0
-		}
+	if withThinkingDetails && usage.OutputTokensDetails == nil && usage.OutputTokens > 0 && thinkingTokens > 0 {
 		if thinkingTokens > usage.OutputTokens {
 			thinkingTokens = usage.OutputTokens
 		}

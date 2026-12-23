@@ -219,6 +219,10 @@ func TestEnrichKiroClaudeUsageClampsThinkingDetails(t *testing.T) {
 	}
 	EnrichKiroClaudeUsage(info, preserved, 80, true)
 	assert.Equal(t, 7, preserved.OutputTokensDetails.ThinkingTokens)
+
+	noThinking := &dto.ClaudeUsage{InputTokens: 10, OutputTokens: 50}
+	EnrichKiroClaudeUsage(info, noThinking, 0, true)
+	assert.Nil(t, noThinking.OutputTokensDetails, "non-thinking responses must omit output_tokens_details")
 }
 
 func TestEnrichKiroClaudeUsageKeepsUpstreamCacheValues(t *testing.T) {
