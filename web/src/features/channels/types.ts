@@ -90,6 +90,7 @@ export interface ChannelSettings {
   claude_id_sanitization?: boolean
   identity_override?: boolean
   signature_guard?: 'off' | 'observe' | 'enforce' | string
+  save_claude_signature?: boolean
   system_prompt?: string
   system_prompt_override?: boolean
   http_protocol?: 'auto' | 'http1' | string

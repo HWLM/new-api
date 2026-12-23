@@ -303,6 +303,7 @@ const SENSITIVE_FORM_FIELDS = [
   'claude_id_sanitization',
   'identity_override',
   'signature_guard',
+  'save_claude_signature',
   'enforce_max_tokens',
   'enforce_max_tokens_threshold',
   'system_prompt',
@@ -363,6 +364,7 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.claude_id_sanitization ||
     values.identity_override ||
     (values.signature_guard && values.signature_guard !== 'off') ||
+    values.save_claude_signature ||
     values.enforce_max_tokens ||
     values.system_prompt_override ||
     (values.http_protocol && values.http_protocol !== 'auto') ||
@@ -790,6 +792,7 @@ export function ChannelMutateDrawer({
   const currentClaudeIDSanitization = form.watch('claude_id_sanitization')
   const currentIdentityOverride = form.watch('identity_override')
   const currentSignatureGuard = form.watch('signature_guard')
+  const currentSaveClaudeSignature = form.watch('save_claude_signature')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentTestRouteEnabled = form.watch('test_route_enabled')
   const currentTestRouteRules = form.watch('test_route_rules')
@@ -1082,6 +1085,7 @@ export function ChannelMutateDrawer({
     currentClaudeIDSanitization ||
     currentIdentityOverride ||
     (currentSignatureGuard && currentSignatureGuard !== 'off') ||
+    currentSaveClaudeSignature ||
     currentDisableTaskPollingSleep ||
     currentProxy?.trim() ||
     currentSystemPrompt?.trim() ||
@@ -4192,6 +4196,31 @@ export function ChannelMutateDrawer({
                                 )}
                               />
                             </div>
+
+                            <FormField
+                              control={form.control}
+                              name='save_claude_signature'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t('Save Claude signature')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Asynchronously persist thinking block signatures returned by Claude-series models on this channel (both streaming and non-streaming); works independently of Pure Claude handling'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
 
                             <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
                               <FormField

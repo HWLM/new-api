@@ -767,6 +767,7 @@ func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *r
 	}
 
 	reduced := reduceClaudeStream(events)
+	captureClaudeSignaturesFromStreamReduction(info, reduced)
 
 	var compact string
 	if reduced.toolUseName == pureClaudeJSONSchemaToolName && reduced.toolInput != "" {

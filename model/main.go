@@ -341,6 +341,8 @@ func migrateDB() error {
 		// Claude 响应标识脱敏的部署级 HMAC 密钥与工具 ID 逆向映射。
 		&ClaudeIDSettings{},
 		&ClaudeIDAlias{},
+		// Claude 思考签名异步落库表。
+		&ClaudeSignature{},
 	)
 	if err != nil {
 		return err
@@ -451,6 +453,7 @@ func migrateDBFast() error {
 		{&PricingGroup{}, "PricingGroup"},
 		{&UserPricingGroup{}, "UserPricingGroup"},
 		{&CreditRecord{}, "CreditRecord"},
+		{&ClaudeSignature{}, "ClaudeSignature"},
 	}
 	// 动态计算migration数量，确保errChan缓冲区足够大
 	errChan := make(chan error, len(migrations))

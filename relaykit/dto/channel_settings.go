@@ -52,6 +52,11 @@ type ChannelSettings struct {
 	// is on. Applies to Claude-format requests only; OpenAI-format requests are
 	// not checked.
 	SignatureGuard string `json:"signature_guard,omitempty"`
+	// SaveClaudeSignature asynchronously persists thinking block signatures
+	// returned by Claude-series models on this channel into claude_signatures.
+	// Works independently of PureClaude for both streaming and non-streaming
+	// responses. Off by default.
+	SaveClaudeSignature bool `json:"save_claude_signature,omitempty"`
 	// EnforceMaxTokens truncates upstream output to the caller's max_tokens on
 	// channels that do not respect it. Off by default. Only applies when the
 	// caller's max_tokens is at most EnforceMaxTokensThreshold.

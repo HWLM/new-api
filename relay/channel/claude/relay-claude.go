@@ -108,6 +108,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	captureClaudeSignatureStreamEvent(c, info, &claudeResponse)
 	detectPureClaudeIdentityInStreamEvent(c, info, &claudeResponse)
 	if kiroClaudeIdentityRewriteEnabled(info) {
 		if apiErr := applyKiroClaudeIdentityStreamEvent(c, info, claudeInfo, &claudeResponse, &data); apiErr != nil {
@@ -234,6 +235,7 @@ func countClaudeStreamBillableTools(c *gin.Context, info *relaycommon.RelayInfo,
 }
 
 func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	flushClaudeSignatureStreamAccumulator(c, info)
 	if claudeInfo.Usage.PromptTokens == 0 {
 		//上游出错
 	}
@@ -341,6 +343,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	captureClaudeSignaturesNonStream(info, &claudeResponse)
 	detectPureClaudeIdentityInResponse(c, info, &claudeResponse)
 	maybeMarkClaudeRefusal(c, claudeResponse.StopReason, len(claudeResponse.Content) > 0, claudeResponse.Usage)
 	// enforce-max-tokens: truncate text-only responses for channels that ignore

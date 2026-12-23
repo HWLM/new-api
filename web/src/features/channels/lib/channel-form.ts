@@ -293,6 +293,7 @@ export const channelFormSchema = z
     claude_id_sanitization: z.boolean().optional(),
     identity_override: z.boolean().optional(),
     signature_guard: z.enum(['off', 'observe', 'enforce']).optional(),
+    save_claude_signature: z.boolean().optional(),
     enforce_max_tokens: z.boolean().optional(),
     enforce_max_tokens_threshold: z.number().optional(),
     test_route_enabled: z.boolean().optional(),
@@ -556,6 +557,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_id_sanitization: false,
   identity_override: false,
   signature_guard: 'off',
+  save_claude_signature: false,
   enforce_max_tokens: ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
   enforce_max_tokens_threshold: ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
   test_route_enabled: false,
@@ -624,6 +626,7 @@ export function transformChannelToFormDefaults(
     claude_id_sanitization: false,
     identity_override: false,
     signature_guard: 'off' as 'off' | 'observe' | 'enforce',
+    save_claude_signature: false,
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
       ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
@@ -658,6 +661,7 @@ export function transformChannelToFormDefaults(
           parsed.signature_guard === 'enforce'
             ? (parsed.signature_guard as 'observe' | 'enforce')
             : 'off',
+        save_claude_signature: parsed.save_claude_signature === true,
         [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
           parsed[ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled] === true,
         [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
@@ -899,6 +903,7 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     claude_id_sanitization: formData.claude_id_sanitization === true,
     identity_override: formData.identity_override === true,
     signature_guard: formData.signature_guard || 'off',
+    save_claude_signature: formData.save_claude_signature === true,
     // 表单里显示的值原样写入，不因取默认值而省略，
     // 保证界面所见与后端读到的阈值一致。
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:

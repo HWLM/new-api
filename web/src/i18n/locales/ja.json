@@ -1054,6 +1054,8 @@
     "Claude CLI Header Passthrough": "Claude CLI ヘッダーパススルー",
     "Claude Messages": "Claude メッセージ",
     "Claude response identifier masking": "Claude レスポンス識別子のマスキング",
+    "Save Claude signature": "Claude 署名を保存",
+    "Asynchronously persist thinking block signatures returned by Claude-series models on this channel (both streaming and non-streaming); works independently of Pure Claude handling": "このチャネルの Claude シリーズモデルが返す思考ブロック署名を非同期で保存します（ストリーミング・非ストリーミング両対応、Pure Claude 処理とは独立して動作）",
     "Clean": "問題なし",
     "Clean history logs": "履歴ログをクリーンアップ",
     "Clean logs": "ログをクリア",
