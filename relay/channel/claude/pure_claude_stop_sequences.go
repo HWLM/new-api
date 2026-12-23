@@ -222,7 +222,7 @@ func finishPureClaudeStopStream(c *gin.Context, info *relaycommon.RelayInfo, cla
 	FormatClaudeResponseInfo(&delta, nil, claudeInfo)
 	data, err := common.Marshal(delta)
 	if err == nil {
-		helper.ClaudeChunkData(c, delta, string(data))
+		helper.ClaudeChunkData(c, delta, stripPureClaudePrivateUsageFields(info, string(data)))
 	} else {
 		_ = helper.ClaudeData(c, delta)
 	}

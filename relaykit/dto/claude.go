@@ -566,10 +566,9 @@ type ClaudeUsage struct {
 	OutputTokens             int                        `json:"output_tokens"`
 	CacheCreation            *ClaudeCacheCreationUsage  `json:"cache_creation,omitempty"`
 	OutputTokensDetails      *ClaudeOutputTokensDetails `json:"output_tokens_details,omitempty"`
-	// Internal billing-only fields; Anthropic wire responses carry 5m/1h
-	// breakdown inside CacheCreation (ephemeral_5m_input_tokens / ephemeral_1h_input_tokens).
-	ClaudeCacheCreation5mTokens int                  `json:"-"`
-	ClaudeCacheCreation1hTokens int                  `json:"-"`
+	// claude cache 1h
+	ClaudeCacheCreation5mTokens int                  `json:"claude_cache_creation_5_m_tokens"`
+	ClaudeCacheCreation1hTokens int                  `json:"claude_cache_creation_1_h_tokens"`
 	ServerToolUse               *ClaudeServerToolUse `json:"server_tool_use,omitempty"`
 	BillingUsage                *BillingUsage        `json:"billing_usage,omitempty"`
 	ServiceTier                 string               `json:"service_tier,omitempty"`

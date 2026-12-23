@@ -1,8 +1,12 @@
 package claude
 
 import (
+	"bytes"
+	"strings"
+
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/QuantumNous/new-api/service"
 
 	"github.com/tidwall/sjson"
@@ -94,4 +98,45 @@ func patchKiroClaudeUsageJSON(data string, usage *dto.ClaudeUsage, path string, 
 		setString("speed", usage.Speed)
 	}
 	return data
+}
+
+func pureClaudeStripPrivateUsageFieldsEnabled(info *relaycommon.RelayInfo) bool {
+	return info != nil &&
+		info.ChannelMeta != nil &&
+		info.ChannelSetting.PureClaude &&
+		info.RelayFormat == types.RelayFormatClaude
+}
+
+// stripPureClaudePrivateUsageFields removes new-api's internal
+// claude_cache_creation_5_m_tokens / claude_cache_creation_1_h_tokens fields
+// from Claude /v1/messages JSON payloads when pure_claude is enabled.
+// When pure_claude is off, payloads are returned untouched.
+func stripPureClaudePrivateUsageFields(info *relaycommon.RelayInfo, data string) string {
+	if !pureClaudeStripPrivateUsageFieldsEnabled(info) || data == "" {
+		return data
+	}
+	if !strings.Contains(data, "claude_cache_creation_") {
+		return data
+	}
+	for _, path := range []string{
+		"usage.claude_cache_creation_5_m_tokens",
+		"usage.claude_cache_creation_1_h_tokens",
+		"message.usage.claude_cache_creation_5_m_tokens",
+		"message.usage.claude_cache_creation_1_h_tokens",
+	} {
+		if updated, err := sjson.Delete(data, path); err == nil {
+			data = updated
+		}
+	}
+	return data
+}
+
+func stripPureClaudePrivateUsageFieldsBytes(info *relaycommon.RelayInfo, data []byte) []byte {
+	if !pureClaudeStripPrivateUsageFieldsEnabled(info) || len(data) == 0 {
+		return data
+	}
+	if !bytes.Contains(data, []byte("claude_cache_creation_")) {
+		return data
+	}
+	return []byte(stripPureClaudePrivateUsageFields(info, string(data)))
 }

@@ -234,7 +234,8 @@ func TestApplyKiroClaudeCacheToStreamReduction(t *testing.T) {
 	assert.Nil(t, noThinking.enrichedUsage.OutputTokensDetails)
 }
 
-func TestClaudeUsageMarshalOmitsInternalCacheCreationFields(t *testing.T) {
+func TestPureClaudeStripsPrivateCacheCreationFieldsOnlyWhenEnabled(t *testing.T) {
+	// 1. pure_claude ON: stripped on JSON schema stream replay even if populated in memory.
 	gin.SetMode(gin.TestMode)
 	w := httptest.NewRecorder()
 	c, _ := gin.CreateTestContext(w)
@@ -247,7 +248,6 @@ func TestClaudeUsageMarshalOmitsInternalCacheCreationFields(t *testing.T) {
 		outputTokens: 50,
 	}
 	applyKiroClaudeCacheToStreamReduction(info, reduced)
-	// Even if internal fields are populated in memory, they must never leak on the wire.
 	reduced.enrichedUsage.ClaudeCacheCreation5mTokens = 990
 	reduced.enrichedUsage.ClaudeCacheCreation1hTokens = 123
 
@@ -257,4 +257,23 @@ func TestClaudeUsageMarshalOmitsInternalCacheCreationFields(t *testing.T) {
 	assert.NotContains(t, body, "claude_cache_creation_5_m_tokens")
 	assert.NotContains(t, body, "claude_cache_creation_1_h_tokens")
 	assert.Contains(t, body, `"ephemeral_5m_input_tokens":990`)
+
+	// 2. pure_claude ON vs OFF direct helper check on both message_delta and message_start shapes.
+	deltaRaw := `{"type":"message_delta","usage":{"input_tokens":10,"output_tokens":5,"claude_cache_creation_5_m_tokens":0,"claude_cache_creation_1_h_tokens":0}}`
+	startRaw := `{"type":"message_start","message":{"id":"msg_1","usage":{"input_tokens":10,"claude_cache_creation_5_m_tokens":0,"claude_cache_creation_1_h_tokens":0}}}`
+
+	infoOff := kiroCacheTestRelayInfo()
+	infoOff.ChannelSetting.PureClaude = false
+	assert.Equal(t, deltaRaw, stripPureClaudePrivateUsageFields(infoOff, deltaRaw))
+	assert.Equal(t, startRaw, stripPureClaudePrivateUsageFields(infoOff, startRaw))
+
+	strippedDelta := stripPureClaudePrivateUsageFields(info, deltaRaw)
+	assert.NotContains(t, strippedDelta, "claude_cache_creation_5_m_tokens")
+	assert.NotContains(t, strippedDelta, "claude_cache_creation_1_h_tokens")
+	assert.EqualValues(t, 5, gjson.Get(strippedDelta, "usage.output_tokens").Int())
+
+	strippedStart := stripPureClaudePrivateUsageFields(info, startRaw)
+	assert.NotContains(t, strippedStart, "claude_cache_creation_5_m_tokens")
+	assert.NotContains(t, strippedStart, "claude_cache_creation_1_h_tokens")
+	assert.EqualValues(t, 10, gjson.Get(strippedStart, "message.usage.input_tokens").Int())
 }

@@ -198,6 +198,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 				}
 			}
 		}
+		data = stripPureClaudePrivateUsageFields(info, data)
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		if enforceStreamStepOpenAI(c, info, claudeInfo, &claudeResponse) {
@@ -424,6 +425,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			responseData = patchKiroClaudeIdentityResponseBody(info, &claudeResponse, responseData)
 		}
 		responseData = applyClaudeDBSignatureNonStream(c, info, &claudeResponse, responseData)
+		responseData = stripPureClaudePrivateUsageFieldsBytes(info, responseData)
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {
