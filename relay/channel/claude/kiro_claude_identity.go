@@ -26,7 +26,12 @@ var (
 	kiroIdentityCombinedPattern    = regexp.MustCompile(`(?i)\bKiro(?:\s{1,512}|\s{0,256}(?:,|[-—–])\s{0,256})made by (?:AWS|Amazon)\b`)
 	kiroIdentityAttributionPattern = regexp.MustCompile(`(?i)\b(developed|created|built|made) by (?:Kiro|AWS|Amazon)\b`)
 	kiroIdentityBrandPattern       = regexp.MustCompile(`(?i)\b(?:AWS|Amazon)(?:['’]s)? Kiro\b`)
-	kiroIdentityPhraseRules        = []struct {
+
+	kiroIdentityChineseCombinedPattern    = regexp.MustCompile(`(?i)\bKiro\b\s*(?:[，,、\-—–]\s*)?(?:是\s*)?(?:由\s*)?(?:AWS|Amazon)\s*(开发|创建|制作|打造|推出|研发|出品)(的)?`)
+	kiroIdentityChineseAttributionPattern = regexp.MustCompile(`(?i)(由|被)\s*(?:Kiro|AWS|Amazon)\s*(开发|创建|制作|打造|推出|研发|出品)`)
+	kiroIdentityChineseBrandPattern       = regexp.MustCompile(`(?i)\b(?:AWS|Amazon)\b\s*(?:的|旗下(?:的)?)?\s*\bKiro\b`)
+
+	kiroIdentityPhraseRules = []struct {
 		pattern     *regexp.Regexp
 		replacement string
 	}{
@@ -37,6 +42,15 @@ var (
 		{regexp.MustCompile(`(?i)\bI['’]m Kiro\b`), "I'm Claude"},
 		{regexp.MustCompile(`(?i)\bmy name is Kiro\b`), "my name is Claude"},
 		{regexp.MustCompile(`(?i)\b(?:the )?Kiro(?:['’]s)? workspace\b`), "the workspace"},
+
+		{regexp.MustCompile(`(?i)(我(?:就)?是)\s*Kiro\b`), "$1 Claude"},
+		{regexp.MustCompile(`(?i)我叫\s*Kiro\b`), "我叫 Claude"},
+		{regexp.MustCompile(`(?i)我的名字是\s*Kiro\b`), "我的名字是 Claude"},
+		{regexp.MustCompile(`(?i)作为\s*Kiro\b`), "作为 Claude"},
+		{regexp.MustCompile(`(?i)身为\s*Kiro\b`), "身为 Claude"},
+		{regexp.MustCompile(`(?i)\bKiro\b\s*[，,]\s*(?:一个|一款)\s*(?:AI\s*)?(?:编程|编码|开发)?\s*助手`), "Claude，一个 AI 助手"},
+		{regexp.MustCompile(`(?i)\bKiro\b\s*是\s*(?:一个|一款)?\s*(?:AI\s*)?(?:编程|编码|开发)?\s*助手`), "Claude 是一个 AI 助手"},
+		{regexp.MustCompile(`(?i)\bKiro\b\s*的?\s*工作(?:区|空间)`), "工作区"},
 	}
 )
 
@@ -111,7 +125,23 @@ var kiroIdentityPhrasePrefixes = []string{
 	"made by kiro",
 	"made by aws",
 	"made by amazon",
+	"我是kiro",
+	"我是 kiro",
+	"我就是kiro",
+	"我就是 kiro",
+	"我叫kiro",
+	"我叫 kiro",
+	"我的名字是kiro",
+	"我的名字是 kiro",
+	"作为kiro",
+	"作为 kiro",
+	"身为kiro",
+	"身为 kiro",
 }
+
+// kiroIdentityHoldWindowBytes keeps the streaming hold window large enough for
+// the Chinese rules even though their literal prefixes are short.
+const kiroIdentityHoldWindowBytes = 64
 
 var kiroIdentityMaxPhraseBytes = func() int {
 	max := 0
@@ -119,6 +149,9 @@ var kiroIdentityMaxPhraseBytes = func() int {
 		if len(phrase) > max {
 			max = len(phrase)
 		}
+	}
+	if max < kiroIdentityHoldWindowBytes {
+		max = kiroIdentityHoldWindowBytes
 	}
 	return max
 }()
@@ -166,6 +199,21 @@ func rewriteKiroClaudeIdentityText(text string, provider string) string {
 		return strings.ToLower(parts[1]) + " by " + vendor
 	})
 	text = kiroIdentityBrandPattern.ReplaceAllString(text, kiroIdentityReplacementName)
+	text = kiroIdentityChineseCombinedPattern.ReplaceAllStringFunc(text, func(match string) string {
+		parts := kiroIdentityChineseCombinedPattern.FindStringSubmatch(match)
+		if len(parts) < 3 {
+			return match
+		}
+		return kiroIdentityReplacementName + "，由 " + vendor + " " + parts[1] + parts[2]
+	})
+	text = kiroIdentityChineseAttributionPattern.ReplaceAllStringFunc(text, func(match string) string {
+		parts := kiroIdentityChineseAttributionPattern.FindStringSubmatch(match)
+		if len(parts) < 3 {
+			return match
+		}
+		return parts[1] + " " + vendor + " " + parts[2]
+	})
+	text = kiroIdentityChineseBrandPattern.ReplaceAllString(text, kiroIdentityReplacementName)
 	for _, rule := range kiroIdentityPhraseRules {
 		text = rule.pattern.ReplaceAllString(text, rule.replacement)
 	}
@@ -189,6 +237,73 @@ func canContinueKiroIdentity(fragment string) bool {
 	return false
 }
 
+// canContinueKiroIdentityChineseStart reports whether a streaming fragment can
+// still grow into a Chinese identity match. The Chinese brand/workspace forms
+// start with an ASCII brand word followed by Chinese text, which the English
+// literal phrase prefixes do not cover, and the attribution forms can start
+// with 由/被 followed by a brand.
+func canContinueKiroIdentityChineseStart(fragment string) bool {
+	if fragment == "" || len(fragment) > kiroIdentityMaxPhraseBytes {
+		return false
+	}
+	lower := strings.ToLower(fragment)
+	for _, word := range []string{"kiro", "aws", "amazon"} {
+		if strings.HasPrefix(lower, word) {
+			rest := lower[len(word):]
+			if rest == "" || !isKiroIdentityWordByte(rest[0]) {
+				return true
+			}
+		}
+	}
+	for _, lead := range []string{"由", "被"} {
+		if !strings.HasPrefix(lower, lead) {
+			continue
+		}
+		rest := strings.TrimSpace(lower[len(lead):])
+		for _, word := range []string{"kiro", "aws", "amazon"} {
+			if rest == "" || strings.HasPrefix(word, rest) {
+				return true
+			}
+			if strings.HasPrefix(rest, word) {
+				after := rest[len(word):]
+				if after == "" || !isKiroIdentityWordByte(after[0]) {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// kiroIdentityPatterns collects every response identity rule so the streaming
+// rewriter can tell whether a candidate hold offset falls inside a completed
+// match (emitting there would split a phrase that should be rewritten whole).
+var kiroIdentityPatterns = func() []*regexp.Regexp {
+	patterns := []*regexp.Regexp{
+		kiroIdentityCombinedPattern,
+		kiroIdentityAttributionPattern,
+		kiroIdentityBrandPattern,
+		kiroIdentityChineseCombinedPattern,
+		kiroIdentityChineseAttributionPattern,
+		kiroIdentityChineseBrandPattern,
+	}
+	for _, rule := range kiroIdentityPhraseRules {
+		patterns = append(patterns, rule.pattern)
+	}
+	return patterns
+}()
+
+func kiroIdentityInsideMatchedSpan(text string, start int) bool {
+	for _, pattern := range kiroIdentityPatterns {
+		for _, loc := range pattern.FindAllStringIndex(text, -1) {
+			if loc[0] < start && start < loc[1] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // kiroIdentityHoldStart returns the earliest byte offset whose suffix can still
 // grow into an accepted identity phrase; everything before it is safe to emit.
 func kiroIdentityHoldStart(text string) int {
@@ -204,6 +319,9 @@ func kiroIdentityHoldStart(text string) int {
 			continue
 		}
 		if canContinueKiroIdentity(text[start:]) {
+			return start
+		}
+		if canContinueKiroIdentityChineseStart(text[start:]) && !kiroIdentityInsideMatchedSpan(text, start) {
 			return start
 		}
 	}

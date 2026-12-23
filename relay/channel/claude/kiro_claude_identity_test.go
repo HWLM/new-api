@@ -69,6 +69,28 @@ func TestRewriteKiroClaudeIdentityText(t *testing.T) {
 		{name: "embedded word untouched", provider: "Anthropic", input: "MyKiro", expected: "MyKiro"},
 		{name: "unknown provider falls back", provider: "", input: "developed by Kiro", expected: "developed by Claude"},
 		{name: "claude text untouched", provider: "Anthropic", input: "Claude, built on Claude (Anthropic)", expected: "Claude, built on Claude (Anthropic)"},
+
+		{name: "chinese i am", provider: "Anthropic", input: "我是 Kiro", expected: "我是 Claude"},
+		{name: "chinese i am no space", provider: "Anthropic", input: "我是Kiro", expected: "我是 Claude"},
+		{name: "chinese i am exactly", provider: "Anthropic", input: "我就是 Kiro", expected: "我就是 Claude"},
+		{name: "chinese my name", provider: "Anthropic", input: "我叫 Kiro", expected: "我叫 Claude"},
+		{name: "chinese full name", provider: "Anthropic", input: "我的名字是 Kiro", expected: "我的名字是 Claude"},
+		{name: "chinese as", provider: "Anthropic", input: "作为 Kiro，我可以帮你", expected: "作为 Claude，我可以帮你"},
+		{name: "chinese acting", provider: "Anthropic", input: "身为 Kiro", expected: "身为 Claude"},
+		{name: "chinese self intro keeps description", provider: "Anthropic", input: "我是 Kiro，一个由 AI 驱动的开发环境，帮助开发者。", expected: "我是 Claude，一个由 AI 驱动的开发环境，帮助开发者。"},
+		{name: "chinese assistant comma", provider: "Anthropic", input: "Kiro，一个 AI 编程助手", expected: "Claude，一个 AI 助手"},
+		{name: "chinese assistant copula", provider: "Anthropic", input: "Kiro 是一个编程助手", expected: "Claude 是一个 AI 助手"},
+		{name: "chinese workspace", provider: "Anthropic", input: "Kiro 的工作区", expected: "工作区"},
+		{name: "chinese workspace no 的", provider: "Anthropic", input: "Kiro工作空间", expected: "工作区"},
+		{name: "chinese attribution", provider: "Anthropic", input: "这款工具由 AWS 开发", expected: "这款工具由 Anthropic 开发"},
+		{name: "chinese attribution kiro", provider: "Anthropic", input: "由 Kiro 创建", expected: "由 Anthropic 创建"},
+		{name: "chinese combined", provider: "Anthropic", input: "Kiro 是由 AWS 开发的", expected: "Claude，由 Anthropic 开发的"},
+		{name: "chinese combined amazon", provider: "Anthropic", input: "Kiro 由 Amazon 打造", expected: "Claude，由 Anthropic 打造"},
+		{name: "chinese brand", provider: "Anthropic", input: "AWS 的 Kiro", expected: "Claude"},
+		{name: "chinese amazon untouched", provider: "Anthropic", input: "亚马逊的 Kiro 是一个开发环境", expected: "亚马逊的 Kiro 是一个开发环境"},
+		{name: "chinese product intro untouched", provider: "Anthropic", input: "我来介绍一下Kiro这个工具。", expected: "我来介绍一下Kiro这个工具。"},
+		{name: "chinese not i am untouched", provider: "Anthropic", input: "我是说 Kiro", expected: "我是说 Kiro"},
+		{name: "chinese kiro2api untouched", provider: "Anthropic", input: "Kiro2api", expected: "Kiro2api"},
 	}
 	for _, tc := range tests {
 		t.Run(tc.name, func(t *testing.T) {
@@ -180,6 +202,60 @@ func TestHandleStreamResponseDataRewritesKiroIdentity(t *testing.T) {
 
 func commonStringPtr(value string) *string {
 	return &value
+}
+
+func TestHandleStreamResponseDataRewritesKiroIdentityChinese(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"我是 Ki"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ro，一个由 AI 驱动的开发环境。由 AW"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"S 开发，Kiro 的工作区。"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+		`{"type":"message_stop"}`,
+	}
+
+	for _, kiroCompat := range []bool{true, false} {
+		name := "enabled"
+		if !kiroCompat {
+			name = "disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := kiroIdentityTestRelayInfo(kiroCompat)
+			claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+			for _, event := range events {
+				require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+			}
+
+			var text strings.Builder
+			for _, line := range strings.Split(w.Body.String(), "\n") {
+				if !strings.HasPrefix(line, "data: ") {
+					continue
+				}
+				data := strings.TrimPrefix(line, "data: ")
+				if gjson.Get(data, "type").String() != "content_block_delta" {
+					continue
+				}
+				if gjson.Get(data, "delta.type").String() != "text_delta" {
+					continue
+				}
+				text.WriteString(gjson.Get(data, "delta.text").String())
+			}
+
+			if kiroCompat {
+				assert.Equal(t, "我是 Claude，一个由 AI 驱动的开发环境。由 Anthropic 开发，工作区。", text.String())
+				assert.NotContains(t, w.Body.String(), "Kiro")
+				assert.NotContains(t, w.Body.String(), "AWS")
+			} else {
+				assert.Equal(t, "我是 Kiro，一个由 AI 驱动的开发环境。由 AWS 开发，Kiro 的工作区。", text.String())
+			}
+		})
+	}
 }
 
 func TestHandleClaudeResponseDataRewritesKiroIdentity(t *testing.T) {
