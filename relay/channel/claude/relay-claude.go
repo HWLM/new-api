@@ -150,13 +150,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			switch claudeResponse.Type {
 			case "message_start":
 				if claudeResponse.Message != nil && claudeResponse.Message.Usage != nil {
-					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Message.Usage, 0, false)
+					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Message.Usage)
 				}
 			case "message_delta":
 				if claudeResponse.Usage != nil {
-					modelName := kiroClaudeUsageModelName(info, claudeResponse.Model, claudeInfo.Model)
-					thinkingTokens := service.CountKiroThinkingTokens(claudeInfo.ThinkingText.String(), modelName)
-					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage, thinkingTokens, true)
+					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage)
 				}
 			}
 		}
@@ -188,8 +186,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			case "message_delta":
 				if claudeResponse.Usage != nil {
 					data = patchKiroClaudeUsageJSON(data, claudeResponse.Usage, "usage", kiroClaudeUsagePatchOptions{
-						IncludeCache:    kiroCacheApplied,
-						IncludeThinking: true,
+						IncludeCache: kiroCacheApplied,
 					})
 				}
 			}
@@ -369,9 +366,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	kiroCacheApplied := false
 	if kiroClaudeCacheEnrichmentActive(info) && claudeResponse.Usage != nil {
-		modelName := kiroClaudeUsageModelName(info, claudeResponse.Model, "")
-		thinkingTokens := service.CountKiroThinkingTokens(claudeThinkingText(claudeResponse.Content), modelName)
-		kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage, thinkingTokens, true)
+		kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage)
 	}
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
@@ -414,9 +409,8 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		responseData = SanitizeClaudeResponseBody(c, info, responseData)
 		if kiroClaudeCacheEnrichmentActive(info) && claudeResponse.Usage != nil {
 			responseData = []byte(patchKiroClaudeUsageJSON(string(responseData), claudeResponse.Usage, "usage", kiroClaudeUsagePatchOptions{
-				IncludeCache:    kiroCacheApplied,
-				IncludeService:  true,
-				IncludeThinking: true,
+				IncludeCache:   kiroCacheApplied,
+				IncludeService: true,
 			}))
 		}
 		if !schemaTriggered {

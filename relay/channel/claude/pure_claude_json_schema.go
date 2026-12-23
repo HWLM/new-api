@@ -560,9 +560,10 @@ type pureClaudeStreamReduction struct {
 	text            string
 	toolUseName     string
 	toolInput       string
-	inputTokens     int
-	outputTokens    int
-	cacheRead       int
+	inputTokens         int
+	outputTokens        int
+	outputTokensDetails *dto.ClaudeOutputTokensDetails
+	cacheRead           int
 	cacheCreation   int
 	cacheCreation5m int
 	cacheCreation1h int
@@ -649,8 +650,14 @@ func reduceClaudeStream(events []string) *pureClaudeStreamReduction {
 			}
 			pendingThinking = false
 		case "message_delta":
-			if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
-				r.outputTokens = ev.Usage.OutputTokens
+			if ev.Usage != nil {
+				if ev.Usage.OutputTokens > 0 {
+					r.outputTokens = ev.Usage.OutputTokens
+				}
+				if ev.Usage.OutputTokensDetails != nil {
+					details := *ev.Usage.OutputTokensDetails
+					r.outputTokensDetails = &details
+				}
 			}
 		}
 	}
@@ -932,8 +939,11 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 			usage.CacheCreation = &cacheCreation
 		}
 		deltaResp.Usage = usage
-	} else if r.outputTokens > 0 {
-		deltaResp.Usage = &dto.ClaudeUsage{OutputTokens: r.outputTokens}
+	} else if r.outputTokens > 0 || r.outputTokensDetails != nil {
+		deltaResp.Usage = &dto.ClaudeUsage{
+			OutputTokens:        r.outputTokens,
+			OutputTokensDetails: r.outputTokensDetails,
+		}
 	}
 	if err := emit(claudeEmitEvent{resp: deltaResp}); err != nil {
 		return err

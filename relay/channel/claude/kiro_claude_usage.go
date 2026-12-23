@@ -1,9 +1,6 @@
 package claude
 
 import (
-	"strings"
-
-	"github.com/QuantumNous/new-api/common"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/service"
@@ -15,38 +12,10 @@ func kiroClaudeCacheEnrichmentActive(info *relaycommon.RelayInfo) bool {
 	return info != nil && info.KiroClaudeCache != nil
 }
 
-func kiroClaudeUsageModelName(info *relaycommon.RelayInfo, responseModel string, fallback string) string {
-	if info != nil {
-		if name := info.GetUpstreamModelName(); name != "" {
-			return name
-		}
-		if name := info.GetOriginModelName(); name != "" {
-			return name
-		}
-	}
-	if responseModel != "" {
-		return responseModel
-	}
-	if fallback != "" {
-		return fallback
-	}
-	return "claude"
-}
-
-func claudeThinkingText(content []dto.ClaudeMediaMessage) string {
-	var builder strings.Builder
-	for i := range content {
-		block := &content[i]
-		if block.Type == "thinking" && block.Thinking != nil {
-			builder.WriteString(*block.Thinking)
-		}
-	}
-	return builder.String()
-}
-
 // applyKiroClaudeCacheToStreamReduction enriches the buffered structured-output
 // stream reduction before it is validated and replayed, mirroring the direct
-// streaming path.
+// streaming path. Upstream output_tokens_details (including thinking_tokens
+// computed by kiro2api) is preserved without re-estimating locally.
 func applyKiroClaudeCacheToStreamReduction(info *relaycommon.RelayInfo, reduction *pureClaudeStreamReduction) {
 	if !kiroClaudeCacheEnrichmentActive(info) || reduction == nil {
 		return
@@ -56,6 +25,7 @@ func applyKiroClaudeCacheToStreamReduction(info *relaycommon.RelayInfo, reductio
 		CacheReadInputTokens:     reduction.cacheRead,
 		CacheCreationInputTokens: reduction.cacheCreation,
 		OutputTokens:             reduction.outputTokens,
+		OutputTokensDetails:      reduction.outputTokensDetails,
 	}
 	if reduction.cacheCreation5m > 0 || reduction.cacheCreation1h > 0 {
 		usage.CacheCreation = &dto.ClaudeCacheCreationUsage{
@@ -63,9 +33,7 @@ func applyKiroClaudeCacheToStreamReduction(info *relaycommon.RelayInfo, reductio
 			Ephemeral1hInputTokens: reduction.cacheCreation1h,
 		}
 	}
-	modelName := kiroClaudeUsageModelName(info, reduction.model, "")
-	thinkingTokens := service.CountKiroThinkingTokens(streamReductionThinkingText(reduction), modelName)
-	service.EnrichKiroClaudeUsage(info, usage, thinkingTokens, true)
+	service.EnrichKiroClaudeUsage(info, usage)
 
 	reduction.inputTokens = usage.InputTokens
 	reduction.cacheRead = usage.CacheReadInputTokens
@@ -79,32 +47,14 @@ func applyKiroClaudeCacheToStreamReduction(info *relaycommon.RelayInfo, reductio
 	reduction.enrichedUsage = usage
 }
 
-func streamReductionThinkingText(reduction *pureClaudeStreamReduction) string {
-	var builder strings.Builder
-	for i := range reduction.thinking {
-		data := reduction.thinking[i].data
-		if data == "" {
-			continue
-		}
-		var response dto.ClaudeResponse
-		if err := common.UnmarshalJsonStr(data, &response); err != nil {
-			continue
-		}
-		if response.Type == "content_block_delta" && response.Delta != nil && response.Delta.Thinking != nil {
-			builder.WriteString(*response.Delta.Thinking)
-		}
-	}
-	return builder.String()
-}
-
 type kiroClaudeUsagePatchOptions struct {
-	IncludeCache    bool
-	IncludeService  bool
-	IncludeThinking bool
+	IncludeCache   bool
+	IncludeService bool
 }
 
-// patchKiroClaudeUsageJSON updates only the usage fields we enrich, using
-// sjson so unknown fields on the upstream response are preserved.
+// patchKiroClaudeUsageJSON updates only the cache/service usage fields we
+// enrich, using sjson so unknown fields and upstream output_tokens_details are
+// preserved verbatim.
 func patchKiroClaudeUsageJSON(data string, usage *dto.ClaudeUsage, path string, options kiroClaudeUsagePatchOptions) string {
 	if data == "" || usage == nil {
 		return data
@@ -142,9 +92,6 @@ func patchKiroClaudeUsageJSON(data string, usage *dto.ClaudeUsage, path string, 
 		setString("service_tier", usage.ServiceTier)
 		setString("inference_geo", usage.InferenceGeo)
 		setString("speed", usage.Speed)
-	}
-	if options.IncludeThinking && usage.OutputTokensDetails != nil {
-		setInt("output_tokens_details.thinking_tokens", usage.OutputTokensDetails.ThinkingTokens)
 	}
 	return data
 }

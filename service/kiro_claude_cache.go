@@ -194,10 +194,17 @@ func appendKiroCacheBlockFromValue(blocks []kiroClaudeCacheBlock, role string, v
 	if err != nil {
 		return blocks
 	}
-	return appendKiroCacheBlock(blocks, role, payload, ttl, model)
+	return appendKiroCacheBlockWithTokens(blocks, role, payload, ttl, kiroCacheBlockWeightTokens(object, payload, model))
 }
 
 func appendKiroCacheBlock(blocks []kiroClaudeCacheBlock, role string, payload []byte, ttl string, model string) []kiroClaudeCacheBlock {
+	if len(payload) == 0 {
+		return blocks
+	}
+	return appendKiroCacheBlockWithTokens(blocks, role, payload, ttl, CountTextToken(string(payload), model))
+}
+
+func appendKiroCacheBlockWithTokens(blocks []kiroClaudeCacheBlock, role string, payload []byte, ttl string, tokens int) []kiroClaudeCacheBlock {
 	if len(payload) == 0 {
 		return blocks
 	}
@@ -205,8 +212,29 @@ func appendKiroCacheBlock(blocks []kiroClaudeCacheBlock, role string, payload []
 		role:    role,
 		payload: payload,
 		ttl:     ttl,
-		tokens:  CountTextToken(string(payload), model),
+		tokens:  tokens,
 	})
+}
+
+// kiroCacheBlockWeightTokens estimates a block's relative token weight for
+// cache-breakpoint threshold (1024) and prefix-share ratio calculation without
+// letting base64 image payloads or opaque thinking signatures distort the ratio.
+func kiroCacheBlockWeightTokens(object map[string]any, payload []byte, model string) int {
+	blockType, _ := object["type"].(string)
+	switch blockType {
+	case "image":
+		return 1600
+	case "thinking":
+		thinking, _ := object["thinking"].(string)
+		if thinking == "" {
+			return 0
+		}
+		return CountTextToken(thinking, model)
+	case "redacted_thinking":
+		return 0
+	default:
+		return CountTextToken(string(payload), model)
+	}
 }
 
 func kiroClaudeCacheTTL(cacheControl any) (string, bool) {
@@ -273,12 +301,13 @@ func kiroClaudeCacheTTLSeconds(ttl string) int {
 	return kiroClaudeCacheTTL5mSeconds
 }
 
-// EnrichKiroClaudeUsage applies the simulated prompt-cache split and the
-// protocol detail fields to a Claude usage object. Upstream-reported cache
-// values always win; simulated values only fill a usage that carries none.
-// thinkingTokens is only used when withThinkingDetails is true and the
-// upstream did not already supply output_tokens_details.
-func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage, thinkingTokens int, withThinkingDetails bool) bool {
+// EnrichKiroClaudeUsage applies the simulated multi-turn prompt-cache split
+// (ephemeral_5m_input_tokens, ephemeral_1h_input_tokens,
+// cache_creation_input_tokens, cache_read_input_tokens) anchored on the
+// upstream-reported input_tokens, plus standard protocol metadata fields.
+// Upstream-reported cache values and output_tokens_details (e.g. thinking_tokens
+// computed by kiro2api) are preserved untouched.
+func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage) bool {
 	if info == nil || info.KiroClaudeCache == nil || usage == nil {
 		return false
 	}
@@ -289,16 +318,17 @@ func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage, 
 		state.SimulationSuppressed = true
 		state.Applied = false
 	} else if !state.SimulationSuppressed {
-		resolveKiroClaudeCacheUsage(state, usage.InputTokens)
-		usage.InputTokens = state.InputTokens
-		usage.CacheReadInputTokens = state.CacheReadInputTokens
-		usage.CacheCreationInputTokens = state.CacheCreationInputTokens
-		usage.CacheCreation = &dto.ClaudeCacheCreationUsage{
-			Ephemeral5mInputTokens: state.Ephemeral5mInputTokens,
-			Ephemeral1hInputTokens: state.Ephemeral1hInputTokens,
+		if resolveKiroClaudeCacheUsage(state, usage.InputTokens) {
+			usage.InputTokens = state.InputTokens
+			usage.CacheReadInputTokens = state.CacheReadInputTokens
+			usage.CacheCreationInputTokens = state.CacheCreationInputTokens
+			usage.CacheCreation = &dto.ClaudeCacheCreationUsage{
+				Ephemeral5mInputTokens: state.Ephemeral5mInputTokens,
+				Ephemeral1hInputTokens: state.Ephemeral1hInputTokens,
+			}
+			state.Applied = true
+			cacheApplied = true
 		}
-		state.Applied = true
-		cacheApplied = true
 	}
 
 	if usage.ServiceTier == "" {
@@ -311,30 +341,28 @@ func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage, 
 		usage.Speed = "standard"
 	}
 
-	if withThinkingDetails && usage.OutputTokensDetails == nil && usage.OutputTokens > 0 && thinkingTokens > 0 {
-		if thinkingTokens > usage.OutputTokens {
-			thinkingTokens = usage.OutputTokens
-		}
-		usage.OutputTokensDetails = &dto.ClaudeOutputTokensDetails{
-			ThinkingTokens: thinkingTokens,
-		}
-	}
 	return cacheApplied
 }
 
-func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstreamTotalInput int) {
-	if state == nil || state.Resolved {
-		return
+func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstreamTotalInput int) bool {
+	if state == nil {
+		return false
+	}
+	if state.Resolved {
+		return state.Applied
 	}
 	total := upstreamTotalInput
 	if total <= 0 {
-		total = state.TotalSimulatedInput
+		// Upstream did not report input_tokens yet (e.g. a bare message_delta
+		// before message_start, or an upstream error). Do not fabricate total
+		// input_tokens locally; wait for a positive upstream total.
+		return false
 	}
 	simulatedTotal := state.TotalSimulatedInput
 	if simulatedTotal <= 0 {
 		state.InputTokens = total
 		state.Resolved = true
-		return
+		return true
 	}
 
 	scale := func(value int) int {
@@ -366,6 +394,7 @@ func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstre
 	state.Ephemeral1hInputTokens = cacheCreation1h
 	state.InputTokens = total - cacheRead - cacheCreation
 	state.Resolved = true
+	return true
 }
 
 func hasUpstreamClaudeCacheUsage(usage *dto.ClaudeUsage) bool {
@@ -378,17 +407,4 @@ func hasUpstreamClaudeCacheUsage(usage *dto.ClaudeUsage) bool {
 	}
 	return usage.CacheCreation != nil &&
 		(usage.CacheCreation.Ephemeral5mInputTokens > 0 || usage.CacheCreation.Ephemeral1hInputTokens > 0)
-}
-
-// CountKiroThinkingTokens estimates thinking tokens from visible thinking text.
-// Callers keep the result in output_tokens_details only; billing must continue
-// to use the upstream output_tokens (which already includes thinking).
-func CountKiroThinkingTokens(thinkingText string, model string) int {
-	if thinkingText == "" {
-		return 0
-	}
-	if model == "" {
-		model = "claude"
-	}
-	return CountTextToken(thinkingText, model)
 }
