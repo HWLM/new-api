@@ -36,6 +36,7 @@ export function DetailsSummaryTable({
   onRepay,
   onViewRecords,
   canRepay,
+  currentView = false,
 }: {
   data: CreditSummaryListResp | undefined
   isLoading: boolean
@@ -48,6 +49,7 @@ export function DetailsSummaryTable({
   onRepay: (row: CreditSummaryRow) => void
   onViewRecords: (row: CreditSummaryRow) => void
   canRepay: boolean
+  currentView?: boolean
 }) {
   const { t } = useTranslation()
   const rows = data?.rows ?? []
@@ -61,6 +63,14 @@ export function DetailsSummaryTable({
 
   return (
     <div className='space-y-3'>
+      {currentView && (
+        <div className='text-muted-foreground flex flex-wrap gap-x-6 gap-y-1 text-sm'>
+          <span>
+            {t('Current credit customers: {{count}}', { count: total })}
+          </span>
+          <span>{t('Totals cover all filtered results')}</span>
+        </div>
+      )}
       {/* 橙色汇总条：整个筛选范围（未分页）的合计 */}
       <div className='flex flex-wrap gap-6 rounded-md bg-amber-50 px-4 py-2 text-sm dark:bg-amber-950/40'>
         <span>
@@ -81,18 +91,22 @@ export function DetailsSummaryTable({
             {formatAmount(data?.summary_outstanding ?? 0)}
           </span>
         </span>
-        <span>
-          {t('Total Credit Consumption Amount')}:{' '}
-          <span className='tabular-nums'>
-            {formatAmount(data?.summary_consumption ?? 0)}
-          </span>
-        </span>
-        <span>
-          {t('Receivable Amount')}:{' '}
-          <span className='tabular-nums'>
-            {formatAmount(data?.summary_receivable ?? 0)}
-          </span>
-        </span>
+        {!currentView && (
+          <>
+            <span>
+              {t('Total Credit Consumption Amount')}:{' '}
+              <span className='tabular-nums'>
+                {formatAmount(data?.summary_consumption ?? 0)}
+              </span>
+            </span>
+            <span>
+              {t('Receivable Amount')}:{' '}
+              <span className='tabular-nums'>
+                {formatAmount(data?.summary_receivable ?? 0)}
+              </span>
+            </span>
+          </>
+        )}
       </div>
 
       <Table>
@@ -123,22 +137,29 @@ export function DetailsSummaryTable({
               {t('Outstanding Credit Amount')}
               {sortIndicator('outstanding')}
             </TableHead>
-            <TableHead className='text-right'>
-              {t('Total Credit Consumption Amount')}
-            </TableHead>
-            <TableHead
-              className='cursor-pointer text-right select-none'
-              onClick={() => onSort('receivable')}
-            >
-              {t('Receivable Amount')}
-              {sortIndicator('receivable')}
-            </TableHead>
+            {!currentView && (
+              <>
+                <TableHead className='text-right'>
+                  {t('Total Credit Consumption Amount')}
+                </TableHead>
+                <TableHead
+                  className='cursor-pointer text-right select-none'
+                  onClick={() => onSort('receivable')}
+                >
+                  {t('Receivable Amount')}
+                  {sortIndicator('receivable')}
+                </TableHead>
+              </>
+            )}
             <TableHead>{t('Actions')}</TableHead>
           </TableRow>
         </TableHeader>
         <TableBody>
           {isLoading || rows.length === 0 ? (
-            <TablePlaceholderRows isLoading={isLoading} colSpan={10} />
+            <TablePlaceholderRows
+              isLoading={isLoading}
+              colSpan={currentView ? 8 : 10}
+            />
           ) : (
             rows.map((row) => (
               <TableRow key={row.user_id}>
@@ -155,12 +176,16 @@ export function DetailsSummaryTable({
                 <TableCell className='text-right tabular-nums'>
                   {formatAmount(row.outstanding)}
                 </TableCell>
-                <TableCell className='text-right tabular-nums'>
-                  {formatAmount(row.total_consumption)}
-                </TableCell>
-                <TableCell className='text-right tabular-nums'>
-                  {formatAmount(row.receivable)}
-                </TableCell>
+                {!currentView && (
+                  <>
+                    <TableCell className='text-right tabular-nums'>
+                      {formatAmount(row.total_consumption)}
+                    </TableCell>
+                    <TableCell className='text-right tabular-nums'>
+                      {formatAmount(row.receivable)}
+                    </TableCell>
+                  </>
+                )}
                 <TableCell>
                   <div className='flex gap-1'>
                     {canRepay && (

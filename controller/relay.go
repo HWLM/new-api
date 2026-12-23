@@ -197,6 +197,10 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		// common.SetContextKey(c, constant.ContextKeyTokenCountMeta, meta)
 
+		// R-009 #6：免费模型跳过预扣费，也必须在请求流程开始前统一冻结本次授信轮，
+		// 后续违规费等补扣只复用该快照，避免归到错误轮次。
+		service.EnsureCreditSnapshot(c, relayInfo)
+
 		if priceData.FreeModel {
 			logger.LogInfo(c, fmt.Sprintf("模型 %s 免费，跳过预扣费", relayInfo.OriginModelName))
 		} else {
@@ -776,6 +780,22 @@ func RelayTask(c *gin.Context) {
 			}
 		}
 		task.PrivateData.BillingContext = billingCtx
+		var creditSnapshot *relaycommon.CreditSnapshot
+		if snapshotValue, ok := c.Get(common.CreditSnapshotContextKey); ok {
+			if snapshot, ok := snapshotValue.(relaycommon.CreditSnapshot); ok {
+				creditSnapshot = &snapshot
+			}
+		}
+		captureFailed := relayInfo.CreditSnapshotCaptureFailed || c.GetBool(common.CreditSnapshotCaptureFailedContextKey)
+		if captureFailed {
+			if creditSnapshot == nil {
+				creditSnapshot = &relaycommon.CreditSnapshot{}
+			}
+			creditSnapshot.CaptureFailed = true
+		} else if creditSnapshot == nil && relayInfo.CreditSnapshotCaptured {
+			creditSnapshot = &relaycommon.CreditSnapshot{CycleNo: relayInfo.CreditCycleNo, Credited: relayInfo.CreditedAtStart}
+		}
+		task.PrivateData.CreditSnapshot = creditSnapshot
 		task.Quota = result.Quota
 		task.Data = result.TaskData
 		task.Action = relayInfo.Action

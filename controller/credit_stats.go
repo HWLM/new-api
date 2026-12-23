@@ -24,15 +24,18 @@ package controller
 // 口径说明：
 //   - 充值 / 赠送 / 授信 / 回款四个金额口径都来自 logs.recharge_input_amount（人民币 ¥），
 //     靠 logs.quota_type 区分；cron 每天把它们汇总进 vip_daily_consumptions 的四个金额列。
-//   - 未回款授信金额 = 授信 - 回款，按业务约定不为负数，最少为 0。
+//   - 未结清授信金额 = 授信 - 核销额，最低为 0（超额回款/超回未结清按 0 显示，正浮点残差保留原值，不自动抹零）。
 //   - 回款日志（quota_type=回款）只登记金额，不改变用户额度（quota 恒为 0）。
 
 import (
+	"errors"
 	"fmt"
+	"math"
 	"net/http"
 	"sort"
 	"strings"
 	"time"
+	"unicode/utf8"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/i18n"
@@ -58,7 +61,7 @@ type creditStatsSummaryResp struct {
 	RepaymentAmount   float64 `json:"repayment_amount"`   // 回款金额（¥）
 	CreditConsumption float64 `json:"credit_consumption"` // 消耗授信金额 = 授信客户在查询区间内的消耗（quota/QuotaPerUnit）
 	Receivable        float64 `json:"receivable"`         // 剩余应收 = 授信客户总消耗（quota/QuotaPerUnit） - 总回款，不为负
-	OutstandingCredit float64 `json:"outstanding_credit"` // 未回款授信金额（¥）= 授信 - 回款，不为负
+	OutstandingCredit float64 `json:"outstanding_credit"` // 未结清授信金额（¥）= 授信 - 核销额
 }
 
 // GetCreditStatsSummary 顶部 7 张卡片：按查询时间区间汇总平台总的充值、赠送、授信、回款、授信消耗金额。
@@ -398,58 +401,264 @@ func GetCreditAmountDetails(c *gin.Context) {
 
 // creditRepaymentRequest 回款弹窗提交体
 type creditRepaymentRequest struct {
-	UserId int     `json:"user_id"`
-	Amount float64 `json:"amount"` // 回款金额（¥），必填且 > 0
-	Remark string  `json:"remark"`
+	UserId     int     `json:"user_id"`
+	Amount     float64 `json:"amount"` // 实收金额，不因超额而截断
+	BusinessNo string  `json:"business_no"`
+	Remark     string  `json:"remark"`
 }
 
 // maxCreditRepaymentAmount 单笔回款金额上限（¥）。
 // 回款只记账不加额度，但金额仍会进入报表汇总，设上限避免误输入的天文数字污染统计。
 const maxCreditRepaymentAmount = 1e9
 
-// CreateCreditRepayment 登记一笔授信回款：往 logs 写一条 quota_type=回款 的记录。
-// 该日志 quota=0，不改变用户余额，只参与「授信-回款」报表口径。
-// POST /api/credit_stats/repayment
+// creditWriteError 保留资金业务错误的 HTTP 状态与稳定业务码。
+type creditWriteError struct {
+	status  int
+	code    string
+	message string
+}
+
+func (e *creditWriteError) Error() string { return e.message }
+
+func writeCreditMutationError(c *gin.Context, err error) {
+	var businessErr *creditWriteError
+	if errors.As(err, &businessErr) {
+		c.JSON(businessErr.status, gin.H{"success": false, "code": businessErr.code, "message": businessErr.message})
+		return
+	}
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
+		return
+	}
+	common.ApiError(c, err)
+}
+
+// creditConfirmationStateError 标记读取冻结/争议状态失败，禁止后续幂等回查吞掉该失败。
+type creditConfirmationStateError struct {
+	err error
+}
+
+func (e *creditConfirmationStateError) Error() string { return e.err.Error() }
+func (e *creditConfirmationStateError) Unwrap() error { return e.err }
+
+// requireCreditWriteEnabled 必须在业务事务内、任何业务查询或写入前调用。
+// State 对开关行加锁；拒绝时回滚，缺省占位行也不会留下。
+func requireCreditWriteEnabled(tx *gorm.DB, userId int) error {
+	enabled, disputed, _, err := model.CreditConfirmationState(tx)
+	if err != nil {
+		return &creditConfirmationStateError{err: err}
+	}
+	if !enabled {
+		return &creditWriteError{http.StatusForbidden, "CREDIT_CONFIRMATION_FROZEN", "授信历史核对尚未完成，当前暂停授信写入"}
+	}
+	for _, id := range disputed {
+		if id == userId {
+			return &creditWriteError{http.StatusForbidden, "CREDIT_CONFIRMATION_FROZEN", "该客户历史待核对"}
+		}
+	}
+	return nil
+}
+
+func isCreditConfirmationError(err error) bool {
+	var stateErr *creditConfirmationStateError
+	if errors.As(err, &stateErr) {
+		return true
+	}
+	var businessErr *creditWriteError
+	return errors.As(err, &businessErr) && businessErr.code == "CREDIT_CONFIRMATION_FROZEN"
+}
+
+// creditBusinessRetryAfterGuard 在新事务中重新确认当前开关状态，再做唯一键竞态幂等回查。
+func creditBusinessRetryAfterGuard(userId, recordType int, businessNo string, amount float64, parentId int) (*model.CreditRecord, error) {
+	var existing *model.CreditRecord
+	err := model.RunCreditTransaction(userId, func(tx *gorm.DB) error {
+		if err := requireCreditWriteEnabled(tx, userId); err != nil {
+			return err
+		}
+		var err error
+		existing, err = creditBusinessRetry(tx, userId, recordType, businessNo, amount, parentId)
+		return err
+	})
+	return existing, err
+}
+
+// creditBusinessRetry 查询已入账单据，不因新轮开启而重新核销。
+// 调用方已按 user_id/type/business_no 定位，remark 不属于幂等判定字段。
+func creditBusinessRetry(tx *gorm.DB, userId, recordType int, businessNo string, amount float64, parentId int) (*model.CreditRecord, error) {
+	var row model.CreditRecord
+	err := tx.Where("user_id = ? AND type = ? AND business_no = ?", userId, recordType, businessNo).First(&row).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, err
+	}
+	if row.Amount != amount || row.ParentId != parentId {
+		return nil, &creditWriteError{http.StatusConflict, "CREDIT_BIZNO_CONFLICT", "单号已存在，金额或来源单据不一致"}
+	}
+	return &row, nil
+}
+
+// CreateCreditRepayment 登记实收并仅核销当前未结清轮，不改变用户额度。
 func CreateCreditRepayment(c *gin.Context) {
 	var req creditRepaymentRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
-	if req.UserId <= 0 {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+	req.BusinessNo = strings.TrimSpace(req.BusinessNo)
+	if req.UserId <= 0 || req.BusinessNo == "" || utf8.RuneCountInString(req.BusinessNo) > 64 ||
+		math.IsNaN(req.Amount) || math.IsInf(req.Amount, 0) || req.Amount <= 0 || req.Amount > maxCreditRepaymentAmount {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
-	if req.Amount <= 0 || req.Amount > maxCreditRepaymentAmount {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+	var record *model.CreditRecord
+	created := false
+	err := model.RunCreditTransaction(req.UserId, func(tx *gorm.DB) error {
+		created = false
+		if err := requireCreditWriteEnabled(tx, req.UserId); err != nil {
+			return err
+		}
+		var err error
+		record, err = creditBusinessRetry(tx, req.UserId, model.CreditRecordTypeRepayment, req.BusinessNo, req.Amount, 0)
+		if err != nil || record != nil {
+			return err
+		}
+		round, err := model.GetCreditRoundInTx(tx, req.UserId)
+		if err != nil {
+			return err
+		}
+		if round.CycleNo == 0 || round.Settled || round.Outstanding <= 0 {
+			return &creditWriteError{http.StatusForbidden, "CREDIT_NO_ACTIVE_ROUND", "无当前未结清授信轮"}
+		}
+		applied := req.Amount
+		if applied > round.Outstanding {
+			applied = round.Outstanding
+		}
+		record = &model.CreditRecord{UserId: req.UserId, Type: model.CreditRecordTypeRepayment,
+			CycleNo: round.CycleNo, BusinessNo: &req.BusinessNo, AppliedAmount: &applied,
+			Amount: req.Amount, Remark: strings.TrimSpace(req.Remark), OperatorId: c.GetInt("id")}
+		if err := tx.Create(record).Error; err != nil {
+			return err
+		}
+		if round.Outstanding-applied <= 0 {
+			cycleNo := round.CycleNo
+			if err := tx.Create(&model.CreditRecord{UserId: req.UserId, Type: model.CreditRecordTypeSettle,
+				CycleNo: cycleNo, SettleKey: &cycleNo, OperatorId: c.GetInt("id")}).Error; err != nil {
+				return err
+			}
+		}
+		created = true
+		return nil
+	})
+	if err != nil && !isCreditConfirmationError(err) {
+		// 唯一键竞态后离开失败事务；新事务再次通过状态门禁后才能查既有单据。
+		existing, retryErr := creditBusinessRetryAfterGuard(req.UserId, model.CreditRecordTypeRepayment, req.BusinessNo, req.Amount, 0)
+		if retryErr != nil {
+			err = retryErr
+		} else if existing != nil {
+			record, err, created = existing, nil, false
+		}
+	}
+	if err != nil {
+		writeCreditMutationError(c, err)
 		return
 	}
+	if created {
+		recordManageAuditFor(c, req.UserId, "user.credit_repayment", map[string]interface{}{"amount": req.Amount, "record_id": record.Id})
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": record.Id}})
+}
 
-	user, err := model.GetUserById(req.UserId, false)
+// creditDisposalRequest 线下处置只是登记，不发起退款，也不抵扣任何授信轮。
+type creditDisposalRequest struct {
+	UserId     int     `json:"user_id"`
+	BusinessNo string  `json:"business_no"`
+	DisposalNo string  `json:"disposal_no"`
+	Amount     float64 `json:"amount"`
+	Method     string  `json:"method"`
+	Remark     string  `json:"remark"`
+}
+
+type creditDisposalNote struct {
+	Method string `json:"method"`
+	Remark string `json:"remark"`
+}
+
+func CreateCreditDisposal(c *gin.Context) {
+	var req creditDisposalRequest
+	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
+		return
+	}
+	req.BusinessNo, req.DisposalNo = strings.TrimSpace(req.BusinessNo), strings.TrimSpace(req.DisposalNo)
+	if req.UserId <= 0 || req.BusinessNo == "" || req.DisposalNo == "" ||
+		utf8.RuneCountInString(req.BusinessNo) > 64 || utf8.RuneCountInString(req.DisposalNo) > 64 ||
+		math.IsNaN(req.Amount) || math.IsInf(req.Amount, 0) || req.Amount <= 0 || req.Amount > maxCreditRepaymentAmount {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
+		return
+	}
+	note, err := common.Marshal(creditDisposalNote{Method: strings.TrimSpace(req.Method), Remark: strings.TrimSpace(req.Remark)})
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-
-	remark := strings.TrimSpace(req.Remark)
-	if err := model.CreateCreditRecord(&model.CreditRecord{
-		UserId:     user.Id,
-		Type:       model.CreditRecordTypeRepayment,
-		Amount:     req.Amount,
-		Remark:     remark,
-		OperatorId: c.GetInt("id"),
-	}); err != nil {
-		common.ApiError(c, err)
+	var record *model.CreditRecord
+	var parentId int
+	created := false
+	err = model.RunCreditTransaction(req.UserId, func(tx *gorm.DB) error {
+		parentId, created, record = 0, false, nil
+		if err := requireCreditWriteEnabled(tx, req.UserId); err != nil {
+			return err
+		}
+		var source model.CreditRecord
+		if err := tx.Where("user_id = ? AND business_no = ? AND type = ?", req.UserId, req.BusinessNo, model.CreditRecordTypeRepayment).First(&source).Error; err != nil {
+			return err
+		}
+		parentId = source.Id
+		var err error
+		record, err = creditBusinessRetry(tx, req.UserId, model.CreditRecordTypeDisposal, req.DisposalNo, req.Amount, source.Id)
+		if err != nil || record != nil {
+			return err
+		}
+		applied := source.Amount
+		if source.AppliedAmount != nil {
+			applied = *source.AppliedAmount
+		}
+		var disposed float64
+		if err := tx.Model(&model.CreditRecord{}).Where("user_id = ? AND type = ? AND parent_id = ?", req.UserId, model.CreditRecordTypeDisposal, source.Id).
+			Select("COALESCE(SUM(amount), 0)").Scan(&disposed).Error; err != nil {
+			return err
+		}
+		remaining := source.Amount - applied - disposed
+		if remaining <= 0 || req.Amount-remaining > creditAmountTolerance {
+			return &creditWriteError{http.StatusBadRequest, "CREDIT_DISPOSAL_EXCEED", "处置金额超过源单剩余待处理金额"}
+		}
+		record = &model.CreditRecord{UserId: req.UserId, Type: model.CreditRecordTypeDisposal,
+			CycleNo: source.CycleNo, BusinessNo: &req.DisposalNo, ParentId: source.Id,
+			Amount: req.Amount, Remark: string(note), OperatorId: c.GetInt("id")}
+		if err := tx.Create(record).Error; err != nil {
+			return err
+		}
+		created = true
+		return nil
+	})
+	if err != nil && parentId != 0 && !isCreditConfirmationError(err) {
+		existing, retryErr := creditBusinessRetryAfterGuard(req.UserId, model.CreditRecordTypeDisposal, req.DisposalNo, req.Amount, parentId)
+		if retryErr != nil {
+			err = retryErr
+		} else if existing != nil {
+			record, err, created = existing, nil, false
+		}
+	}
+	if err != nil {
+		writeCreditMutationError(c, err)
 		return
 	}
-	recordManageAuditFor(c, user.Id, "user.credit_repayment", map[string]interface{}{
-		"amount": req.Amount,
-	})
-
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"message": "",
-	})
+	if created {
+		recordManageAuditFor(c, req.UserId, "user.credit_disposal", map[string]interface{}{"amount": req.Amount, "record_id": record.Id, "parent_id": parentId})
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "message": "", "data": gin.H{"id": record.Id}})
 }
 
 // creditBackfillRequest 历史数据补录提交体
@@ -471,39 +680,20 @@ type creditBackfillRequest struct {
 func CreateCreditBackfill(c *gin.Context) {
 	var req creditBackfillRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
-	if req.UserId <= 0 {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		return
-	}
-	if req.Type != model.CreditRecordTypeCredit && req.Type != model.CreditRecordTypeRepayment {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		return
-	}
-	if req.Amount <= 0 || req.Amount > maxCreditRepaymentAmount {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		return
-	}
-	if !isCreditDate(req.OccurredAt) {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+	if req.UserId <= 0 ||
+		(req.Type != model.CreditRecordTypeCredit && req.Type != model.CreditRecordTypeRepayment) ||
+		math.IsNaN(req.Amount) || math.IsInf(req.Amount, 0) || req.Amount <= 0 || req.Amount > maxCreditRepaymentAmount ||
+		!isCreditDate(req.OccurredAt) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
 	occurred, err := time.ParseInLocation("2006-01-02", req.OccurredAt, time.Local)
-	if err != nil {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		return
-	}
-	// 不允许补录未来日期：那不是"历史数据"，多半是手误输错年份。
-	if occurred.After(time.Now()) {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
-		return
-	}
-
-	user, err := model.GetUserById(req.UserId, false)
-	if err != nil {
-		common.ApiError(c, err)
+	// 不允许补录未来日期；所有参数校验先于冻结门禁。
+	if err != nil || occurred.After(time.Now()) {
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
 	}
 
@@ -511,18 +701,25 @@ func CreateCreditBackfill(c *gin.Context) {
 	// 取正午可以避开夏令时/时区偏移把日期甩到前一天的边界问题。
 	occurredAt := occurred.Add(12 * time.Hour).Unix()
 
-	if err := model.CreateCreditRecord(&model.CreditRecord{
-		UserId:     user.Id,
-		Type:       req.Type,
-		Amount:     req.Amount,
-		Remark:     strings.TrimSpace(req.Remark),
-		OperatorId: c.GetInt("id"),
-		CreatedAt:  occurredAt,
+	var record model.CreditRecord
+	if err := model.RunCreditTransaction(req.UserId, func(tx *gorm.DB) error {
+		if err := requireCreditWriteEnabled(tx, req.UserId); err != nil {
+			return err
+		}
+		record = model.CreditRecord{
+			UserId:     req.UserId,
+			Type:       req.Type,
+			Amount:     req.Amount,
+			Remark:     strings.TrimSpace(req.Remark),
+			OperatorId: c.GetInt("id"),
+			CreatedAt:  occurredAt,
+		}
+		return model.CreateCreditRecordInTx(tx, &record)
 	}); err != nil {
-		common.ApiError(c, err)
+		writeCreditMutationError(c, err)
 		return
 	}
-	recordManageAuditFor(c, user.Id, "user.credit_backfill", map[string]interface{}{
+	recordManageAuditFor(c, req.UserId, "user.credit_backfill", map[string]interface{}{
 		"type":        req.Type,
 		"amount":      req.Amount,
 		"occurred_at": req.OccurredAt,
@@ -536,10 +733,19 @@ func CreateCreditBackfill(c *gin.Context) {
 
 // creditRecordRow 操作记录弹窗的一行
 type creditRecordRow struct {
-	CreatedAt int64   `json:"created_at"` // unix 秒，前端自行格式化
-	QuotaType string  `json:"quota_type"` // 授信 / 回款
-	Amount    float64 `json:"amount"`     // 金额（¥）
-	Remark    string  `json:"remark"`
+	Id            int      `json:"id"`
+	Type          int      `json:"type"`
+	CycleNo       int      `json:"cycle_no"`
+	BusinessNo    *string  `json:"business_no"`
+	ParentId      int      `json:"parent_id"`
+	AppliedAmount *float64 `json:"applied_amount"`
+	SettleKey     *int     `json:"settle_key"`
+	PendingAmount float64  `json:"pending_amount"`
+	Method        string   `json:"method,omitempty"`
+	CreatedAt     int64    `json:"created_at"` // unix 秒，前端自行格式化
+	QuotaType     string   `json:"quota_type"` // 授信 / 回款 / 结清 / 处置
+	Amount        float64  `json:"amount"`     // 金额（¥）
+	Remark        string   `json:"remark"`
 }
 
 // GetCreditRepaymentRecords 操作记录弹窗：某个用户的授信 / 回款流水，按月份区间过滤。
@@ -551,12 +757,16 @@ func GetCreditRepaymentRecords(c *gin.Context) {
 		return
 	}
 
-	// 弹窗的两个标签分别对应授信记录与回款记录；缺省按授信展示。
+	// 缺省按授信展示，支持完整的业务流水类型。
 	recordType := model.CreditRecordTypeCredit
 	quotaType := model.QuotaTypeCredit
-	if c.Query("type") == "repayment" {
-		recordType = model.CreditRecordTypeRepayment
-		quotaType = model.QuotaTypeRepayment
+	switch c.Query("type") {
+	case "repayment":
+		recordType, quotaType = model.CreditRecordTypeRepayment, model.QuotaTypeRepayment
+	case "settle":
+		recordType, quotaType = model.CreditRecordTypeSettle, "结清"
+	case "disposal":
+		recordType, quotaType = model.CreditRecordTypeDisposal, "处置"
 	}
 
 	// 月份区间 → unix 秒；两侧都可缺省。
@@ -571,14 +781,48 @@ func GetCreditRepaymentRecords(c *gin.Context) {
 		return
 	}
 
+	disposedByParent := make(map[int]float64)
+	if recordType == model.CreditRecordTypeRepayment && len(records) > 0 {
+		parentIds := make([]int, len(records))
+		for i, r := range records {
+			parentIds[i] = r.Id
+		}
+		var disposals []struct {
+			ParentId int
+			Amount   float64
+		}
+		// 待处理余额包含源单的全部处置，不受源单列表的时间筛选限制。
+		if err := model.DB.Model(&model.CreditRecord{}).
+			Where("user_id = ? AND type = ? AND parent_id IN ?", userId, model.CreditRecordTypeDisposal, parentIds).
+			Select("parent_id, SUM(amount) AS amount").Group("parent_id").Scan(&disposals).Error; err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		for _, d := range disposals {
+			disposedByParent[d.ParentId] = d.Amount
+		}
+	}
 	rows := make([]creditRecordRow, 0, len(records))
 	for _, r := range records {
-		rows = append(rows, creditRecordRow{
-			CreatedAt: r.CreatedAt,
-			QuotaType: quotaType,
-			Amount:    r.Amount,
-			Remark:    r.Remark,
-		})
+		row := creditRecordRow{
+			Id: r.Id, Type: r.Type, CycleNo: r.CycleNo, BusinessNo: r.BusinessNo,
+			ParentId: r.ParentId, AppliedAmount: r.AppliedAmount, SettleKey: r.SettleKey,
+			CreatedAt: r.CreatedAt, QuotaType: quotaType, Amount: r.Amount, Remark: r.Remark,
+		}
+		if r.Type == model.CreditRecordTypeRepayment {
+			applied := r.Amount
+			if r.AppliedAmount != nil {
+				applied = *r.AppliedAmount
+			}
+			row.PendingAmount = r.Amount - applied - disposedByParent[r.Id]
+		}
+		if r.Type == model.CreditRecordTypeDisposal {
+			var note creditDisposalNote
+			if common.UnmarshalJsonStr(r.Remark, &note) == nil {
+				row.Method, row.Remark = note.Method, note.Remark
+			}
+		}
+		rows = append(rows, row)
 	}
 
 	c.JSON(http.StatusOK, gin.H{
@@ -694,30 +938,32 @@ func (a *creditAmounts) add(other creditAmounts) {
 
 // sumCreditReceivable 返回两个「全时间总额」口径的卡片值：剩余应收、未回款授信金额。
 //
-//	剩余应收         = 所有授信用户的累计消耗 - 总回款，不为负
-//	未回款授信金额   = 总授信 - 总回款，不为负
+//	剩余应收         = 逐用户 (累计消耗 - 回款)，每用户小于 0 钳制为 0 后再求和（与汇总表口径一致）
+//	未结清授信金额   = 逐用户 (授信 - 核销额)，每用户小于 0 钳制为 0 后再求和（与汇总表/月度同口径）
 //
 // 两者都不参与时间筛选，共用同一次 credit_records 的两列聚合。
 // creditUserIds 是有过任何授信 / 回款记录的用户（GetCreditRecordUserIds），与授信表格同一口径。
 func sumCreditReceivable(creditUserIds []int) (receivable, outstanding float64, err error) {
-	totals, err := model.SumCreditTotals()
+	byUser, err := model.SumCreditByUsers(nil)
 	if err != nil {
 		return 0, 0, err
 	}
-	if outstanding = totals.TotalCredit - totals.TotalRepayment; outstanding < 0 {
-		outstanding = 0
+	for _, agg := range byUser {
+		// 超回未结清逐用户钳制为 0，再求和，与汇总表/月度口径一致。
+		if v := agg.TotalCredit - agg.TotalApplied; v > 0 {
+			outstanding += v
+		}
 	}
 
 	consumptionMap, err := sumCreditConsumptionByUsers("", time.Now().Format("2006-01-02"), creditUserIds)
 	if err != nil {
 		return 0, 0, err
 	}
-	var consumption float64
-	for _, amount := range consumptionMap {
-		consumption += amount
-	}
-	if receivable = consumption - totals.TotalRepayment; receivable < 0 {
-		receivable = 0
+	for uid, amount := range consumptionMap {
+		// 剩余应收逐用户钳零后求和，与汇总表口径一致。
+		if v := amount - byUser[uid].TotalRepayment; v > 0 {
+			receivable += v
+		}
 	}
 	return receivable, outstanding, nil
 }
@@ -726,7 +972,7 @@ func sumCreditReceivable(creditUserIds []int) (receivable, outstanding float64, 
 // （与「新用户统计」总消耗额同口径，不乘支付价格）。startDate 为空表示不设起点（全时间）。
 //
 // 历史段走 vip_daily_consumptions（WHERE user_id IN (授信用户)，走 user_id 索引，
-// 扫到的行数 = 授信用户数 × 天数，与表总量无关），今天那段回 logs 实时补。
+// 扫到的行数 = 授信用户数 × 天数，与表总量无关），取 credited_quota（ClickHouse 取 quota）；今天查快照侧表。
 func sumCreditConsumptionByUsers(startDate, endDate string, userIds []int) (map[int]float64, error) {
 	quotaMap := make(map[int]int64)
 	result := make(map[int]float64)
@@ -752,7 +998,12 @@ func sumCreditConsumptionByUsers(startDate, endDate string, userIds []int) (map[
 			Total  int64
 		}
 		var rows []row
-		if err := tx.Select("user_id, COALESCE(SUM(quota), 0) AS total").
+		// ClickHouse 老库历史行 credited_quota 未回填时保持 0，直接沿用旧 quota 口径。
+		selectExpr := "user_id, COALESCE(SUM(credited_quota), 0) AS total"
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			selectExpr = "user_id, COALESCE(SUM(quota), 0) AS total"
+		}
+		if err := tx.Select(selectExpr).
 			Group("user_id").
 			Scan(&rows).Error; err != nil {
 			return nil, err
@@ -779,19 +1030,27 @@ func sumCreditConsumptionByUsers(startDate, endDate string, userIds []int) (map[
 	return result, nil
 }
 
-// sumTodayConsumptionByUsers 从 logs 实时按用户聚合净消耗 quota（扣除异步任务差额退款），
-// 口径与 cron 落进 vip_daily_consumptions.quota 的一致。
+// sumTodayConsumptionByUsers 从 LOG_DB 快照侧表按用户聚合净额（退款已为负），
+// 与日汇总 credited_quota 同源；ClickHouse 不创建授信侧表，回退到原 logs 口径。
 func sumTodayConsumptionByUsers(startTs, endTs int64, userIds []int) (map[int]int64, error) {
 	type row struct {
 		UserId int
 		Total  int64
 	}
 	var rows []row
-	if err := model.LOG_DB.Model(&model.Log{}).
-		Where("type IN ?", model.NetQuotaSumTypes()).
+	if len(userIds) == 0 {
+		return map[int]int64{}, nil
+	}
+	query := model.LOG_DB.Model(&model.CreditLogSnapshot{})
+	selectExpr := "user_id, COALESCE(SUM(quota), 0) AS total"
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		query = model.LOG_DB.Model(&model.Log{}).Where("type IN ?", model.NetQuotaSumTypes())
+		selectExpr = "user_id, " + model.NetQuotaSumExpr() + " AS total"
+	}
+	if err := query.
 		Where("user_id IN ?", userIds).
 		Where("created_at >= ? AND created_at <= ?", startTs, endTs).
-		Select("user_id, " + model.NetQuotaSumExpr() + " AS total").
+		Select(selectExpr).
 		Group("user_id").
 		Scan(&rows).Error; err != nil {
 		return nil, err
@@ -996,6 +1255,18 @@ type creditSummaryRow struct {
 	Receivable         float64 `json:"receivable"`           // 剩余应收金额 = 总授信消耗 - 总回款，不为负
 }
 
+// creditCurrentSummaryRow 是 current 视图的响应投影；消耗与应收不可按轮归属，故不声明字段。
+type creditCurrentSummaryRow struct {
+	UserId             int     `json:"user_id"`
+	Username           string  `json:"username"`
+	DisplayName        string  `json:"display_name"`
+	BusinessChannel    string  `json:"business_channel"`
+	InviterDisplayName string  `json:"inviter_display_name"`
+	TotalCredit        float64 `json:"total_credit"`
+	TotalRepayment     float64 `json:"total_repayment"`
+	Outstanding        float64 `json:"outstanding"`
+}
+
 // creditSummarySortKeys 汇总表可排序的列（前端 sort_by 取值）→ 取值函数。
 // 白名单之外的 sort_by 一律回落到默认的 id DESC。
 var creditSummarySortKeys = map[string]func(r creditSummaryRow) float64{
@@ -1019,14 +1290,34 @@ func GetCreditDetailsSummary(c *gin.Context) {
 	page, pageSize := parseCreditPagination(c)
 
 	// 1. 候选行 = 有过授信/回款流水的用户，再按用户名与归属筛选。
-	recordUserIds, err := model.GetCreditRecordUserIds()
+	// 仅当前授信视图切换为当前仍有未结清轮次的用户；缺省/未知值沿用原候选集合。
+	currentView := c.Query("view") == "current"
+	var recordUserIds []int
+	var err error
+	if currentView {
+		recordUserIds, err = model.GetActiveCreditedUserIds()
+	} else {
+		recordUserIds, err = model.GetCreditRecordUserIds()
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	if len(recordUserIds) == 0 {
-		writeCreditSummaryEmpty(c, page, pageSize)
-		return
+	var amountMap map[int]model.CreditAggregate
+	if currentView {
+		amountMap, err = model.SumActiveCreditByUsers(recordUserIds)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		if len(amountMap) == 0 {
+			writeCreditSummaryEmpty(c, page, pageSize, true)
+			return
+		}
+		recordUserIds = make([]int, 0, len(amountMap))
+		for userID := range amountMap {
+			recordUserIds = append(recordUserIds, userID)
+		}
 	}
 
 	userTx, ok := applyCreditUserFilter(c, username, channels, salesList)
@@ -1034,7 +1325,7 @@ func GetCreditDetailsSummary(c *gin.Context) {
 		return
 	}
 	if userTx == nil {
-		writeCreditSummaryEmpty(c, page, pageSize)
+		writeCreditSummaryEmpty(c, page, pageSize, currentView)
 		return
 	}
 
@@ -1047,7 +1338,7 @@ func GetCreditDetailsSummary(c *gin.Context) {
 		return
 	}
 	if len(users) == 0 {
-		writeCreditSummaryEmpty(c, page, pageSize)
+		writeCreditSummaryEmpty(c, page, pageSize, currentView)
 		return
 	}
 	matchedIds := make([]int, len(users))
@@ -1055,16 +1346,23 @@ func GetCreditDetailsSummary(c *gin.Context) {
 		matchedIds[i] = u.Id
 	}
 
-	// 2. 授信 / 回款来自 credit_records，消耗为全时间（汇总表 + 今天 logs）
-	amountMap, err := model.SumCreditByUsers(matchedIds)
+	// 2. 授信 / 回款来自 credit_records；current 只聚合当前有效轮，且不查询不可按轮归属的消耗。
+	if currentView {
+		// 已在用户资料查询前聚合，避免查询期间产生幽灵行。
+	} else {
+		amountMap, err = model.SumCreditByUsers(matchedIds)
+	}
 	if err != nil {
 		common.ApiError(c, err)
 		return
 	}
-	consumptionMap, err := sumCreditConsumptionByUsers("", time.Now().Format("2006-01-02"), matchedIds)
-	if err != nil {
-		common.ApiError(c, err)
-		return
+	consumptionMap := make(map[int]float64)
+	if !currentView {
+		consumptionMap, err = sumCreditConsumptionByUsers("", time.Now().Format("2006-01-02"), matchedIds)
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
 	}
 
 	// 3. 组装全部行；汇总条统计整个筛选范围（不是当前页）
@@ -1073,7 +1371,8 @@ func GetCreditDetailsSummary(c *gin.Context) {
 	var summaryCredit, summaryRepayment, summaryOutstanding, summaryConsumption, summaryReceivable float64
 	for _, u := range users {
 		amt := amountMap[u.Id]
-		outstanding := amt.TotalCredit - amt.TotalRepayment
+		outstanding := amt.TotalCredit - amt.TotalApplied
+		// 超回未结清钳制为 0，与顶部口径一致。
 		if outstanding < 0 {
 			outstanding = 0
 		}
@@ -1121,6 +1420,35 @@ func GetCreditDetailsSummary(c *gin.Context) {
 		end = len(allRows)
 	}
 
+	if currentView {
+		currentRows := make([]creditCurrentSummaryRow, 0, end-start)
+		for _, row := range allRows[start:end] {
+			currentRows = append(currentRows, creditCurrentSummaryRow{
+				UserId:             row.UserId,
+				Username:           row.Username,
+				DisplayName:        row.DisplayName,
+				BusinessChannel:    row.BusinessChannel,
+				InviterDisplayName: row.InviterDisplayName,
+				TotalCredit:        row.TotalCredit,
+				TotalRepayment:     row.TotalRepayment,
+				Outstanding:        row.Outstanding,
+			})
+		}
+		c.JSON(http.StatusOK, gin.H{
+			"success": true,
+			"data": gin.H{
+				"rows":                currentRows,
+				"total":               total,
+				"page":                page,
+				"page_size":           pageSize,
+				"summary_credit":      summaryCredit,
+				"summary_repayment":   summaryRepayment,
+				"summary_outstanding": summaryOutstanding,
+			},
+		})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
@@ -1138,21 +1466,21 @@ func GetCreditDetailsSummary(c *gin.Context) {
 }
 
 // writeCreditSummaryEmpty 返回汇总表的空结果。
-func writeCreditSummaryEmpty(c *gin.Context, page, pageSize int) {
-	c.JSON(http.StatusOK, gin.H{
-		"success": true,
-		"data": gin.H{
-			"rows":                []creditSummaryRow{},
-			"total":               int64(0),
-			"page":                page,
-			"page_size":           pageSize,
-			"summary_credit":      0.0,
-			"summary_repayment":   0.0,
-			"summary_outstanding": 0.0,
-			"summary_consumption": 0.0,
-			"summary_receivable":  0.0,
-		},
-	})
+func writeCreditSummaryEmpty(c *gin.Context, page, pageSize int, currentView bool) {
+	data := gin.H{
+		"rows":                []creditSummaryRow{},
+		"total":               int64(0),
+		"page":                page,
+		"page_size":           pageSize,
+		"summary_credit":      0.0,
+		"summary_repayment":   0.0,
+		"summary_outstanding": 0.0,
+	}
+	if !currentView {
+		data["summary_consumption"] = 0.0
+		data["summary_receivable"] = 0.0
+	}
+	c.JSON(http.StatusOK, gin.H{"success": true, "data": data})
 }
 
 // applyCreditUserFilter 构造带「用户名 / 归属渠道 / 归属销售」筛选的 users 查询。
@@ -1290,17 +1618,19 @@ func GetCreditDetailsMonthly(c *gin.Context) {
 	for _, u := range users {
 		hist := historyMap[u.Id]
 		runningCredit := hist.TotalCredit
-		runningRepayment := hist.TotalRepayment
+		runningApplied := hist.TotalApplied
 
 		for _, m := range months {
 			amt := amountMap[creditMonthKey{m, u.Id}]
-			beginningOut := runningCredit - runningRepayment
+			beginningOut := runningCredit - runningApplied
+			// 超回未结清钳制为 0，与顶部口径一致。
 			if beginningOut < 0 {
 				beginningOut = 0
 			}
 			runningCredit += amt.TotalCredit
-			runningRepayment += amt.TotalRepayment
-			endingOut := runningCredit - runningRepayment
+			runningApplied += amt.TotalApplied
+			endingOut := runningCredit - runningApplied
+			// 超回未结清钳制为 0，与顶部口径一致。
 			if endingOut < 0 {
 				endingOut = 0
 			}
@@ -1384,7 +1714,7 @@ type creditMonthKey struct {
 }
 
 // sumCreditConsumptionByUserMonth 按 (月份, 用户) 聚合 [startMonth, endMonth] 内的净消耗，
-// 折算为 quota / QuotaPerUnit。历史走 vip_daily_consumptions，今天（若落在区间内）回 logs 补进当月。
+// 折算为 quota / QuotaPerUnit。历史取 credited_quota（ClickHouse 取 quota），今天（若在区间内）从快照侧表补进当月。
 // SUBSTR(stat_date, 1, 7) 在 SQLite / MySQL / PostgreSQL 上语义一致（stat_date 是定长 YYYY-MM-DD 字符串）。
 func sumCreditConsumptionByUserMonth(startMonth, endMonth string, userIds []int) (map[creditMonthKey]float64, error) {
 	quotaMap := make(map[creditMonthKey]int64)
@@ -1406,10 +1736,15 @@ func sumCreditConsumptionByUserMonth(startMonth, endMonth string, userIds []int)
 			Total  int64
 		}
 		var rows []row
+		// ClickHouse 老库历史行 credited_quota 未回填时保持 0，直接沿用旧 quota 口径。
+		selectExpr := "SUBSTR(stat_date, 1, 7) AS month, user_id, COALESCE(SUM(credited_quota), 0) AS total"
+		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+			selectExpr = "SUBSTR(stat_date, 1, 7) AS month, user_id, COALESCE(SUM(quota), 0) AS total"
+		}
 		if err := model.DB.Model(&model.VipDailyConsumption{}).
 			Where("user_id IN ?", userIds).
 			Where("stat_date >= ? AND stat_date <= ?", histStart, histEnd).
-			Select("SUBSTR(stat_date, 1, 7) AS month, user_id, COALESCE(SUM(quota), 0) AS total").
+			Select(selectExpr).
 			Group("SUBSTR(stat_date, 1, 7), user_id").
 			Scan(&rows).Error; err != nil {
 			return nil, err

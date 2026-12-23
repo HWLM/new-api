@@ -164,6 +164,12 @@ func taskAdjustTokenQuota(ctx context.Context, task *model.Task, delta int) {
 // taskBillingOther 从 task 的 BillingContext 构建日志 Other 字段。
 func taskBillingOther(task *model.Task) map[string]interface{} {
 	other := make(map[string]interface{})
+	if snapshot := task.PrivateData.CreditSnapshot; snapshot != nil {
+		other["credit_snapshot"] = *snapshot
+		if snapshot.CaptureFailed {
+			other["credit_snapshot_capture_failed"] = true
+		}
+	}
 	if bc := task.PrivateData.BillingContext; bc != nil {
 		other["model_price"] = bc.ModelPrice
 		if bc.ModelRatio > 0 {

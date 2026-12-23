@@ -216,6 +216,9 @@ func InitDB() (err error) {
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
 		if !common.IsMasterNode {
+			if os.Getenv("LOG_SQL_DSN") == "" {
+				return ensureCreditLogSnapshotTable(DB)
+			}
 			return nil
 		}
 		if common.UsingMainDatabase(common.DatabaseTypeMySQL) {
@@ -235,7 +238,12 @@ func InitLogDB() (err error) {
 		LOG_DB = DB
 		common.SetLogDatabaseType(common.MainDatabaseType())
 		initCol()
-		return
+		if common.IsMasterNode {
+			if err = migrateLogTableCheckOnlyDB(DB); err != nil {
+				return err
+			}
+		}
+		return ensureCreditLogSnapshotTable(DB)
 	}
 	db, dbType, err := chooseDB("LOG_SQL_DSN", true)
 	if err == nil {
@@ -260,6 +268,9 @@ func InitLogDB() (err error) {
 		sqlDB.SetConnMaxLifetime(time.Second * time.Duration(common.GetEnvOrDefault("SQL_MAX_LIFETIME", 60)))
 
 		if !common.IsMasterNode {
+			if err := ensureCreditLogSnapshotTable(LOG_DB); err != nil {
+				return err
+			}
 			return nil
 		}
 		common.SysLog("database migration started")
@@ -269,6 +280,16 @@ func InitLogDB() (err error) {
 		common.FatalLog(err)
 	}
 	return err
+}
+
+func ensureCreditLogSnapshotTable(db *gorm.DB) error {
+	if db == nil || common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return nil
+	}
+	if !db.Migrator().HasTable(&CreditLogSnapshot{}) {
+		return db.AutoMigrate(&CreditLogSnapshot{})
+	}
+	return nil
 }
 
 func migrateDB() error {
@@ -293,7 +314,6 @@ func migrateDB() error {
 		&Option{},
 		&Redemption{},
 		&Ability{},
-		&Log{},
 		&Midjourney{},
 		&TopUp{},
 		&QuotaData{},
@@ -344,6 +364,11 @@ func migrateDB() error {
 	)
 	if err != nil {
 		return err
+	}
+	if os.Getenv("LOG_SQL_DSN") == "" {
+		if err := DB.AutoMigrate(&CreditLogSnapshot{}); err != nil {
+			return err
+		}
 	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
@@ -421,7 +446,6 @@ func migrateDBFast() error {
 		{&Option{}, "Option"},
 		{&Redemption{}, "Redemption"},
 		{&Ability{}, "Ability"},
-		{&Log{}, "Log"},
 		{&Midjourney{}, "Midjourney"},
 		{&TopUp{}, "TopUp"},
 		{&QuotaData{}, "QuotaData"},
@@ -475,6 +499,11 @@ func migrateDBFast() error {
 			return err
 		}
 	}
+	if os.Getenv("LOG_SQL_DSN") == "" {
+		if err := DB.AutoMigrate(&CreditLogSnapshot{}); err != nil {
+			return err
+		}
+	}
 	if err := InitializeUserAuthVersions(); err != nil {
 		return err
 	}
@@ -521,16 +550,28 @@ func migrateLOGDB() error {
 // ACCESS EXCLUSIVE 锁或阻塞写入。模型与线上不一致的地方只记录日志，
 // 由运维在低峰期手工处理。表不存在时仍走 AutoMigrate，全新库会连同索引一次建好。
 func migrateLogTableCheckOnly() error {
-	if !LOG_DB.Migrator().HasTable(&Log{}) {
-		return LOG_DB.AutoMigrate(&Log{})
+	if os.Getenv("LOG_SQL_DSN") != "" {
+		if !LOG_DB.Migrator().HasTable(&CreditLogSnapshot{}) {
+			if err := LOG_DB.AutoMigrate(&CreditLogSnapshot{}); err != nil {
+				return err
+			}
+		}
+	}
+	return migrateLogTableCheckOnlyDB(LOG_DB)
+}
+
+// migrateLogTableCheckOnlyDB 保留既有 logs 结构；仅全新库创建日志表。
+func migrateLogTableCheckOnlyDB(db *gorm.DB) error {
+	if !db.Migrator().HasTable(&Log{}) {
+		return db.AutoMigrate(&Log{})
 	}
 
-	stmt := &gorm.Statement{DB: LOG_DB}
+	stmt := &gorm.Statement{DB: db}
 	if err := stmt.Parse(&Log{}); err != nil {
 		return err
 	}
 
-	columnTypes, err := LOG_DB.Migrator().ColumnTypes(&Log{})
+	columnTypes, err := db.Migrator().ColumnTypes(&Log{})
 	if err != nil {
 		return err
 	}
@@ -554,7 +595,7 @@ func migrateLogTableCheckOnly() error {
 		}
 	}
 
-	migrator := LOG_DB.Migrator()
+	migrator := db.Migrator()
 	for _, index := range stmt.Schema.ParseIndexes() {
 		if !migrator.HasIndex(&Log{}, index.Name) {
 			common.SysError("logs table is missing index " + index.Name + "; create it manually with CREATE INDEX CONCURRENTLY during off-peak hours")

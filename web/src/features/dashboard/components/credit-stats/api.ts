@@ -4,14 +4,22 @@ Copyright (C) 2023-2026 QuantumNous
 For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
+import {
+  CreditMutationError,
+  normalizeCreditError,
+} from './lib/credit-mutation-error'
 import type {
   AmountDetailsFilter,
   AmountDetailsResponse,
   CreditBackfillPayload,
+  CreditDisposalPayload,
   CreditMonthlyFilter,
   CreditMonthlyListResp,
   CreditRecordsFilter,
   CreditRecordsResp,
+  CreditMutationResult,
+  CreditConfirmationConfirmPayload,
+  CreditConfirmationResponse,
   CreditRepaymentPayload,
   CreditSummary,
   CreditSummaryFilter,
@@ -21,7 +29,24 @@ import type {
   CreditTrendResp,
 } from './types'
 
-type ApiResp<T> = { success: boolean; message?: string; data: T }
+type ApiResp<T> = {
+  success: boolean
+  code?: string
+  message?: string
+  data: T
+}
+
+type ApiMutationResp = {
+  success: boolean
+  code?: string
+  message?: string
+}
+
+function throwCreditMutationError(data: ApiMutationResp): void {
+  if (!data.success) {
+    throw new CreditMutationError(data.code ?? '', data.message ?? '')
+  }
+}
 
 // channel / sales 多选 → join(',') 拼成单 value，后端 splitCSV 还原数组。
 function appendMultiSelect(
@@ -41,6 +66,60 @@ function appendPagination(
 ): void {
   if (filter.page) params.page = String(filter.page)
   if (filter.page_size) params.page_size = String(filter.page_size)
+}
+
+export async function fetchCreditConfirmation(): Promise<CreditConfirmationResponse> {
+  try {
+    const res = await api.get<ApiResp<CreditConfirmationResponse>>(
+      '/api/credit_stats/confirmation',
+      { skipBusinessError: true, skipErrorHandler: true }
+    )
+    throwCreditMutationError(res.data)
+    return res.data.data
+  } catch (error) {
+    throw normalizeCreditError(error)
+  }
+}
+
+export async function freezeCreditConfirmation(): Promise<void> {
+  try {
+    const res = await api.post<ApiResp<null>>(
+      '/api/credit_stats/confirmation/freeze',
+      undefined,
+      { skipBusinessError: true, skipErrorHandler: true }
+    )
+    throwCreditMutationError(res.data)
+  } catch (error) {
+    throw normalizeCreditError(error)
+  }
+}
+
+export async function confirmCreditConfirmation(
+  payload: CreditConfirmationConfirmPayload
+): Promise<void> {
+  try {
+    const res = await api.post<ApiResp<null>>(
+      '/api/credit_stats/confirmation/confirm',
+      payload,
+      { skipBusinessError: true, skipErrorHandler: true }
+    )
+    throwCreditMutationError(res.data)
+  } catch (error) {
+    throw normalizeCreditError(error)
+  }
+}
+
+export async function enableCreditConfirmation(): Promise<void> {
+  try {
+    const res = await api.post<ApiResp<null>>(
+      '/api/credit_stats/confirmation/enable',
+      undefined,
+      { skipBusinessError: true, skipErrorHandler: true }
+    )
+    throwCreditMutationError(res.data)
+  } catch (error) {
+    throw normalizeCreditError(error)
+  }
 }
 
 export async function fetchCreditSummary(
@@ -80,6 +159,7 @@ export async function fetchCreditDetailsSummary(
   const params: Record<string, string> = {}
   appendMultiSelect(params, filter)
   appendPagination(params, filter)
+  if (filter.view === 'current') params.view = 'current'
   if (filter.sort_by) {
     params.sort_by = filter.sort_by
     params.sort_dir = filter.sort_dir ?? 'desc'
@@ -126,8 +206,34 @@ export async function fetchCreditRecords(
 
 export async function createCreditRepayment(
   payload: CreditRepaymentPayload
-): Promise<void> {
-  await api.post('/api/credit_stats/repayment', payload)
+): Promise<CreditMutationResult> {
+  try {
+    const res = await api.post<ApiResp<CreditMutationResult>>(
+      '/api/credit_stats/repayment',
+      payload,
+      { skipBusinessError: true, skipErrorHandler: true }
+    )
+    throwCreditMutationError(res.data)
+    return res.data.data
+  } catch (error) {
+    throw normalizeCreditError(error)
+  }
+}
+
+export async function createCreditDisposal(
+  payload: CreditDisposalPayload
+): Promise<CreditMutationResult> {
+  try {
+    const res = await api.post<ApiResp<CreditMutationResult>>(
+      '/api/credit_stats/disposal',
+      payload,
+      { skipBusinessError: true, skipErrorHandler: true }
+    )
+    throwCreditMutationError(res.data)
+    return res.data.data
+  } catch (error) {
+    throw normalizeCreditError(error)
+  }
 }
 
 export async function fetchAmountDetails(
@@ -149,5 +255,14 @@ export async function fetchAmountDetails(
 export async function createCreditBackfill(
   payload: CreditBackfillPayload
 ): Promise<void> {
-  await api.post('/api/credit_stats/backfill', payload)
+  try {
+    const res = await api.post<ApiResp<null>>(
+      '/api/credit_stats/backfill',
+      payload,
+      { skipBusinessError: true, skipErrorHandler: true }
+    )
+    throwCreditMutationError(res.data)
+  } catch (error) {
+    throw normalizeCreditError(error)
+  }
 }

@@ -75,7 +75,10 @@ const queryClient = new QueryClient({
       staleTime: 10 * 1000, // 10s
     },
     mutations: {
-      onError: (error) => {
+      onError: (error, _variables, _onMutateResult, context) => {
+        if (context?.meta?.skipGlobalError) {
+          return;
+        }
         handleServerError(error);
 
         if (error instanceof AxiosError) {

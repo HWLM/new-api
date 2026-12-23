@@ -151,6 +151,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/self/groups", controller.GetUserGroups)
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/self/quota-history", controller.GetSelfQuotaHistory)
+				selfRoute.GET("/credit/statement", controller.GetCreditStatement)
 				selfRoute.GET("/models", controller.GetUserModels)
 				selfRoute.PUT("/self", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateSelf)
 				selfRoute.DELETE("/self", controller.DeleteSelf)
@@ -457,6 +458,10 @@ func SetApiRouter(router *gin.Engine) {
 		creditStatsRoute := apiRouter.Group("/credit_stats")
 		creditStatsRoute.Use(middleware.AdminAuth())
 		{
+			creditStatsRoute.GET("/confirmation", controller.GetCreditConfirmation)
+			creditStatsRoute.POST("/confirmation/freeze", middleware.RequirePermission(authz.CreditStatsConfirmationEdit), controller.FreezeCreditConfirmation)
+			creditStatsRoute.POST("/confirmation/confirm", middleware.RequirePermission(authz.CreditStatsConfirmationEdit), controller.ConfirmCreditConfirmation)
+			creditStatsRoute.POST("/confirmation/enable", middleware.RequirePermission(authz.CreditStatsConfirmationEdit), controller.EnableCreditConfirmation)
 			creditStatsRoute.GET("/summary", controller.GetCreditStatsSummary)
 			creditStatsRoute.GET("/trend", controller.GetCreditStatsTrend)
 			creditStatsRoute.GET("/details_summary", controller.GetCreditDetailsSummary)
@@ -464,6 +469,7 @@ func SetApiRouter(router *gin.Engine) {
 			creditStatsRoute.GET("/records", controller.GetCreditRepaymentRecords)
 			creditStatsRoute.GET("/amount_details", controller.GetCreditAmountDetails)
 			creditStatsRoute.POST("/repayment", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditRepayment)
+			creditStatsRoute.POST("/disposal", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditDisposal)
 			creditStatsRoute.POST("/backfill", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditBackfill)
 		}
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)

@@ -86,6 +86,22 @@ export type CompareWindow = {
 }
 
 // 明细数据表
+export type DetailsSortKey =
+  | ''
+  | 'created'
+  | 'username'
+  | 'display_name'
+  | 'last_consume'
+  | 'last_recharge'
+  | 'requests'
+  | 'tokens'
+  | 'recharge'
+  | 'credit'
+  | 'repayment'
+  | 'consumed'
+  | 'remaining'
+  | 'date'
+
 export type DetailsFilter = {
   username?: string
   channel?: string[]      // 归属渠道（inviter.business_channel）
@@ -96,7 +112,7 @@ export type DetailsFilter = {
   last_consume_date_from?: string // YYYY-MM-DD
   page?: number
   page_size?: number
-  sort_by?: string
+  sort_by?: DetailsSortKey
   sort_dir?: 'asc' | 'desc'
 }
 
@@ -116,6 +132,7 @@ export type DetailsRow = {
   total_tokens: number
   total_recharge_cny: number
   total_credit_cny: number
+  total_repayment_cny: number
   total_consumed_usd: number
   remaining_usd: number
 }
@@ -139,7 +156,7 @@ export type DetailsDailyFilter = {
   is_credited?: '' | '0' | '1'
   page?: number
   page_size?: number
-  sort_by?: string
+  sort_by?: DetailsSortKey
   sort_dir?: 'asc' | 'desc'
 }
 
@@ -163,6 +180,8 @@ export type DetailsDailyRow = {
   daily_recharge_cny?: number
   // 当天管理员"调整额度-授信"录入金额（¥ 人民币）；无授信时可能缺省
   daily_credit_cny?: number
+  // 当天管理员录入的回款金额；无回款时可能缺省
+  daily_repayment_cny?: number | null
 }
 
 export type DetailsDailyResp = {
@@ -174,6 +193,7 @@ export type DetailsDailyResp = {
   total_consumed_usd: number
   total_recharge_cny: number
   total_credit_cny: number
+  total_repayment_cny: number
 }
 
 // 「当日统计」filter / resp —— 行结构复用 DetailsDailyRow

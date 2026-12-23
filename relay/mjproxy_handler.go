@@ -26,6 +26,22 @@ import (
 	"github.com/gin-gonic/gin"
 )
 
+func marshalCreditSnapshot(info *relaycommon.RelayInfo) string {
+	if info == nil {
+		return ""
+	}
+	data, err := common.Marshal(map[string]interface{}{
+		"cycle_no":       info.CreditCycleNo,
+		"credited":       info.CreditedAtStart,
+		"capture_failed": info.CreditSnapshotCaptureFailed,
+	})
+	if err != nil {
+		common.SysLog("error marshaling Midjourney credit snapshot: " + err.Error())
+		return ""
+	}
+	return string(data)
+}
+
 func RelayMidjourneyImage(c *gin.Context) {
 	taskId := c.Param("id")
 	midjourneyTask := model.GetByOnlyMJId(taskId)
@@ -228,15 +244,16 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	requestURL := getMjRequestPath(c.Request.URL.String())
 	baseURL := c.GetString("base_url")
 	fullRequestURL := fmt.Sprintf("%s%s", baseURL, requestURL)
+	service.EnsureCreditSnapshot(c, info)
 	mjResp, _, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		return &mjResp.Response
 	}
 	defer func() {
 		if mjResp.StatusCode == 200 && mjResp.Response.Code == 1 {
-			err := service.PostConsumeQuota(info, priceData.Quota, 0, true)
-			if err != nil {
+			if err := service.PostConsumeQuota(info, priceData.Quota, 0, true); err != nil {
 				common.SysLog("error consuming token remain quota: " + err.Error())
+				return
 			}
 
 			tokenName := c.GetString("token_name")
@@ -260,23 +277,24 @@ func RelaySwapFace(c *gin.Context, info *relaycommon.RelayInfo) *dto.MidjourneyR
 	}()
 	midjResponse := &mjResp.Response
 	midjourneyTask := &model.Midjourney{
-		UserId:      info.UserId,
-		Code:        midjResponse.Code,
-		Action:      constant.MjActionSwapFace,
-		MjId:        midjResponse.Result,
-		Prompt:      "InsightFace",
-		PromptEn:    "",
-		Description: midjResponse.Description,
-		State:       "",
-		SubmitTime:  info.StartTime.UnixNano() / int64(time.Millisecond),
-		StartTime:   time.Now().UnixNano() / int64(time.Millisecond),
-		FinishTime:  0,
-		ImageUrl:    "",
-		Status:      "",
-		Progress:    "0%",
-		FailReason:  "",
-		ChannelId:   c.GetInt("channel_id"),
-		Quota:       priceData.Quota,
+		UserId:             info.UserId,
+		Code:               midjResponse.Code,
+		Action:             constant.MjActionSwapFace,
+		MjId:               midjResponse.Result,
+		Prompt:             "InsightFace",
+		PromptEn:           "",
+		Description:        midjResponse.Description,
+		State:              "",
+		SubmitTime:         info.StartTime.UnixNano() / int64(time.Millisecond),
+		StartTime:          time.Now().UnixNano() / int64(time.Millisecond),
+		FinishTime:         0,
+		ImageUrl:           "",
+		Status:             "",
+		Progress:           "0%",
+		FailReason:         "",
+		ChannelId:          c.GetInt("channel_id"),
+		Quota:              priceData.Quota,
+		CreditSnapshotJSON: marshalCreditSnapshot(info),
 	}
 	err = midjourneyTask.Insert()
 	if err != nil {
@@ -535,6 +553,7 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 		}
 	}
 
+	service.EnsureCreditSnapshot(c, relayInfo)
 	midjResponseWithStatus, responseBody, err := service.DoMidjourneyHttpRequest(c, time.Second*60, fullRequestURL)
 	if err != nil {
 		return &midjResponseWithStatus.Response
@@ -543,9 +562,9 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 
 	defer func() {
 		if consumeQuota && midjResponseWithStatus.StatusCode == 200 {
-			err := service.PostConsumeQuota(relayInfo, priceData.Quota, 0, true)
-			if err != nil {
+			if err := service.PostConsumeQuota(relayInfo, priceData.Quota, 0, true); err != nil {
 				common.SysLog("error consuming token remain quota: " + err.Error())
+				return
 			}
 			tokenName := c.GetString("token_name")
 			logContent := fmt.Sprintf("模型固定价格 %.2f，分组倍率 %.2f，操作 %s，ID %s", priceData.ModelPrice, priceData.GroupRatioInfo.GroupRatio, midjRequest.Action, midjResponse.Result)
@@ -575,23 +594,24 @@ func RelayMidjourneySubmit(c *gin.Context, relayInfo *relaycommon.RelayInfo) *dt
 	// 24-prompt包含敏感词 {"code":24,"description":"可能包含敏感词","properties":{"promptEn":"nude body","bannedWord":"nude"}}
 	// other: 提交错误，description为错误描述
 	midjourneyTask := &model.Midjourney{
-		UserId:      relayInfo.UserId,
-		Code:        midjResponse.Code,
-		Action:      midjRequest.Action,
-		MjId:        midjResponse.Result,
-		Prompt:      midjRequest.Prompt,
-		PromptEn:    "",
-		Description: midjResponse.Description,
-		State:       "",
-		SubmitTime:  time.Now().UnixNano() / int64(time.Millisecond),
-		StartTime:   0,
-		FinishTime:  0,
-		ImageUrl:    "",
-		Status:      "",
-		Progress:    "0%",
-		FailReason:  "",
-		ChannelId:   c.GetInt("channel_id"),
-		Quota:       priceData.Quota,
+		UserId:             relayInfo.UserId,
+		Code:               midjResponse.Code,
+		Action:             midjRequest.Action,
+		MjId:               midjResponse.Result,
+		Prompt:             midjRequest.Prompt,
+		PromptEn:           "",
+		Description:        midjResponse.Description,
+		State:              "",
+		SubmitTime:         time.Now().UnixNano() / int64(time.Millisecond),
+		StartTime:          0,
+		FinishTime:         0,
+		ImageUrl:           "",
+		Status:             "",
+		Progress:           "0%",
+		FailReason:         "",
+		ChannelId:          c.GetInt("channel_id"),
+		Quota:              priceData.Quota,
+		CreditSnapshotJSON: marshalCreditSnapshot(relayInfo),
 	}
 	if midjResponse.Code == 3 {
 		//无实例账号自动禁用渠道（No available account instance）

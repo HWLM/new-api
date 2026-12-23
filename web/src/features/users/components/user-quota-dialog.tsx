@@ -36,6 +36,7 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { adjustUserQuota } from '../api'
+import { getCreditMutationErrorMessage } from '@/features/dashboard/components/credit-stats/lib/credit-mutation-error'
 import type {
   ManageUserQuotaPayload,
   QuotaAdjustMode,
@@ -46,6 +47,39 @@ const RATIO_MIN = 0.1
 const RATIO_MAX = 100
 const QUOTA_PER_USD = 500_000 // 与后端 common.QuotaPerUnit 对齐，仅用于预览展示
 const REMARK_MAX_LEN = 500
+
+// eslint-disable-next-line react-refresh/only-export-components
+export function creditReverseQuota(
+  amount: number,
+  ratio: number,
+  price: number
+): number {
+  if (
+    !Number.isFinite(amount) ||
+    !Number.isFinite(ratio) ||
+    !Number.isFinite(price) ||
+    ratio <= 0 ||
+    price <= 0
+  ) {
+    return 0
+  }
+  return Math.round((amount / ratio / price) * QUOTA_PER_USD)
+}
+
+// TOKENS 模式按 token 原值反算人民币金额：round(T × 分组比例 × price ÷ 500000)。
+// 取整为 0 元时不能提交，由调用处做字段级拦截（不自动放大金额）。
+function tokenReverseAmount(tokens: number, ratio: number, price: number): number {
+  if (
+    !Number.isFinite(tokens) ||
+    tokens <= 0 ||
+    !Number.isFinite(price) ||
+    price <= 0
+  ) {
+    return 0
+  }
+  const safeRatio = Number.isFinite(ratio) && ratio > 0 ? ratio : 1
+  return Math.round((tokens * safeRatio * price) / QUOTA_PER_USD)
+}
 
 interface UserQuotaDialogProps {
   open: boolean
@@ -71,6 +105,15 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
   const { meta: currencyMeta } = getCurrencyDisplay()
   const currencyLabel = getCurrencyLabel()
   const tokensOnly = currencyMeta.kind === 'tokens'
+  // R-009 #2：授信冲回（非 TOKENS）固定按人民币输入，与后端元口径一致，不随展示币种变化。
+  const isCreditCnyReversal =
+    mode === 'subtract' && quotaType === '授信' && !tokensOnly
+  // 分组充值比例（来自 GET /api/user/:id 的 topup_group_ratio）；冲回不再接受页面编辑比例，
+  // 服务端按原授予额度分摊，这里仅用于 value 预览与 TOKENS 金额反算。
+  const groupRatio =
+    props.topupGroupRatio && props.topupGroupRatio > 0
+      ? props.topupGroupRatio
+      : 1
   // 支付网关「价格（本地货币/美元）」，与后端 operation_setting.Price 对齐。
   // 充值类型需要再除以这个价格；赠送类型不受影响。
   const localPrice = Number(status?.price) || 0
@@ -83,21 +126,41 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
   }, [props.open, props.topupGroupRatio])
 
   const isGift = quotaType === '赠送'
-  const rechargeNum = parseFloat(rechargeAmount) || 0
-  const ratioNum = parseFloat(ratio) || 0
+  const rechargeNum = Number.parseFloat(rechargeAmount) || 0
+  const ratioNum = Number.parseFloat(ratio) || 0
   // 赠送：1:1 直接按 USD 计入，不应用比例与价格；
   // 充值：金额 ÷ 比例 ÷ 价格
-  const actualUsd = isGift
-    ? rechargeNum
-    : ratioNum > 0 && localPrice > 0
-      ? rechargeNum / ratioNum / localPrice
-      : 0
+  let actualUsd = 0
+  if (isGift) {
+    actualUsd = rechargeNum
+  } else if (ratioNum > 0 && localPrice > 0) {
+    actualUsd = rechargeNum / ratioNum / localPrice
+  }
   // 预览用：把 USD → quota 单位 → 配置的展示单位
   const actualQuotaUnits = Math.round(actualUsd * QUOTA_PER_USD)
 
-  const amountValue = parseFloat(amount) || 0
-  const subtractQuotaValue = parseQuotaFromDollars(Math.abs(amountValue))
+  const amountValue = Number.parseFloat(amount) || 0
+  // TOKENS 模式下输入单位就是 token（即 quota 原值），不能再当人民币金额换算。
+  const tokenQuotaValue = Math.round(Math.abs(amountValue))
+  let subtractQuotaValue: number
+  if (quotaType === '授信' && tokensOnly) {
+    subtractQuotaValue = tokenQuotaValue
+  } else if (quotaType === '授信') {
+    subtractQuotaValue = creditReverseQuota(
+      Math.abs(amountValue),
+      groupRatio,
+      localPrice
+    )
+  } else {
+    subtractQuotaValue = parseQuotaFromDollars(Math.abs(amountValue))
+  }
   const overrideQuotaValue = parseQuotaFromDollars(amountValue)
+  // TOKENS 模式减少+授信：金额元仅作兼容字段按 round(T×分组比例×price÷500000) 计算；
+  // R-007 A1：实际扣减以 quota_delta_target（token 数）为准，由后端按原授予基线分摊，不再按元取整拦截。
+  const tokenReverseYuan =
+    quotaType === '授信' && tokensOnly
+      ? tokenReverseAmount(tokenQuotaValue, groupRatio, localPrice)
+      : 0
 
   const getPreviewText = () => {
     const current = props.currentQuota
@@ -105,7 +168,7 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
       case 'add':
         return `${t('Current quota')}: ${formatQuota(current)}  +${formatQuota(actualQuotaUnits)} = ${formatQuota(current + actualQuotaUnits)}`
       case 'subtract':
-        return `${t('Current quota')}: ${formatQuota(current)}  -${formatQuota(subtractQuotaValue)} = ${formatQuota(current - subtractQuotaValue)}`
+        return `${t('Current quota')}: ${formatQuota(current)}  -${formatQuota(subtractQuotaValue)} = ${formatQuota(current - subtractQuotaValue)} `
       case 'override':
         return `${t('Current quota')}: ${formatQuota(current)} → ${formatQuota(overrideQuotaValue)}`
       default:
@@ -162,7 +225,16 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
         if (!amount) return
         const value =
           mode === 'override' ? overrideQuotaValue : subtractQuotaValue
-        if (mode !== 'override' && value <= 0) return
+        // R-006 #5：授信冲回以回款金额（元 / token）为门槛，预览 value 舍入为 0 不拦截
+        // （服务端按原授予额度分摊兜底）；非授信与 override 保持原 value 门槛。
+        if (mode === 'subtract' && quotaType === '授信') {
+          const refundAmount = tokensOnly
+            ? tokenQuotaValue
+            : Math.abs(amountValue)
+          if (!Number.isFinite(refundAmount) || refundAmount <= 0) return
+        } else if (mode !== 'override' && value <= 0) {
+          return
+        }
         payload = {
           id: props.userId,
           action: 'add_quota',
@@ -172,16 +244,42 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
         }
         // 减少模式登记来源类型：后端据此在 logs 写一条金额为负的记录，
         // 让「充值 / 赠送 / 授信」各口径的合计自动变成净额（加的 - 减的）。
-        // amountValue 是页面填写的原始数字，不参与额度换算（扣减量仍是 value）。
+        // 授信冲回由服务端按原授予额度分摊：金额（元）是权威，value 仅作预览，
+        // 不再发送 ratio。
         if (mode === 'subtract') {
           payload.quota_type = quotaType
-          payload.recharge_amount = Math.abs(amountValue)
+          if (quotaType === '授信' && tokensOnly) {
+            // R-007 A1：TOKENS 以 token 数（授予额度）为权威，由后端按原授予基线计算实际扣减；
+            // recharge_amount 仅作向下兼容的预览近似，服务端在 target 路径不再依赖它。
+            payload.quota_delta_target = tokenQuotaValue
+            payload.recharge_amount = tokenReverseYuan
+          } else {
+            payload.recharge_amount = Math.abs(amountValue)
+          }
         }
       }
 
       const result = await adjustUserQuota(payload)
       if (result.success) {
-        toast.success(t('Quota adjusted successfully'))
+        // R-008 F：授信冲回成功展示服务端实际扣减；响应缺字段时回退通用成功文案。
+        const appliedQuota = result.data?.applied_quota
+        const appliedAmount = result.data?.applied_amount
+        if (
+          mode === 'subtract' &&
+          quotaType === '授信' &&
+          typeof appliedQuota === 'number' &&
+          typeof appliedAmount === 'number'
+        ) {
+          toast.success(
+            t('Credit reversal succeeded: {{quota}} quota ({{amount}})', {
+              quota: appliedQuota.toLocaleString('en-US'),
+              // R-010 #2：applied_amount 恒为人民币元，固定按 CNY 展示，不随展示币种改符号。
+              amount: `¥${appliedAmount.toFixed(2)}`,
+            })
+          )
+        } else {
+          toast.success(t('Quota adjusted successfully'))
+        }
         resetForm()
         props.onOpenChange(false)
         props.onSuccess()
@@ -189,7 +287,9 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
         toast.error(result.message || t('Failed to adjust quota'))
       }
     } catch (e: unknown) {
-      toast.error(e instanceof Error ? e.message : t('Failed to adjust quota'))
+      // R-007 B6：全局拦截器已对 adjustUserQuota 静默，这里按错误码映射（9 码）统一提示一次，
+      // 未知码回退服务端 message，再回退通用文案。
+      toast.error(getCreditMutationErrorMessage(e, 'Failed to adjust quota', t))
     } finally {
       setLoading(false)
     }
@@ -200,9 +300,20 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
     props.onOpenChange(false)
   }
 
-  const amountPlaceholder = tokensOnly
-    ? t('Enter amount in tokens')
-    : t('Enter amount in {{currency}}', { currency: currencyLabel })
+  let amountPlaceholder = t('Enter amount in {{currency}}', {
+    currency: currencyLabel,
+  })
+  if (tokensOnly) {
+    amountPlaceholder = t('Enter amount in tokens')
+  } else if (isCreditCnyReversal) {
+    amountPlaceholder = t('Enter amount in {{currency}}', { currency: 'CNY' })
+  }
+
+  const getModeLabel = (modeOption: QuotaAdjustMode) => {
+    if (modeOption === 'add') return t('Add')
+    if (modeOption === 'subtract') return t('Subtract')
+    return t('Override')
+  }
 
   // 「授信」的换算规则与「充值」一致，仅在日志与报表中作为独立来源区分。
   const quotaTypeLabels: Record<QuotaType, string> = {
@@ -224,6 +335,13 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
           <div className='text-muted-foreground text-sm'>
             {getPreviewText()}
           </div>
+          {mode === 'subtract' && quotaType === '授信' && !tokensOnly && (
+            <div className='text-muted-foreground text-xs'>
+              {t(
+                'Estimated: based on the original credit grant; the actual deduction is shown after submission'
+              )}
+            </div>
+          )}
 
           <div className='space-y-2'>
             <Label>{t('Mode')}</Label>
@@ -244,11 +362,7 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
                     setRechargeAmount('')
                   }}
                 >
-                  {m === 'add'
-                    ? t('Add')
-                    : m === 'subtract'
-                      ? t('Subtract')
-                      : t('Override')}
+                  {getModeLabel(m)}
                 </Button>
               ))}
             </div>
@@ -335,7 +449,13 @@ export function UserQuotaDialog(props: UserQuotaDialogProps) {
           ) : (
             <div className='space-y-2'>
               <Label>
-                {t('Amount')} ({currencyLabel})
+                {isCreditCnyReversal ? (
+                  t('Amount (CNY)')
+                ) : (
+                  <>
+                    {t('Amount')} ({currencyLabel})
+                  </>
+                )}
               </Label>
               <Input
                 type='number'

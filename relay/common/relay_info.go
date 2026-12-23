@@ -75,6 +75,12 @@ type ChannelMeta struct {
 	SupportStreamOptions bool // 是否支持流式选项
 }
 
+type CreditSnapshot struct {
+	CycleNo       int  `json:"cycle_no"`
+	Credited      bool `json:"credited"`
+	CaptureFailed bool `json:"capture_failed,omitempty"`
+}
+
 type TokenCountMeta struct {
 	//promptTokens int
 	estimatePromptTokens int
@@ -186,6 +192,12 @@ type RelayInfo struct {
 	// 与 GroupRatioSnapshot、最终 quota、日志 other 一起构成同一 request 的对账四值。
 	PreConsumedQuota    int
 	PreConsumedQuotaSet bool
+
+	// CreditCycleNo and CreditedAtStart freeze the active credit round at pre-consume time.
+	CreditCycleNo               int
+	CreditedAtStart             bool
+	CreditSnapshotCaptured      bool
+	CreditSnapshotCaptureFailed bool
 
 	// QuotaClamp is set (non-nil) when a quota conversion saturated at the
 	// int32 bound (or NaN fallback) while computing this request's charge.

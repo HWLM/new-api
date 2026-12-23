@@ -172,8 +172,10 @@ var GeminiSafetySetting string
 var CohereSafetySetting string
 
 const (
-	RequestIdKey         = "X-Oneapi-Request-Id"
-	UpstreamRequestIdKey = "X-Upstream-Request-Id"
+	RequestIdKey                          = "X-Oneapi-Request-Id"
+	UpstreamRequestIdKey                  = "X-Upstream-Request-Id"
+	CreditSnapshotContextKey              = "credit_snapshot"
+	CreditSnapshotCaptureFailedContextKey = "credit_snapshot_capture_failed"
 )
 
 const (

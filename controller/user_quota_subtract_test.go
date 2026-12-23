@@ -114,19 +114,28 @@ func TestManageUserSubtractNetsAgainstEarlierAdd(t *testing.T) {
 
 // 类型=授信的减少：credit_records 多一条负数流水，授信统计页的各口径跟着减。
 func TestManageUserSubtractCreditWritesNegativeCreditRecord(t *testing.T) {
-	db := setupManageUserTestDB(t)
+	// T-016：授信写入口要求启用态；仅本授信用例使用 enabled fixture（其余 5 例非授信保持原 setup）。
+	db := setupManageUserTestDBEnabled(t)
 	require.NoError(t, db.AutoMigrate(&model.CreditRecord{}))
 	user := seedSubtractTestUser(t, db, "subtract-credit-user", 5_000_000)
+	// R-003 ①：冲回按原授信记录分摊（Σquota_delta/Σamount），客户端 value 仅保留 >0 兼容门禁。
+	// 统一 Price=1，使种子授予额度与旧 value 口径一致便于断言。
+	originalPrice := operation_setting.Price
+	operation_setting.Price = 1
+	t.Cleanup(func() { operation_setting.Price = originalPrice })
 
-	// 先授信 1000
+	// 先授信 1000（轮 1：新契约冲回目标=当前正轮，cycle_no=0 属历史轮会被 403，属预期行为变化）
+	// 2026-12-22 R-003：原授予额度 1000 元 = 500,000,000 quota（Price=1、ratio=1）。
 	require.NoError(t, db.Create(&model.CreditRecord{
 		UserId: user.Id, Type: model.CreditRecordTypeCredit, Amount: 1000,
-		CreatedAt: time.Now().Unix(),
+		QuotaDelta: 500_000_000,
+		CycleNo:    1,
+		CreatedAt:  time.Now().Unix(),
 	}).Error)
 
-	// 再减少 300（类型=授信）
+	// 再减少 300（类型=授信；服务端按 300/1000 × 500,000,000 分摊=150,000,000；value 保留旧 payload 兼容）
 	recorder := performManageUserRequest(t, fmt.Sprintf(
-		`{"id":%d,"action":"add_quota","mode":"subtract","value":1500000,"quota_type":"授信","recharge_amount":300}`,
+		`{"id":%d,"action":"add_quota","mode":"subtract","value":150000000,"quota_type":"授信","recharge_amount":300}`,
 		user.Id))
 	require.Equal(t, http.StatusOK, recorder.Code)
 	require.Contains(t, recorder.Body.String(), `"success":true`)
@@ -135,8 +144,10 @@ func TestManageUserSubtractCreditWritesNegativeCreditRecord(t *testing.T) {
 	require.NoError(t, db.Where("user_id = ?", user.Id).Order("id").Find(&records).Error)
 	require.Len(t, records, 2)
 	assert.InDelta(t, 1000, records[0].Amount, 1e-9)
+	assert.EqualValues(t, 500_000_000, records[0].QuotaDelta)
 	assert.InDelta(t, -300, records[1].Amount, 1e-9)
 	assert.Equal(t, model.CreditRecordTypeCredit, records[1].Type)
+	assert.EqualValues(t, -150_000_000, records[1].QuotaDelta, "冲回流水记录服务端按原授予额度分摊的实际额度")
 
 	// 授信统计页的总授信 = 净额 700
 	agg, err := model.SumCreditByUsers([]int{user.Id})

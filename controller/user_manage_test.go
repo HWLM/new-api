@@ -47,6 +47,17 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+// setupManageUserTestDBEnabled 在 setupManageUserTestDB 基础上迁移 Option 并预置 credit_v4_enabled=true。
+// T-016 挂接后，经 ManageUser / changeUserCreditQuota 执行授信写入口的既有测试需要启用态；
+// 不改 setupManageUserTestDB 的缺省行为（T-016A TC-01 依赖缺省无 Option 行=冻结）。
+func setupManageUserTestDBEnabled(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	require.NoError(t, db.Create(&model.Option{Key: "credit_v4_enabled", Value: "true"}).Error)
+	return db
+}
+
 func performManageUserRequest(t *testing.T, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	gin.SetMode(gin.TestMode)

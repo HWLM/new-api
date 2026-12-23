@@ -40,6 +40,7 @@ export type CreditSummarySortKey =
   | 'receivable'
 
 export type CreditSummaryFilter = {
+  view?: 'current'
   username?: string
   channel?: string[]
   sales?: string[]
@@ -111,12 +112,21 @@ export type CreditMonthlyListResp = {
   summary_consumption: number
 }
 
-// 操作记录弹窗：授信记录 / 回款记录两个标签
-export type CreditRecordType = 'credit' | 'repayment'
+// 筛选参数使用字符串，流水行 type 使用后端数字枚举。
+export type CreditRecordType = 'credit' | 'repayment' | 'settle' | 'disposal'
 
 export type CreditRecordRow = {
+  id: number
+  type: 1 | 2 | 3 | 4
+  cycle_no: number
+  business_no: string | null
+  parent_id: number
+  applied_amount: number | null
+  settle_key: number | null
+  pending_amount: number
+  method?: string
   created_at: number // unix 秒
-  quota_type: string // 授信 / 回款
+  quota_type: string
   amount: number
   remark: string
 }
@@ -140,9 +150,17 @@ export type CreditRecordsFilter = {
 // 回款弹窗提交体
 export type CreditRepaymentPayload = {
   user_id: number
+  business_no: string
   amount: number
   remark?: string
 }
+
+export type CreditDisposalPayload = CreditRepaymentPayload & {
+  disposal_no: string
+  method?: string
+}
+
+export type CreditMutationResult = { id: number }
 
 // 卡片明细弹窗
 export type AmountDetailRow = {
@@ -174,4 +192,31 @@ export type CreditBackfillPayload = {
   amount: number
   occurred_at: string // YYYY-MM-DD
   remark?: string
+}
+
+export type CreditConfirmationVersion = {
+  count: number
+  max_id: number
+}
+
+export type CreditConfirmationRow = {
+  user_id: number
+  total_credit: number
+  total_repayment: number
+  outstanding: number
+  excess: number
+  disputed: boolean
+  confirmed: boolean
+}
+
+export type CreditConfirmationResponse = {
+  version: CreditConfirmationVersion
+  rows: CreditConfirmationRow[]
+  frozen?: boolean
+  enabled?: boolean
+}
+
+export type CreditConfirmationConfirmPayload = {
+  version: CreditConfirmationVersion
+  user_ids: number[]
 }

@@ -1305,6 +1305,9 @@ type ManageRequest struct {
 	QuotaType      string  `json:"quota_type,omitempty"`      // "充值" | "赠送" | "授信"
 	RechargeAmount float64 `json:"recharge_amount,omitempty"` // 金额（人民币 ¥）
 	Ratio          float64 `json:"ratio,omitempty"`           // 充值比例（0.1 ~ 100），仅 add 模式使用
+	// QuotaDeltaTarget 仅授信 subtract（TOKENS 展示模式）使用：以授予额度（token/quota）为权威的冲回目标。
+	// 缺省或 <=0 表示按 RechargeAmount（元）分摊；提供时金额由服务端按原授予基线反算，不再取整到元。
+	QuotaDeltaTarget *int `json:"quota_delta_target,omitempty"`
 
 	// Remark 仅 action=add_quota 使用：管理员为本次额度调整录入的备注，
 	// 会追加到日志 content 中并写入 Other.admin_info.remark，供管理员在记录详情中查看。
@@ -1318,14 +1321,165 @@ const (
 	manageQuotaRatioMax = 100.0
 )
 
+// creditAmountTolerance 授信金额比较容差，用于吸收浮点累计误差（例如 0.1+0.2）。
+const creditAmountTolerance = 1e-9
+
+// changeUserCreditQuota 在用户锁内重算授信轮次，原子写入额度、授信流水及结清事件。
+// 回调可能被 SQLite 重试；缓存和审计由调用方在提交后处理。
+// amount<0 或 targetQuota>0 表示冲回：targetQuota>0 时以授予额度（token/quota）为权威目标，
+// 否则以金额（元，amount 的绝对值）为权威；返回本次实际额度变动（appliedDelta）与实际金额（appliedAmount，正数元）。
+func changeUserCreditQuota(userId, quotaDelta int, amount float64, targetQuota int, operatorId int, remark string) (beforeQuota, cycleNo, appliedDelta int, appliedAmount float64, err error) {
+	err = model.RunCreditTransaction(userId, func(tx *gorm.DB) error {
+		if err := requireCreditWriteEnabled(tx, userId); err != nil {
+			return err
+		}
+		round, err := model.GetCreditRoundInTx(tx, userId)
+		if err != nil {
+			return err
+		}
+		cycleNo = round.CycleNo
+		recordAmount := amount
+		applyDelta := quotaDelta
+		if amount < 0 || targetQuota > 0 {
+			if round.Settled {
+				return &creditWriteError{http.StatusForbidden, "CREDIT_ROUND_SETTLED", "该授信轮已结清，当前可冲回上限为 0，请登记待核"}
+			}
+			if cycleNo == 0 {
+				return &creditWriteError{http.StatusForbidden, "CREDIT_NO_ACTIVE_ROUND", "无当前未结清授信轮，当前可冲回上限为 0"}
+			}
+			// ① 真缺基线（历史回填行 quota_delta 缺失，或整轮无授予额度数据）→ 写前拒绝。
+			//    基线完整但授予额度已被冲完（TotalQuota<=0）属下方的「已扣完」收口，不在此拒绝。
+			if round.MissingBaseline > 0 {
+				common.SysError(fmt.Sprintf("credit reversal rejected: missing granted quota baseline for user %d cycle %d (total_credit=%v total_quota=%d missing_baseline=%d)", userId, cycleNo, round.TotalCredit, round.TotalQuota, round.MissingBaseline))
+				return &creditWriteError{http.StatusBadRequest, "CREDIT_QUOTA_BASELINE_MISSING", "该授信轮缺少授予额度记录，无法计算冲回额度，请核对历史授信记录"}
+			}
+			if round.TotalCredit <= 0 || round.Outstanding <= 0 {
+				return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
+			}
+			// 该轮剩余可冲回的授予额度 R（按 Σamount / Σquota_delta 折算）。
+			var remainingQuota int
+			if round.TotalQuota > 0 {
+				quota, clamp := common.QuotaRoundChecked((round.Outstanding / round.TotalCredit) * float64(round.TotalQuota))
+				if clamp != nil || quota < 0 {
+					return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
+				}
+				remainingQuota = quota
+			}
+			var reversalQuota int
+			reversalAmount := -amount
+			if targetQuota > 0 {
+				// A1：以授予额度为权威目标；金额由原授予基线反算（不取整到元）。
+				if targetQuota > remainingQuota {
+					return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回额度超过当前可冲回上限 %d", remainingQuota)}
+				}
+				reversalQuota = targetQuota
+				reversalAmount = float64(reversalQuota) * round.TotalCredit / float64(round.TotalQuota)
+				// R-010 #1：反算金额不得超过未结清上限（部分回款后取整后的 target 可能反算出超过 Outstanding 的金额）。
+				if reversalAmount > round.Outstanding {
+					reversalAmount = round.Outstanding
+				}
+			} else {
+				if -amount > round.Outstanding+creditAmountTolerance {
+					return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
+				}
+				if round.TotalQuota > 0 {
+					quota, clamp := common.QuotaRoundChecked((-amount / round.TotalCredit) * float64(round.TotalQuota))
+					if clamp != nil || quota < 0 {
+						return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
+					}
+					reversalQuota = quota
+				}
+			}
+			// ⑤ 收口：仅当本次冲回已到该轮剩余授予额度上限、且「未结清金额 − 请求金额」处于
+			// 真浮点尾差量级（max(1e-6, 1e-6×Outstanding)，不再用半个授予额度单位）时，才把金额收口为未结清全额；
+			// 其余情况只把额度钳到剩余额度，金额保持请求值（不把部分冲回改写成全额结清）。
+			if reversalQuota >= remainingQuota {
+				reversalQuota = remainingQuota
+				if math.Abs(round.Outstanding-reversalAmount) <= math.Max(1e-6, 1e-6*round.Outstanding) {
+					reversalAmount = round.Outstanding
+				}
+			} else if reversalQuota > remainingQuota {
+				reversalQuota = remainingQuota
+			}
+			if reversalAmount <= 0 {
+				return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
+			}
+			applyDelta = -reversalQuota
+			recordAmount = -reversalAmount
+		} else if cycleNo == 0 || round.Settled || round.Outstanding <= creditAmountTolerance {
+			cycleNo++
+		}
+		quotaDelta = applyDelta
+		var current model.User
+		if err := tx.Select("id", "quota").First(&current, userId).Error; err != nil {
+			return err
+		}
+		beforeQuota = current.Quota
+		totalExpr := gorm.Expr("CASE WHEN total_quota IS NULL THEN NULL ELSE total_quota + ? END", quotaDelta)
+		if quotaDelta < 0 {
+			totalExpr = gorm.Expr("CASE WHEN total_quota IS NULL THEN NULL WHEN total_quota + ? < 0 THEN 0 ELSE total_quota + ? END", quotaDelta, quotaDelta)
+		}
+		if err := tx.Model(&model.User{}).Where("id = ?", userId).Updates(map[string]interface{}{
+			"quota": gorm.Expr("quota + ?", quotaDelta), "total_quota": totalExpr,
+		}).Error; err != nil {
+			return err
+		}
+		if err := model.CreateCreditRecordInTx(tx, &model.CreditRecord{
+			UserId: userId, Type: model.CreditRecordTypeCredit, CycleNo: cycleNo,
+			Amount: recordAmount, QuotaDelta: int64(quotaDelta), OperatorId: operatorId, Remark: remark,
+		}); err != nil {
+			return err
+		}
+		// 先记录本次实际额度/金额，再走结清写入（结清分支提前返回时也要带回给调用方）。
+		appliedDelta = quotaDelta
+		appliedAmount = recordAmount
+		if amount < 0 || targetQuota > 0 {
+			after, err := model.GetCreditRoundInTx(tx, userId)
+			if err != nil {
+				return err
+			}
+			if after.Outstanding <= creditAmountTolerance {
+				if err := tx.Create(&model.CreditRecord{UserId: userId, Type: model.CreditRecordTypeSettle,
+					CycleNo: cycleNo, SettleKey: &cycleNo, OperatorId: operatorId}).Error; err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	})
+	return
+}
+
 // ManageUser Only admin user can do this
 func ManageUser(c *gin.Context) {
 	var req ManageRequest
 	err := common.DecodeJson(c.Request.Body, &req)
 
 	if err != nil {
-		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
 		return
+	}
+	// 授信参数及缺失类型必须在事务门禁前拒绝；不影响合法非授信调整。
+	if req.Action == "add_quota" && (req.Mode == "add" || req.Mode == "subtract") {
+		invalid := req.Mode == "add" && !slices.Contains(model.ManageQuotaAddTypes(), req.QuotaType)
+		if req.QuotaType == model.QuotaTypeCredit {
+			invalid = invalid || math.IsNaN(req.RechargeAmount) || math.IsInf(req.RechargeAmount, 0)
+			if req.Mode == "add" {
+				invalid = invalid || req.RechargeAmount <= 0 ||
+					math.IsNaN(req.Ratio) || math.IsInf(req.Ratio, 0) || req.Ratio < manageQuotaRatioMin || req.Ratio > manageQuotaRatioMax
+			} else {
+				// A1：TOKENS 冲回传 quota_delta_target（授予额度为权威），此时不要求金额 > 0；
+				// 但负数金额一律非法（C：target 路径同样拒绝）。
+				targetProvided := req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget > 0
+				invalid = invalid || (req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget < 0) ||
+					(targetProvided && req.RechargeAmount < 0) ||
+					(!targetProvided && req.RechargeAmount <= 0)
+			}
+		}
+		if invalid {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
+			return
+		}
 	}
 	user := model.User{
 		Id: req.Id,
@@ -1413,6 +1567,10 @@ func ManageUser(c *gin.Context) {
 		if remark != "" {
 			remarkSuffix = fmt.Sprintf("，备注：%s", remark)
 		}
+		// R-008 F：授信冲回成功时把事务内实际冲回的额度/金额回传给前端（正数）。
+		creditAppliedQuota := 0
+		creditAppliedAmount := 0.0
+		hasCreditApplied := false
 		switch req.Mode {
 		case "add":
 			// 类型必须明确为 充值 / 赠送 / 授信；回款只记账不加额度，走专门的回款接口
@@ -1440,14 +1598,27 @@ func ManageUser(c *gin.Context) {
 				}
 				divisor *= localPrice
 			}
-			// 后端权威换算：actual_quota = round(金额 / 比例 / 价格 × QuotaPerUnit)
-			quotaValue := int(math.Round((req.RechargeAmount / divisor) * common.QuotaPerUnit))
+			// 后端权威换算，使用集中饱和工具避免浮点结果转 int 溢出回绕。
+			quotaValue, quotaClamp := common.QuotaRoundChecked((req.RechargeAmount / divisor) * common.QuotaPerUnit)
+			if quotaClamp != nil {
+				common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+				return
+			}
 			if quotaValue <= 0 {
 				common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
 				return
 			}
 			oldQuota := user.Quota
-			if err := model.IncreaseUserQuotaAndTotal(user.Id, quotaValue); err != nil {
+			if req.QuotaType == model.QuotaTypeCredit {
+				oldQuota, _, _, _, err = changeUserCreditQuota(user.Id, quotaValue, req.RechargeAmount, 0, c.GetInt("id"), remark)
+				if err != nil {
+					writeCreditMutationError(c, err)
+					return
+				}
+				if err := model.InvalidateUserCache(user.Id); err != nil {
+					common.SysError(fmt.Sprintf("failed to invalidate credit quota cache for user %d: %s", user.Id, err.Error()))
+				}
+			} else if err := model.IncreaseUserQuotaAndTotal(user.Id, quotaValue); err != nil {
 				common.ApiError(c, err)
 				return
 			}
@@ -1473,69 +1644,81 @@ func ManageUser(c *gin.Context) {
 			model.RecordManageLog(user.Id, logMsg,
 				model.OperationTypeQuota, req.QuotaType, quotaValue, adminInfo,
 				&rechargeInputAmount, &rechargeAfterRatioAmount, &beforeQuota, &afterQuota)
-			// 授信另外落一条流水，供「充值-授信统计」的授信明细与未回款口径直接聚合，
-			// 不必回头扫 logs / vip_daily_consumptions。写失败不回滚额度变更 ——
-			// 额度已经加成功，报表少一行可以靠回填补，但把到手的额度撤回去会更糟。
-			if req.QuotaType == model.QuotaTypeCredit {
-				if err := model.CreateCreditRecord(&model.CreditRecord{
-					UserId:     user.Id,
-					Type:       model.CreditRecordTypeCredit,
-					Amount:     req.RechargeAmount,
-					OperatorId: c.GetInt("id"),
-				}); err != nil {
-					common.SysError(fmt.Sprintf("failed to record credit for user %d: %s", user.Id, err.Error()))
-				}
-			}
 			recordManageAuditFor(c, user.Id, "user.quota_add", map[string]interface{}{
-				"quota": logger.LogQuota(req.Value),
+				"quota": logger.LogQuota(quotaValue),
 			})
 		case "subtract":
 			// 带类型的减少：登记来源分类，并在 logs 写一条金额为负的记录，
 			// 让「充值 / 赠送 / 授信」各口径的 SUM 直接等于净额（加的 - 减的）。
 			//
-			// 扣减量仍用前端算好的 Value（quota 单位），与不带类型的分支完全一致 ——
-			// 「页面填多少就减多少」的既有行为不变。RechargeAmount 只是页面填写的
-			// 原始数字，用于记账展示，不参与任何换算，因此后端不需要知道展示汇率。
+			// 非授信扣减保留前端 Value 口径；授信额度按人民币金额、比例与价格重算并校验一致。
+			// 流水和日志仍按人民币元记账，不复用除以价格后的额度换算值。
 			if req.QuotaType != "" {
 				if !slices.Contains(model.ManageQuotaSubtractTypes(), req.QuotaType) {
 					common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 					return
 				}
-				if req.Value <= 0 || req.RechargeAmount <= 0 {
+				if req.QuotaType == model.QuotaTypeCredit {
+					targetProvided := req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget > 0
+					if math.IsNaN(req.RechargeAmount) || math.IsInf(req.RechargeAmount, 0) || (!targetProvided && req.RechargeAmount <= 0) {
+						common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
+						return
+					}
+				} else if req.Value <= 0 || req.RechargeAmount <= 0 {
 					common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
 					return
 				}
 				oldQuota := user.Quota
-				if err := model.DecreaseUserQuotaAndTotal(user.Id, req.Value); err != nil {
+				appliedQuota := req.Value
+				appliedAmount := req.RechargeAmount
+				if req.QuotaType == model.QuotaTypeCredit {
+					// 冲回绑定原授予额度：服务端在事务内按该轮 Σamount / Σquota_delta 分摊；
+					// TOKENS 展示模式传 quota_delta_target（授予额度为权威），其余以金额（元）为权威。
+					targetQuota := 0
+					if req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget > 0 {
+						targetQuota = *req.QuotaDeltaTarget
+					}
+					var cycleNo, appliedDelta int
+					var appliedCreditAmount float64
+					oldQuota, cycleNo, appliedDelta, appliedCreditAmount, err = changeUserCreditQuota(user.Id, 0, -req.RechargeAmount, targetQuota, c.GetInt("id"), remark)
+					if err != nil {
+						var businessErr *creditWriteError
+						if errors.As(err, &businessErr) && businessErr.code == "CREDIT_ROUND_SETTLED" {
+							recordManageAuditFor(c, user.Id, "user.credit_reversal_review", map[string]interface{}{
+								"cycle_no": cycleNo, "requested_amount": req.RechargeAmount,
+								"status": "pending_review", "reason": "CREDIT_ROUND_SETTLED",
+							})
+						}
+						writeCreditMutationError(c, err)
+						return
+					}
+					if err := model.InvalidateUserCache(user.Id); err != nil {
+						common.SysError(fmt.Sprintf("failed to invalidate credit quota cache for user %d: %s", user.Id, err.Error()))
+					}
+					// 事务内实际冲回额度（负值）与实际金额（负值元）用于日志与审计，不再提交后重查 users.quota。
+					appliedQuota = -appliedDelta
+					appliedAmount = -appliedCreditAmount
+					creditAppliedQuota = appliedQuota
+					creditAppliedAmount = appliedAmount
+					hasCreditApplied = true
+				} else if err := model.DecreaseUserQuotaAndTotal(user.Id, req.Value); err != nil {
 					common.ApiError(c, err)
 					return
 				}
-				// 负金额：与 add 的 recharge_input_amount 共用一列，靠符号区分加减。
-				rechargeInputAmount := -req.RechargeAmount
+				// 负金额：与 add 的 recharge_input_amount 共用一列，靠符号区分加减；记实际冲回金额。
+				rechargeInputAmount := -appliedAmount
 				beforeQuota := int64(oldQuota)
-				afterQuota := int64(oldQuota - req.Value)
+				afterQuota := int64(oldQuota - appliedQuota)
 				model.RecordManageLog(user.Id,
-					fmt.Sprintf("管理员减少用户额度（%s） %s（页面输入金额 %.2f，余额 %s → %s）",
+					fmt.Sprintf("管理员减少用户额度（%s） %s（实际冲回金额 %.2f 元，余额 %s → %s）",
 						req.QuotaType,
-						logger.LogQuota(req.Value),
-						req.RechargeAmount,
-						logger.LogQuota(oldQuota), logger.LogQuota(oldQuota-req.Value)),
-					model.OperationTypeQuota, req.QuotaType, -req.Value, adminInfo,
+						logger.LogQuota(appliedQuota),
+						appliedAmount,
+						logger.LogQuota(oldQuota), logger.LogQuota(oldQuota-appliedQuota)),
+					model.OperationTypeQuota, req.QuotaType, -appliedQuota, adminInfo,
 					&rechargeInputAmount, nil, &beforeQuota, &afterQuota)
-				// 授信冲回同样落一条流水（金额为负），让授信统计页的总授信、
-				// 未回款、月度滚动都跟着减。写失败不回滚额度 —— 与 add 同样的取舍。
-				if req.QuotaType == model.QuotaTypeCredit {
-					if err := model.CreateCreditRecord(&model.CreditRecord{
-						UserId:     user.Id,
-						Type:       model.CreditRecordTypeCredit,
-						Amount:     -req.RechargeAmount,
-						OperatorId: c.GetInt("id"),
-					}); err != nil {
-						common.SysError(fmt.Sprintf("failed to record credit reversal for user %d: %s", user.Id, err.Error()))
-					}
-				}
 				recordManageAuditFor(c, user.Id, "user.quota_subtract", map[string]interface{}{
-					"quota":      logger.LogQuota(req.Value),
+					"quota":      logger.LogQuota(appliedQuota),
 					"quota_type": req.QuotaType,
 				})
 			} else {
@@ -1576,10 +1759,17 @@ func ManageUser(c *gin.Context) {
 			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 			return
 		}
-		c.JSON(http.StatusOK, gin.H{
+		successResp := gin.H{
 			"success": true,
 			"message": "",
-		})
+		}
+		if hasCreditApplied {
+			successResp["data"] = gin.H{
+				"applied_quota":  creditAppliedQuota,
+				"applied_amount": creditAppliedAmount,
+			}
+		}
+		c.JSON(http.StatusOK, successResp)
 		return
 	default:
 		common.ApiErrorI18n(c, i18n.MsgInvalidParams)

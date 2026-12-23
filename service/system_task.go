@@ -355,6 +355,12 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		return
 	}
 
+	// 先确认授信侧表可用，避免侧表缺失时日志已删而侧行无法清理。
+	if err := model.EnsureCreditLogSnapshotTableReady(); err != nil {
+		failSystemTask(task, runnerID, err)
+		return
+	}
+
 	for {
 		remaining, err := model.CountOldLog(ctx, payload.TargetTimestamp)
 		if err != nil {
@@ -376,7 +382,7 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		// rows cannot be removed and we fail instead of busy-looping.
 		progressed := false
 		for state.Remaining > 0 {
-			rowsAffected, err := model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
+			rowsAffected, logIds, err := model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
 			if err != nil {
 				failSystemTask(task, runnerID, err)
 				return
@@ -385,6 +391,11 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 				break
 			}
 			progressed = true
+			// 先删日志再按 log_id 清理对应授信侧行；中断后最多残留快照，不会出现日志在而快照已清空。
+			if _, err := model.DeleteCreditSnapshotsByLogIds(ctx, logIds, payload.TargetTimestamp); err != nil {
+				failSystemTask(task, runnerID, err)
+				return
+			}
 
 			state.Processed += rowsAffected
 			if state.Total < state.Processed {
@@ -406,6 +417,18 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		if !progressed {
 			failSystemTask(task, runnerID, errors.New("no log rows were deleted"))
 			return
+		}
+	}
+
+	// 日志已清空后，再排空无对应日志的遗留侧行；日志与快照均已过保留窗，不影响保留窗数据。
+	for {
+		deleted, err := model.DeleteOldCreditSnapshotBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
+		if err != nil {
+			failSystemTask(task, runnerID, err)
+			return
+		}
+		if deleted == 0 {
+			break
 		}
 	}
 
