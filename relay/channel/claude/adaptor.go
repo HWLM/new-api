@@ -31,9 +31,15 @@ func (a *Adaptor) ConvertClaudeRequest(c *gin.Context, info *relaycommon.RelayIn
 	if info != nil && info.ChannelSetting.PureClaude {
 		kiroCompat := info.ChannelSetting.PureClaudeKiroCompat
 		modelName := pureClaudeRequestModelName(request, info)
-		// Opus 5.5 rejects budget-based thinking upstream; mirror that 400
-		// instead of rewriting "enabled" into adaptive for this model.
-		if apiErr := rejectPureClaudeOpus55EnabledThinking(modelName, request); apiErr != nil {
+		// Validate required Anthropic HTTP headers first when an HTTP request is present.
+		apiVersion, apiErr := validatePureClaudeHeaders(c)
+		if apiErr != nil {
+			return nil, apiErr
+		}
+		// Enforce Anthropic Messages API parameter constraints (including
+		// per-model sampling, prefill, and thinking restrictions) before any
+		// pure_claude transform or identity instruction mutates the request.
+		if apiErr := validatePureClaudeParams(apiVersion, modelName, request); apiErr != nil {
 			return nil, apiErr
 		}
 		// Signature structure guard runs before the pure_claude transforms and the

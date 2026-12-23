@@ -38,6 +38,7 @@ func signatureGuardContext(requestID string) *gin.Context {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("anthropic-version", "2023-06-01")
 	if requestID != "" {
 		c.Set(common.RequestIdKey, requestID)
 	}
@@ -75,6 +76,12 @@ func thinkingContentBlock(signature any, includeSignature bool) map[string]any {
 }
 
 func signatureRequest(messages ...dto.ClaudeMessage) *dto.ClaudeRequest {
+	// Claude 4.6+ rejects trailing assistant prefill; append a follow-up user turn
+	// so multi-turn thinking-signature replay tests represent valid conversations
+	// while keeping all prior message indices unchanged.
+	if len(messages) > 0 && strings.EqualFold(messages[len(messages)-1].Role, "assistant") {
+		messages = append(messages, userSignatureMessage())
+	}
 	return &dto.ClaudeRequest{
 		Model:    "claude-opus-4-8",
 		Messages: messages,

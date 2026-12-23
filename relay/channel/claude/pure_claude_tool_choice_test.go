@@ -91,7 +91,7 @@ func TestConvertClaudeRequestDisablesThinkingForTinyEnforcedMaxTokens(t *testing
 		c := newContext(16)
 		request := &dto.ClaudeRequest{
 			MaxTokens: uintPtr(16),
-			Thinking:  &dto.Thinking{Type: "enabled", BudgetTokens: intPtr(2000)},
+			Thinking:  &dto.Thinking{Type: "adaptive"},
 			Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
 		}
 
@@ -137,7 +137,7 @@ func TestConvertClaudeRequestDisablesThinkingForTinyEnforcedMaxTokens(t *testing
 		c := newContext(128)
 		request := &dto.ClaudeRequest{
 			MaxTokens: uintPtr(256),
-			Thinking:  &dto.Thinking{Type: "enabled", BudgetTokens: intPtr(2000)},
+			Thinking:  &dto.Thinking{Type: "adaptive"},
 			Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
 		}
 
@@ -160,7 +160,7 @@ func TestConvertClaudeRequestKiroCompatOffSkipsTinyMaxTokensThinkingSuppression(
 	}}}
 	request := &dto.ClaudeRequest{
 		MaxTokens: uintPtr(16),
-		Thinking:  &dto.Thinking{Type: "enabled", BudgetTokens: intPtr(2000)},
+		Thinking:  &dto.Thinking{Type: "adaptive"},
 		Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
 	}
 

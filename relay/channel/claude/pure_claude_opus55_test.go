@@ -41,7 +41,7 @@ func TestConvertClaudeRequestOpus55DefaultsToAdaptiveThinking(t *testing.T) {
 	assert.Equal(t, uint(pureClaudeMinMaxTokens), *converted.MaxTokens)
 }
 
-func TestConvertClaudeRequestOpus55DisabledThinkingStaysOff(t *testing.T) {
+func TestConvertClaudeRequestOpus55DisabledThinkingReturnsUpstream400(t *testing.T) {
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	request := &dto.ClaudeRequest{
 		Model:     "claude-opus-5-5",
@@ -50,15 +50,13 @@ func TestConvertClaudeRequestOpus55DisabledThinkingStaysOff(t *testing.T) {
 		Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
 	}
 
-	result, err := (&Adaptor{}).ConvertClaudeRequest(c, opus55TestInfo(true, true), request)
+	_, err := (&Adaptor{}).ConvertClaudeRequest(c, opus55TestInfo(true, true), request)
 
-	require.NoError(t, err)
-	converted, ok := result.(*dto.ClaudeRequest)
-	require.True(t, ok)
-	require.NotNil(t, converted.Thinking)
-	assert.Equal(t, "disabled", converted.Thinking.Type)
-	require.NotNil(t, converted.MaxTokens)
-	assert.Equal(t, uint(16), *converted.MaxTokens)
+	require.Error(t, err)
+	apiErr, ok := err.(*types.NewAPIError)
+	require.True(t, ok, "expected *types.NewAPIError, got %T", err)
+	assert.Equal(t, http.StatusBadRequest, apiErr.StatusCode)
+	assert.Equal(t, "claude-opus-5-5 requires adaptive thinking; omit thinking or use thinking.type=adaptive and output_config.effort", apiErr.ToClaudeError().Message)
 }
 
 func TestConvertClaudeRequestOpus55EnabledThinkingReturnsUpstream400(t *testing.T) {
@@ -134,11 +132,12 @@ func TestConvertClaudeRequestNonOpus55KeepsExistingThinkingBehavior(t *testing.T
 		assert.Nil(t, converted.Thinking)
 	})
 
-	t.Run("enabled is still rewritten to adaptive", func(t *testing.T) {
+	t.Run("enabled is still rewritten to adaptive on 4.6", func(t *testing.T) {
 		c, _ := gin.CreateTestContext(httptest.NewRecorder())
 		request := &dto.ClaudeRequest{
-			Model:    "claude-opus-4-8",
-			Thinking: &dto.Thinking{Type: "enabled", BudgetTokens: intPtr(1024)},
+			Model:     "claude-opus-4-6",
+			MaxTokens: uintPtr(2048),
+			Thinking:  &dto.Thinking{Type: "enabled", BudgetTokens: intPtr(1024)},
 		}
 
 		result, err := (&Adaptor{}).ConvertClaudeRequest(c, opus55TestInfo(true, true), request)
