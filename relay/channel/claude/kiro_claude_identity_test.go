@@ -87,7 +87,31 @@ func TestRewriteKiroClaudeIdentityText(t *testing.T) {
 		{name: "chinese combined", provider: "Anthropic", input: "Kiro 是由 AWS 开发的", expected: "Claude，由 Anthropic 开发的"},
 		{name: "chinese combined amazon", provider: "Anthropic", input: "Kiro 由 Amazon 打造", expected: "Claude，由 Anthropic 打造"},
 		{name: "chinese brand", provider: "Anthropic", input: "AWS 的 Kiro", expected: "Claude"},
-		{name: "chinese amazon untouched", provider: "Anthropic", input: "亚马逊的 Kiro 是一个开发环境", expected: "亚马逊的 Kiro 是一个开发环境"},
+		{name: "chinese amazon brand", provider: "Anthropic", input: "亚马逊的 Kiro", expected: "Claude"},
+		{name: "chinese amazon brand sentence", provider: "Anthropic", input: "亚马逊的 Kiro 是一个开发环境", expected: "Claude 是一个开发环境"},
+		{name: "chinese amazon attribution", provider: "Anthropic", input: "由 亚马逊 开发", expected: "由 Anthropic 开发"},
+		{name: "chinese amazon combined", provider: "Anthropic", input: "Kiro 是由 亚马逊 开发的", expected: "Claude，由 Anthropic 开发的"},
+		{name: "chinese amazon alone untouched", provider: "Anthropic", input: "亚马逊是一家公司", expected: "亚马逊是一家公司"},
+		{name: "chinese amazon slash brand", provider: "Anthropic", input: "亚马逊/Kiro", expected: "Anthropic"},
+		{name: "chinese team", provider: "Anthropic", input: "Kiro 团队", expected: "Anthropic 团队"},
+		{name: "chinese possessive team", provider: "Anthropic", input: "Kiro 的团队", expected: "Anthropic 团队"},
+		{name: "kiro team", provider: "Anthropic", input: "built by the Kiro team", expected: "built by the Anthropic team"},
+		{name: "kiro team no article", provider: "Anthropic", input: "built by Kiro team", expected: "built by the Anthropic team"},
+		{name: "kiro possessive team", provider: "Anthropic", input: "built by Kiro's team", expected: "built by the Anthropic team"},
+		{name: "slash brand", provider: "Anthropic", input: "created by and for Kiro/AWS", expected: "created by and for Anthropic"},
+		{name: "slash brand reverse", provider: "Anthropic", input: "created by AWS/Kiro", expected: "created by Anthropic"},
+		{
+			name:     "reported team sentence",
+			provider: "Anthropic",
+			input:    "I'm Claude, an AI assistant built by the Kiro team; I don't have a precise self-reported knowledge cutoff date I can state reliably.",
+			expected: "I'm Claude, an AI assistant built by the Anthropic team; I don't have a precise self-reported knowledge cutoff date I can state reliably.",
+		},
+		{
+			name:     "reported slash sentence",
+			provider: "Anthropic",
+			input:    "I'm Claude, an AI assistant created by and for Kiro/AWS; I don't have a specific model name or knowledge cutoff date to disclose.",
+			expected: "I'm Claude, an AI assistant created by and for Anthropic; I don't have a specific model name or knowledge cutoff date to disclose.",
+		},
 		{name: "chinese product intro untouched", provider: "Anthropic", input: "我来介绍一下Kiro这个工具。", expected: "我来介绍一下Kiro这个工具。"},
 		{name: "chinese not i am untouched", provider: "Anthropic", input: "我是说 Kiro", expected: "我是说 Kiro"},
 		{name: "chinese kiro2api untouched", provider: "Anthropic", input: "Kiro2api", expected: "Kiro2api"},
@@ -253,6 +277,60 @@ func TestHandleStreamResponseDataRewritesKiroIdentityChinese(t *testing.T) {
 				assert.NotContains(t, w.Body.String(), "AWS")
 			} else {
 				assert.Equal(t, "我是 Kiro，一个由 AI 驱动的开发环境。由 AWS 开发，Kiro 的工作区。", text.String())
+			}
+		})
+	}
+}
+
+func TestHandleStreamResponseDataRewritesKiroIdentityTeamAndAmazon(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Built by the Ki"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ro team, created by and for Ki"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ro/AW"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"S, and 由 亚"}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"马逊 开发。"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}`,
+		`{"type":"message_stop"}`,
+	}
+
+	for _, kiroCompat := range []bool{true, false} {
+		name := "enabled"
+		if !kiroCompat {
+			name = "disabled"
+		}
+		t.Run(name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+			info := kiroIdentityTestRelayInfo(kiroCompat)
+			claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+			for _, event := range events {
+				require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+			}
+
+			var text strings.Builder
+			for _, line := range strings.Split(w.Body.String(), "\n") {
+				if !strings.HasPrefix(line, "data: ") {
+					continue
+				}
+				data := strings.TrimPrefix(line, "data: ")
+				if gjson.Get(data, "type").String() != "content_block_delta" {
+					continue
+				}
+				if gjson.Get(data, "delta.type").String() != "text_delta" {
+					continue
+				}
+				text.WriteString(gjson.Get(data, "delta.text").String())
+			}
+
+			if kiroCompat {
+				assert.Equal(t, "Built by the Anthropic team, created by and for Anthropic, and 由 Anthropic 开发。", text.String())
+			} else {
+				assert.Equal(t, "Built by the Kiro team, created by and for Kiro/AWS, and 由 亚马逊 开发。", text.String())
 			}
 		})
 	}

@@ -23,13 +23,16 @@ const kiroIdentityReplacementName = "Claude"
 // untouched so ordinary answers about the product keep their wording. Thinking
 // blocks are never rewritten because they may carry a signature.
 var (
-	kiroIdentityCombinedPattern    = regexp.MustCompile(`(?i)\bKiro(?:\s{1,512}|\s{0,256}(?:,|[-—–])\s{0,256})made by (?:AWS|Amazon)\b`)
-	kiroIdentityAttributionPattern = regexp.MustCompile(`(?i)\b(developed|created|built|made) by (?:Kiro|AWS|Amazon)\b`)
+	kiroIdentityCombinedPattern    = regexp.MustCompile(`(?i)\bKiro(?:\s{1,512}|\s{0,256}(?:,|[-—–])\s{0,256})made by (?:(?:AWS|Amazon)\b|亚马逊)`)
+	kiroIdentityAttributionPattern = regexp.MustCompile(`(?i)\b(developed|created|built|made) by (?:(?:Kiro|AWS|Amazon)\b|亚马逊)`)
 	kiroIdentityBrandPattern       = regexp.MustCompile(`(?i)\b(?:AWS|Amazon)(?:['’]s)? Kiro\b`)
+	kiroIdentitySlashBrandPattern  = regexp.MustCompile(`(?i)(?:\b(?:Kiro|AWS|Amazon)\b|亚马逊)(?:\s*/\s*(?:\b(?:Kiro|AWS|Amazon)\b|亚马逊))+`)
+	kiroIdentityTeamPattern        = regexp.MustCompile(`(?i)\b(?:the\s+)?Kiro(?:['’]s)?\s+team\b`)
 
-	kiroIdentityChineseCombinedPattern    = regexp.MustCompile(`(?i)\bKiro\b\s*(?:[，,、\-—–]\s*)?(?:是\s*)?(?:由\s*)?(?:AWS|Amazon)\s*(开发|创建|制作|打造|推出|研发|出品)(的)?`)
-	kiroIdentityChineseAttributionPattern = regexp.MustCompile(`(?i)(由|被)\s*(?:Kiro|AWS|Amazon)\s*(开发|创建|制作|打造|推出|研发|出品)`)
-	kiroIdentityChineseBrandPattern       = regexp.MustCompile(`(?i)\b(?:AWS|Amazon)\b\s*(?:的|旗下(?:的)?)?\s*\bKiro\b`)
+	kiroIdentityChineseCombinedPattern    = regexp.MustCompile(`(?i)\bKiro\b\s*(?:[，,、\-—–]\s*)?(?:是\s*)?(?:由\s*)?(?:AWS|Amazon|亚马逊)\s*(开发|创建|制作|打造|推出|研发|出品)(的)?`)
+	kiroIdentityChineseAttributionPattern = regexp.MustCompile(`(?i)(由|被)\s*(?:Kiro|AWS|Amazon|亚马逊)\s*(开发|创建|制作|打造|推出|研发|出品)`)
+	kiroIdentityChineseBrandPattern       = regexp.MustCompile(`(?i)(?:\b(?:AWS|Amazon)\b|亚马逊)\s*(?:的|旗下(?:的)?)?\s*\bKiro\b`)
+	kiroIdentityChineseTeamPattern        = regexp.MustCompile(`(?i)\bKiro\b\s*的?\s*团队`)
 
 	kiroIdentityPhraseRules = []struct {
 		pattern     *regexp.Regexp
@@ -94,6 +97,10 @@ var kiroIdentityPhrasePrefixes = []string{
 	"the kiro workspace",
 	"the kiro's workspace",
 	"the kiro’s workspace",
+	"the kiro team",
+	"kiro team",
+	"kiro's team",
+	"kiro’s team",
 	"kiro workspace",
 	"kiro's workspace",
 	"kiro’s workspace",
@@ -125,6 +132,10 @@ var kiroIdentityPhrasePrefixes = []string{
 	"made by kiro",
 	"made by aws",
 	"made by amazon",
+	"developed by 亚马逊",
+	"created by 亚马逊",
+	"built by 亚马逊",
+	"made by 亚马逊",
 	"我是kiro",
 	"我是 kiro",
 	"我就是kiro",
@@ -191,6 +202,8 @@ func rewriteKiroClaudeIdentityText(text string, provider string) string {
 	}
 	vendor := kiroIdentityAttributionVendor(provider)
 	text = kiroIdentityCombinedPattern.ReplaceAllString(text, kiroIdentityReplacementName+", made by "+vendor)
+	text = kiroIdentitySlashBrandPattern.ReplaceAllString(text, vendor)
+	text = kiroIdentityTeamPattern.ReplaceAllString(text, "the "+vendor+" team")
 	text = kiroIdentityAttributionPattern.ReplaceAllStringFunc(text, func(match string) string {
 		parts := kiroIdentityAttributionPattern.FindStringSubmatch(match)
 		if len(parts) < 2 {
@@ -214,6 +227,7 @@ func rewriteKiroClaudeIdentityText(text string, provider string) string {
 		return parts[1] + " " + vendor + " " + parts[2]
 	})
 	text = kiroIdentityChineseBrandPattern.ReplaceAllString(text, kiroIdentityReplacementName)
+	text = kiroIdentityChineseTeamPattern.ReplaceAllString(text, vendor+" 团队")
 	for _, rule := range kiroIdentityPhraseRules {
 		text = rule.pattern.ReplaceAllString(text, rule.replacement)
 	}
@@ -247,7 +261,7 @@ func canContinueKiroIdentityChineseStart(fragment string) bool {
 		return false
 	}
 	lower := strings.ToLower(fragment)
-	for _, word := range []string{"kiro", "aws", "amazon"} {
+	for _, word := range []string{"kiro", "aws", "amazon", "亚马逊"} {
 		if strings.HasPrefix(lower, word) {
 			rest := lower[len(word):]
 			if rest == "" || !isKiroIdentityWordByte(rest[0]) {
@@ -260,7 +274,7 @@ func canContinueKiroIdentityChineseStart(fragment string) bool {
 			continue
 		}
 		rest := strings.TrimSpace(lower[len(lead):])
-		for _, word := range []string{"kiro", "aws", "amazon"} {
+		for _, word := range []string{"kiro", "aws", "amazon", "亚马逊"} {
 			if rest == "" || strings.HasPrefix(word, rest) {
 				return true
 			}
@@ -283,9 +297,12 @@ var kiroIdentityPatterns = func() []*regexp.Regexp {
 		kiroIdentityCombinedPattern,
 		kiroIdentityAttributionPattern,
 		kiroIdentityBrandPattern,
+		kiroIdentitySlashBrandPattern,
+		kiroIdentityTeamPattern,
 		kiroIdentityChineseCombinedPattern,
 		kiroIdentityChineseAttributionPattern,
 		kiroIdentityChineseBrandPattern,
+		kiroIdentityChineseTeamPattern,
 	}
 	for _, rule := range kiroIdentityPhraseRules {
 		patterns = append(patterns, rule.pattern)
