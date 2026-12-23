@@ -5,7 +5,6 @@ import (
 	"crypto/rand"
 	"encoding/binary"
 	"encoding/hex"
-	"fmt"
 	"net/http"
 	"strings"
 	"sync"
@@ -29,19 +28,15 @@ const (
 	claudeIDRequestStateContextKey = "claude_id_sanitization_request_state"
 )
 
-// claudeOrganizationIDNamespace is the fixed RFC 4122 namespace UUID used to
-// derive deterministic per-channel Anthropic-Organization-Id (UUIDv5) values.
-var claudeOrganizationIDNamespace = uuid.MustParse("7c9e6679-7425-40de-944b-e07fc1f90ae7")
-
 // Claude 响应标识脱敏：把上游返回的 Message ID、Tool Use ID、Request ID
 // 替换为符合 Anthropic 官方规范的 RFC 9562 UUIDv7 + Bitcoin Base58 标识，
-// 并为 Anthropic-Organization-Id 提供渠道级稳定的 RFC 4122 UUIDv5（支持渠道配置覆盖）。
+// 并为缺失的 Anthropic-Organization-Id 补充随机生成的 RFC 4122 UUIDv4（支持渠道配置覆盖）。
 //
 // 编码规则：
 //   - Message ID: msg_01 + 22 位 Bitcoin Base58（UUIDv7，与同请求 Request-Id 时间前缀一致且略晚）
 //   - Tool Use ID: 普通工具 toolu_01 + 22 位，服务端工具 srvtoolu_01 + 22 位（UUIDv7，落库 7 天逆向映射）
 //   - Request ID: req_01 + 22 位 Bitcoin Base58（UUIDv7，时间单调递增）
-//   - Organization ID: 上游透传 > 渠道配置 claude_organization_id > 渠道级确定性 UUIDv5
+//   - Organization ID: 上游透传 > 渠道配置 claude_organization_id > 每次请求随机生成新 UUIDv4
 //
 // 所有路径 fail-open：密钥/数据库不可用时保留上游原 ID。
 // 仅在渠道同时开启 pure_claude 与 claude_id_sanitization 时生效。
@@ -389,14 +384,6 @@ func (s *claudeIDSanitizer) resolveRequestID(state *claudeIDRequestState, origin
 	}
 	alias, _ := s.nextV7ID("req_01")
 	return alias
-}
-
-func (s *claudeIDSanitizer) channelOrganizationID(ctx context.Context, channelID int) string {
-	ns := claudeOrganizationIDNamespace
-	if secret := s.ensureSecret(ctx); secret != nil {
-		ns = uuid.NewSHA1(claudeOrganizationIDNamespace, secret[:])
-	}
-	return uuid.NewSHA1(ns, []byte(fmt.Sprintf("channel:%d", channelID))).String()
 }
 
 // ── JSON 站点扫描 ────────────────────────────────────────────────────────────
@@ -907,7 +894,7 @@ func EffectiveClaudeErrorRequestID(c *gin.Context, fallbackID string) string {
 // same pure_claude + claude_id_sanitization switch:
 //  1. existing header or upstream response header is kept as-is;
 //  2. optional valid UUID in ChannelSetting.ClaudeOrganizationID is used;
-//  3. otherwise a stable deterministic channel-scoped RFC 4122 UUIDv5 is derived.
+//  3. otherwise a fresh random RFC 4122 UUIDv4 is generated per request.
 func EnsureClaudeOrganizationIDHeader(c *gin.Context, resp *http.Response, info *relaycommon.RelayInfo) {
 	if !ClaudeIDSanitizationEnabled(info) || info.RelayFormat != types.RelayFormatClaude {
 		return
@@ -930,8 +917,7 @@ func EnsureClaudeOrganizationIDHeader(c *gin.Context, resp *http.Response, info 
 			return
 		}
 	}
-	orgID := currentClaudeIDSanitizer().channelOrganizationID(requestContext(c), info.GetChannelID())
-	c.Writer.Header().Set(claudeOrganizationIDHeader, orgID)
+	c.Writer.Header().Set(claudeOrganizationIDHeader, uuid.NewString())
 }
 
 func headerNonEmpty(header http.Header, name string) bool {

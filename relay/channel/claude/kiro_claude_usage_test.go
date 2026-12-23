@@ -233,3 +233,28 @@ func TestApplyKiroClaudeCacheToStreamReduction(t *testing.T) {
 	require.NotNil(t, noThinking.enrichedUsage)
 	assert.Nil(t, noThinking.enrichedUsage.OutputTokensDetails)
 }
+
+func TestClaudeUsageMarshalOmitsInternalCacheCreationFields(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := kiroCacheTestRelayInfo()
+	reduced := &pureClaudeStreamReduction{
+		id:           "msg_01Test",
+		model:        "claude-opus-5-5",
+		inputTokens:  1100,
+		outputTokens: 50,
+	}
+	applyKiroClaudeCacheToStreamReduction(info, reduced)
+	// Even if internal fields are populated in memory, they must never leak on the wire.
+	reduced.enrichedUsage.ClaudeCacheCreation5mTokens = 990
+	reduced.enrichedUsage.ClaudeCacheCreation1hTokens = 123
+
+	err := replayCanonicalClaudeStream(c, info, reduced, `{"ok":true}`)
+	require.Nil(t, err)
+	body := w.Body.String()
+	assert.NotContains(t, body, "claude_cache_creation_5_m_tokens")
+	assert.NotContains(t, body, "claude_cache_creation_1_h_tokens")
+	assert.Contains(t, body, `"ephemeral_5m_input_tokens":990`)
+}

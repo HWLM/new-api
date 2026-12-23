@@ -31,14 +31,15 @@ type ChannelSettings struct {
 	// Claude /v1/messages responses with time-ordered RFC 9562 UUIDv7 Base58
 	// aliases that match official Claude format and length; tool use IDs are
 	// restored automatically before the next request is sent upstream, and
-	// Anthropic-Organization-Id is filled with a stable channel-scoped UUIDv5.
+	// Anthropic-Organization-Id is filled with a fresh random UUIDv4 per request
+	// when the upstream omits it.
 	// Only effective when PureClaude is also on. Off by default.
 	ClaudeIDSanitization bool `json:"claude_id_sanitization,omitempty"`
 	// ClaudeOrganizationID optionally pins the Anthropic-Organization-Id
 	// response header for this channel when the upstream does not supply one.
-	// Must be a valid UUID string; when empty or invalid, a deterministic
-	// channel-scoped UUIDv5 is derived instead. Only effective when PureClaude
-	// and ClaudeIDSanitization are both on.
+	// Must be a valid UUID string; when empty or invalid, a fresh random UUIDv4
+	// is generated per request instead. Only effective when PureClaude and
+	// ClaudeIDSanitization are both on.
 	ClaudeOrganizationID string `json:"claude_organization_id,omitempty"`
 	// IdentityOverride appends an instruction telling the model to answer
 	// identity questions as Claude made by Anthropic, hiding the upstream

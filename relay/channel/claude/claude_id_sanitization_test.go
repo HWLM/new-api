@@ -440,7 +440,7 @@ func TestEnsureClaudeOrganizationIDHeader(t *testing.T) {
 	store.secret = testClaudeIDSecretHex
 	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
 
-	uuidV5 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	run := func(info *relaycommon.RelayInfo, upstream string) string {
 		w := httptest.NewRecorder()
 		c, _ := gin.CreateTestContext(w)
@@ -455,14 +455,9 @@ func TestEnsureClaudeOrganizationIDHeader(t *testing.T) {
 	ch73.ChannelMeta.ChannelId = 73
 	org1 := run(ch73, "")
 	org2 := run(ch73, "")
-	assert.Regexp(t, uuidV5, org1)
-	assert.Equal(t, org1, org2, "same channel must produce a stable deterministic UUIDv5")
-
-	ch74 := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
-	ch74.ChannelMeta.ChannelId = 74
-	org74 := run(ch74, "")
-	assert.Regexp(t, uuidV5, org74)
-	assert.NotEqual(t, org1, org74, "different channels must derive distinct organization IDs")
+	assert.Regexp(t, uuidV4, org1)
+	assert.Regexp(t, uuidV4, org2)
+	assert.NotEqual(t, org1, org2, "each request must generate a fresh random UUIDv4")
 
 	const configuredOrg = "550e8400-e29b-41d4-a716-446655440000"
 	chConfigured := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
@@ -473,7 +468,11 @@ func TestEnsureClaudeOrganizationIDHeader(t *testing.T) {
 	chInvalidCfg := newClaudeIDTestRelayInfo(types.RelayFormatClaude, true, true)
 	chInvalidCfg.ChannelMeta.ChannelId = 73
 	chInvalidCfg.ChannelMeta.ChannelSetting.ClaudeOrganizationID = "not-a-uuid"
-	assert.Equal(t, org1, run(chInvalidCfg, ""), "invalid configured UUID must fall back to deterministic UUIDv5")
+	orgInvalid1 := run(chInvalidCfg, "")
+	orgInvalid2 := run(chInvalidCfg, "")
+	assert.Regexp(t, uuidV4, orgInvalid1, "invalid configured UUID must fall back to random UUIDv4")
+	assert.Regexp(t, uuidV4, orgInvalid2)
+	assert.NotEqual(t, orgInvalid1, orgInvalid2)
 
 	const upstreamOrg = "1e6ed43a-ba93-48e8-bc1d-54adbae1b371"
 	assert.Equal(t, upstreamOrg, run(chConfigured, upstreamOrg), "upstream value must take precedence")
@@ -488,7 +487,7 @@ func TestDoResponseFillsOrganizationIDUnderSanitizationSwitch(t *testing.T) {
 	store := newMemoryClaudeIDAliasStore()
 	store.secret = testClaudeIDSecretHex
 	t.Cleanup(withClaudeIDSanitizerForTest(newTestClaudeIDSanitizer(store, &clock)))
-	uuidV5 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
+	uuidV4 := regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 	body := `{"id":"msg_01UpstreamOrg","type":"message","role":"assistant","content":[{"type":"text","text":"hi"}],"stop_reason":"end_turn","usage":{"input_tokens":1,"output_tokens":1}}`
 
 	run := func(sanitization bool) *httptest.ResponseRecorder {
@@ -510,8 +509,9 @@ func TestDoResponseFillsOrganizationIDUnderSanitizationSwitch(t *testing.T) {
 
 	firstOrg := run(true).Header().Get(claudeOrganizationIDHeader)
 	secondOrg := run(true).Header().Get(claudeOrganizationIDHeader)
-	assert.Regexp(t, uuidV5, firstOrg)
-	assert.Equal(t, firstOrg, secondOrg)
+	assert.Regexp(t, uuidV4, firstOrg)
+	assert.Regexp(t, uuidV4, secondOrg)
+	assert.NotEqual(t, firstOrg, secondOrg)
 	assert.Empty(t, run(false).Header().Get(claudeOrganizationIDHeader), "switch off must not add the header")
 }
 
