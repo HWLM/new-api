@@ -3,6 +3,7 @@ package claude
 import (
 	"fmt"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/QuantumNous/new-api/common"
@@ -149,17 +150,148 @@ func PureClaudePublicErrorType(statusCode int) string {
 	}
 }
 
+type pureClaudeUpstreamErrorWhitelistRule struct {
+	statusCode int
+	keywords   []string
+	extract    func(raw string) (string, bool)
+}
+
+var pureClaudeSignatureErrorRe = regexp.MustCompile(
+	`(?:(messages\.\d+\.content\.\d+):\s*)?(Invalid ` + "`signature`" + ` in ` + "`(?:thinking|redacted_thinking)`" + ` block)`,
+)
+
+// pureClaudeUpstreamErrorWhitelist lists upstream errors that are allowed to
+// pass through pure_claude sanitization as canonical Anthropic errors with
+// request_id in the body. Every rule requires BOTH an exact HTTP status code
+// match AND a keyword match, and extracts only the clean official message so
+// upstream wrapper text (e.g. "Bedrock error message: ...") can never leak.
+var pureClaudeUpstreamErrorWhitelist = []pureClaudeUpstreamErrorWhitelistRule{
+	{
+		statusCode: http.StatusBadRequest,
+		keywords: []string{
+			"Invalid `signature` in `thinking` block",
+			"Invalid `signature` in `redacted_thinking` block",
+		},
+		extract: extractPureClaudeSignatureErrorMessage,
+	},
+}
+
+func extractPureClaudeSignatureErrorMessage(raw string) (string, bool) {
+	matches := pureClaudeSignatureErrorRe.FindStringSubmatch(raw)
+	if len(matches) < 3 {
+		return "", false
+	}
+	if matches[1] != "" {
+		return matches[1] + ": " + matches[2], true
+	}
+	return matches[2], true
+}
+
+func matchPureClaudeUpstreamErrorWhitelist(apiErr *types.NewAPIError) (string, bool) {
+	if apiErr == nil {
+		return "", false
+	}
+	raw := strings.TrimSpace(apiErr.Error())
+	if raw == "" {
+		return "", false
+	}
+	for _, rule := range pureClaudeUpstreamErrorWhitelist {
+		if apiErr.StatusCode != rule.statusCode {
+			continue
+		}
+		matchedKeyword := false
+		for _, kw := range rule.keywords {
+			if strings.Contains(raw, kw) {
+				matchedKeyword = true
+				break
+			}
+		}
+		if !matchedKeyword {
+			continue
+		}
+		if msg, ok := rule.extract(raw); ok {
+			return msg, true
+		}
+	}
+	return "", false
+}
+
+func appendPureClaudePlatformRequestID(message, requestID string) string {
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return message
+	}
+	suffix := fmt.Sprintf("(request id: %s)", requestID)
+	if strings.Contains(message, suffix) {
+		return message
+	}
+	return common.MessageWithRequestId(message, requestID)
+}
+
+func cloneLocalClaudeErrorWithRequestID(apiErr *types.NewAPIError, requestID string) *types.NewAPIError {
+	if apiErr == nil || !apiErr.IsLocalError() || apiErr.GetErrorType() != types.ErrorTypeClaudeError {
+		return apiErr
+	}
+	requestID = strings.TrimSpace(requestID)
+	if requestID == "" {
+		return apiErr
+	}
+	claudeErr := apiErr.ToClaudeError()
+	updatedMsg := appendPureClaudePlatformRequestID(claudeErr.Message, requestID)
+	opts := []types.NewAPIErrorOptions{types.ErrOptionWithLocalError()}
+	if types.IsSkipRetryError(apiErr) {
+		opts = append(opts, types.ErrOptionWithSkipRetry())
+	}
+	if apiErr.IncludeRequestIdInBody() {
+		opts = append(opts, types.ErrOptionWithRequestIdInBody())
+	}
+	return types.WithClaudeError(types.ClaudeError{
+		Type:    claudeErr.Type,
+		Message: updatedMsg,
+	}, apiErr.StatusCode, opts...)
+}
+
 // PureClaudePublicError builds the client-facing replacement for an upstream
-// error on a pure_claude channel. The upstream HTTP status code is preserved;
-// message, type and code are generic. The original *NewAPIError is NOT modified,
-// so retry / failover decisions, channel-disable checks and the admin error log
-// keep using the upstream original message, code and status.
+// error on a pure_claude channel without a platform request ID suffix.
 func PureClaudePublicError(apiErr *types.NewAPIError, relayFormat types.RelayFormat) *types.NewAPIError {
+	return pureClaudePublicErrorWithRequestID(apiErr, relayFormat, "")
+}
+
+// pureClaudePublicErrorWithRequestID builds the client-facing replacement for
+// an upstream error on a pure_claude channel. Whitelisted upstream errors
+// (matched by status code + keyword, e.g. 400 invalid thinking signature) pass
+// through with their canonical Anthropic message and request_id in the body;
+// every other upstream error gets a generic Chinese message with no top-level
+// request_id. When requestID is non-empty, the local platform request ID is
+// appended to the client-facing message so support can look up the request in
+// logs while still keeping upstream internals hidden. The original *NewAPIError
+// is NOT modified.
+func pureClaudePublicErrorWithRequestID(apiErr *types.NewAPIError, relayFormat types.RelayFormat, requestID string) *types.NewAPIError {
 	if apiErr == nil {
 		return nil
 	}
 	status := apiErr.StatusCode
-	message := PureClaudePublicErrorMessage(status)
+	if whitelistedMsg, ok := matchPureClaudeUpstreamErrorWhitelist(apiErr); ok {
+		msg := appendPureClaudePlatformRequestID(whitelistedMsg, requestID)
+		if relayFormat == types.RelayFormatClaude {
+			return types.WithClaudeError(types.ClaudeError{
+				Type:    PureClaudePublicErrorType(status),
+				Message: msg,
+			}, status,
+				types.ErrOptionWithLocalError(),
+				types.ErrOptionWithRequestIdInBody(),
+			)
+		}
+		return types.WithOpenAIError(types.OpenAIError{
+			Message: msg,
+			Type:    PureClaudePublicErrorType(status),
+			Code:    string(types.ErrorCodeBadResponseStatusCode),
+		}, status,
+			types.ErrOptionWithLocalError(),
+			types.ErrOptionWithRequestIdInBody(),
+		)
+	}
+	message := appendPureClaudePlatformRequestID(PureClaudePublicErrorMessage(status), requestID)
 	if relayFormat == types.RelayFormatClaude {
 		return types.WithClaudeError(types.ClaudeError{
 			Type:    PureClaudePublicErrorType(status),
@@ -191,12 +323,15 @@ func ClaudeErrorResponseBody(apiErr *types.NewAPIError, requestId string) gin.H 
 
 // PreparePureClaudeErrorResponse is the single entry point for the final
 // client-facing error write. On a pure_claude channel it:
-//   - removes the internal headers already queued on the client response, and
+//   - removes the internal headers already queued on the client response,
+//   - for local Claude-envelope errors, returns a non-mutating copy with the
+//     platform request ID appended to the message, and
 //   - for errors derived from an upstream payload, returns a sanitized
-//     replacement with the same status code and a generic Chinese message.
+//     replacement with the same status code, platform request ID suffix, and
+//     either the whitelisted canonical message or a generic Chinese message.
 //
-// The original error is never mutated. Off a pure_claude channel, or for a
-// local error, the original error is returned unchanged.
+// The original error is never mutated. Off a pure_claude channel, the original
+// error is returned unchanged.
 func PreparePureClaudeErrorResponse(c *gin.Context, apiErr *types.NewAPIError, relayFormat types.RelayFormat) *types.NewAPIError {
 	if apiErr == nil {
 		return nil
@@ -207,8 +342,12 @@ func PreparePureClaudeErrorResponse(c *gin.Context, apiErr *types.NewAPIError, r
 	if c != nil && c.Writer != nil {
 		StripPureClaudeInternalHeaders(c.Writer.Header())
 	}
+	platformRequestID := ""
+	if c != nil {
+		platformRequestID = strings.TrimSpace(c.GetString(common.RequestIdKey))
+	}
 	if !IsUpstreamDerivedError(apiErr) {
-		return apiErr
+		return cloneLocalClaudeErrorWithRequestID(apiErr, platformRequestID)
 	}
 	// Keep the complete upstream error (message / code / status) in the admin
 	// log before the client-facing copy replaces it. The relay loop has already
@@ -219,5 +358,5 @@ func PreparePureClaudeErrorResponse(c *gin.Context, apiErr *types.NewAPIError, r
 		"pure_claude upstream error: status_code=%d error_code=%s message=%s",
 		apiErr.StatusCode, apiErr.GetErrorCode(), apiErr.Error(),
 	))
-	return PureClaudePublicError(apiErr, relayFormat)
+	return pureClaudePublicErrorWithRequestID(apiErr, relayFormat, platformRequestID)
 }

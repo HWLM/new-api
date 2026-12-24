@@ -89,14 +89,14 @@ func TestPureClaudeValidationAnthropicVersionHeader(t *testing.T) {
 		}
 	}
 
-	t.Run("missing header", func(t *testing.T) {
+	t.Run("missing header defaults to 2023-06-01", func(t *testing.T) {
 		_, err := (&Adaptor{}).ConvertClaudeRequest(validationContext(), validationInfo(true), baseReq())
-		assertPureClaudeValidation400(t, err, "anthropic-version: header is required")
+		require.NoError(t, err)
 	})
 
-	t.Run("empty header", func(t *testing.T) {
+	t.Run("empty header defaults to 2023-06-01", func(t *testing.T) {
 		_, err := (&Adaptor{}).ConvertClaudeRequest(validationContext("   "), validationInfo(true), baseReq())
-		assertPureClaudeValidation400(t, err, "anthropic-version: header is required")
+		require.NoError(t, err)
 	})
 
 	t.Run("unsupported version", func(t *testing.T) {
@@ -567,6 +567,7 @@ func TestPureClaudeValidationToolChoice(t *testing.T) {
 
 func TestPureClaudeValidationErrorEnvelopeSurvivesSanitization(t *testing.T) {
 	c := validationContext("2023-06-01")
+	c.Set(common.RequestIdKey, "20261224120000validateid")
 	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PureClaude: true})
 	req := &dto.ClaudeRequest{
 		Model:       "claude-sonnet-4-6",
@@ -580,7 +581,8 @@ func TestPureClaudeValidationErrorEnvelopeSurvivesSanitization(t *testing.T) {
 	assert.Same(t, apiErr, wrapped)
 
 	sanitized := PreparePureClaudeErrorResponse(c, wrapped, types.RelayFormatClaude)
-	assert.Same(t, apiErr, sanitized)
+	require.NotSame(t, apiErr, sanitized)
+	assert.Equal(t, "temperature: range: 0..1", apiErr.ToClaudeError().Message)
 
 	raw, marshalErr := json.Marshal(ClaudeErrorResponseBody(sanitized, "req_01validate"))
 	require.NoError(t, marshalErr)
@@ -591,7 +593,7 @@ func TestPureClaudeValidationErrorEnvelopeSurvivesSanitization(t *testing.T) {
 	errObj, ok := parsed["error"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "invalid_request_error", errObj["type"])
-	assert.Equal(t, "temperature: range: 0..1", errObj["message"])
+	assert.Equal(t, "temperature: range: 0..1 (request id: 20261224120000validateid)", errObj["message"])
 }
 
 func TestPureClaudeValidationDoesNotAffectOpenAIFormat(t *testing.T) {

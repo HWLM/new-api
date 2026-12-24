@@ -6,6 +6,7 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -129,7 +130,7 @@ func CommonClaudeHeadersOperation(c *gin.Context, req *http.Header, info *relayc
 func (a *Adaptor) SetupRequestHeader(c *gin.Context, req *http.Header, info *relaycommon.RelayInfo) error {
 	channel.SetupApiRequestHeader(info, c, req)
 	req.Set("x-api-key", info.ApiKey)
-	anthropicVersion := c.Request.Header.Get("anthropic-version")
+	anthropicVersion := strings.TrimSpace(c.Request.Header.Get("anthropic-version"))
 	if anthropicVersion == "" {
 		anthropicVersion = "2023-06-01"
 	}

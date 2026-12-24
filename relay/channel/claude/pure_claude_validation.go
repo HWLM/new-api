@@ -17,6 +17,7 @@ const (
 	pureClaudeMinThinkingBudgetTokens = 1024
 	pureClaudeMinThinkingTopP         = 0.95
 	pureClaudeDeprecatedAllowedTopP   = 0.99
+	pureClaudeDefaultAPIVersion       = "2023-06-01"
 	pureClaudeAPIVersion20261021      = "2026-10-21"
 
 	pureClaudeEnabledThinkingNotSupportedMsg = `"thinking.type.enabled" is not supported for this model. Use "thinking.type.adaptive" and "output_config.effort" to control thinking behavior.`
@@ -165,23 +166,24 @@ func pureClaudeInvalidRequestError(message string) *types.NewAPIError {
 	)
 }
 
-// validatePureClaudeHeaders checks required Anthropic HTTP request headers
-// (currently anthropic-version). When c or c.Request is nil (synthetic unit
-// tests without an HTTP request), header validation is skipped.
+// validatePureClaudeHeaders checks the Anthropic anthropic-version request
+// header when provided. Missing or blank headers default to "2023-06-01" (matching
+// adaptor.SetupRequestHeader), while explicit unsupported or duplicated values
+// are rejected with 400 invalid_request_error.
 func validatePureClaudeHeaders(c *gin.Context) (string, *types.NewAPIError) {
 	if c == nil || c.Request == nil {
-		return "", nil
+		return pureClaudeDefaultAPIVersion, nil
 	}
 	values := c.Request.Header.Values("anthropic-version")
 	if len(values) == 0 {
-		return "", pureClaudeInvalidRequestError("anthropic-version: header is required")
+		return pureClaudeDefaultAPIVersion, nil
 	}
 	if len(values) > 1 {
 		return "", pureClaudeInvalidRequestError(fmt.Sprintf("anthropic-version: %q is not a valid version", strings.Join(values, ", ")))
 	}
 	version := strings.TrimSpace(values[0])
 	if version == "" {
-		return "", pureClaudeInvalidRequestError("anthropic-version: header is required")
+		return pureClaudeDefaultAPIVersion, nil
 	}
 	if _, ok := pureClaudeSupportedAPIVersions[version]; !ok {
 		return "", pureClaudeInvalidRequestError(fmt.Sprintf("anthropic-version: %q is not a valid version", version))
