@@ -273,3 +273,44 @@ describe('Save Claude signature', () => {
     expect(defaults.save_claude_signature).toBe(false)
   })
 })
+
+describe('Test route judge service', () => {
+  it('stores and restores switch, custom prompt, and custom threshold', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: true,
+      test_route_enabled: true,
+      test_route_channel_id: 42,
+      test_route_judge_enabled: true,
+      test_route_judge_prompt: '  Custom judge prompt?  ',
+      test_route_judge_threshold: 0.75,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.test_route_judge_enabled).toBe(true)
+    expect(settings.test_route_judge_prompt).toBe('Custom judge prompt?')
+    expect(settings.test_route_judge_threshold).toBe(0.75)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.test_route_judge_enabled).toBe(true)
+    expect(defaults.test_route_judge_prompt).toBe('Custom judge prompt?')
+    expect(defaults.test_route_judge_threshold).toBe(0.75)
+  })
+
+  it('normalizes default prompt to empty and omits default threshold', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: true,
+      test_route_enabled: true,
+      test_route_channel_id: 42,
+      test_route_judge_enabled: true,
+      test_route_judge_threshold: 0.6,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.test_route_judge_enabled).toBe(true)
+    expect(settings.test_route_judge_prompt).toBe('')
+    expect(settings.test_route_judge_threshold).toBeUndefined()
+  })
+})

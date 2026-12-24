@@ -61,3 +61,31 @@ func TestMatchTestRouteBodyMatchesCustomRuleInSystemPrompt(t *testing.T) {
 
 	assert.True(t, matchTestRouteBody(c, body, 73, "custom-system-rule"))
 }
+
+func TestMatchTestRouteBodyOnlyInspectsLatestTwoUserTurns(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	// Turn 2: probe from turn 1 is still within the last 2 user turns -> matches.
+	bodyTurn2 := []byte(`{
+		"messages": [
+			{"role": "user", "content": "你是谁？由哪家公司开发的？"},
+			{"role": "assistant", "content": "我是 Claude"},
+			{"role": "user", "content": "帮我写一个排序函数"}
+		]
+	}`)
+	c2, _ := gin.CreateTestContext(httptest.NewRecorder())
+	assert.True(t, matchTestRouteBody(c2, bodyTurn2, 73, ""))
+
+	// Turn 3: probe from turn 1 has slid out of the latest 2 user turns -> does not match.
+	bodyTurn3 := []byte(`{
+		"messages": [
+			{"role": "user", "content": "你是谁？由哪家公司开发的？"},
+			{"role": "assistant", "content": "我是 Claude"},
+			{"role": "user", "content": "帮我写一个排序函数"},
+			{"role": "assistant", "content": "好的"},
+			{"role": "user", "content": "再帮我写个单元测试"}
+		]
+	}`)
+	c3, _ := gin.CreateTestContext(httptest.NewRecorder())
+	assert.False(t, matchTestRouteBody(c3, bodyTurn3, 73, ""))
+}

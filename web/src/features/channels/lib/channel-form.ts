@@ -41,7 +41,11 @@ import {
   normalizeEnforceMaxTokensThreshold,
 } from './enforce-max-tokens'
 import {
+  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+  DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   DEFAULT_TEST_ROUTE_RULES,
+  normalizeTestRouteJudgePromptForStorage,
+  normalizeTestRouteJudgeThreshold,
   normalizeTestRouteRulesForStorage,
 } from './test-route-rules'
 
@@ -300,6 +304,9 @@ export const channelFormSchema = z
     test_route_enabled: z.boolean().optional(),
     test_route_channel_id: z.number().int().optional(),
     test_route_rules: z.string().optional(),
+    test_route_judge_enabled: z.boolean().optional(),
+    test_route_judge_prompt: z.string().optional(),
+    test_route_judge_threshold: z.number().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
     // Type-specific settings (stored in settings JSON)
@@ -511,6 +518,30 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_TEST_ROUTE_CHANNEL
       )
     }
+
+    if (data.test_route_judge_enabled === true) {
+      const threshold = data.test_route_judge_threshold
+      if (
+        threshold != null &&
+        (Number.isNaN(threshold) || threshold <= 0 || threshold > 1)
+      ) {
+        addRequiredIssue(
+          ctx,
+          'test_route_judge_threshold',
+          ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_THRESHOLD
+        )
+      }
+      if (
+        typeof data.test_route_judge_prompt === 'string' &&
+        [...data.test_route_judge_prompt.trim()].length > 8000
+      ) {
+        addRequiredIssue(
+          ctx,
+          'test_route_judge_prompt',
+          ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_PROMPT
+        )
+      }
+    }
   })
 
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
@@ -565,6 +596,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   test_route_enabled: false,
   test_route_channel_id: 0,
   test_route_rules: DEFAULT_TEST_ROUTE_RULES,
+  test_route_judge_enabled: false,
+  test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+  test_route_judge_threshold: DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   system_prompt: '',
   system_prompt_override: false,
   // Type-specific settings
@@ -637,6 +671,9 @@ export function transformChannelToFormDefaults(
     test_route_enabled: false,
     test_route_channel_id: 0,
     test_route_rules: DEFAULT_TEST_ROUTE_RULES,
+    test_route_judge_enabled: false,
+    test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+    test_route_judge_threshold: DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
     system_prompt: '',
     system_prompt_override: false,
   }
@@ -679,6 +716,15 @@ export function transformChannelToFormDefaults(
           parsed.test_route_rules.length > 0
             ? parsed.test_route_rules
             : DEFAULT_TEST_ROUTE_RULES,
+        test_route_judge_enabled: parsed.test_route_judge_enabled === true,
+        test_route_judge_prompt:
+          typeof parsed.test_route_judge_prompt === 'string' &&
+          parsed.test_route_judge_prompt.trim().length > 0
+            ? parsed.test_route_judge_prompt
+            : DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+        test_route_judge_threshold: normalizeTestRouteJudgeThreshold(
+          parsed.test_route_judge_threshold
+        ),
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
       }
@@ -920,6 +966,17 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     test_route_rules: normalizeTestRouteRulesForStorage(
       formData.test_route_rules ?? ''
     ),
+    test_route_judge_enabled: formData.test_route_judge_enabled === true,
+    test_route_judge_prompt: normalizeTestRouteJudgePromptForStorage(
+      formData.test_route_judge_prompt ?? ''
+    ),
+    ...(formData.test_route_judge_threshold != null &&
+    !Number.isNaN(formData.test_route_judge_threshold) &&
+    formData.test_route_judge_threshold > 0 &&
+    formData.test_route_judge_threshold <= 1 &&
+    formData.test_route_judge_threshold !== DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+      ? { test_route_judge_threshold: formData.test_route_judge_threshold }
+      : {}),
     system_prompt: formData.system_prompt || '',
     system_prompt_override: formData.system_prompt_override || false,
   }

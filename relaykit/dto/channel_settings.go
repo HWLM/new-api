@@ -82,6 +82,17 @@ type ChannelSettings struct {
 	// rule text (one Go RE2 regexp per line, "#" comments, or minN: multi-condition
 	// lines). See relay/channel/claude/pure_claude_test_route.go.
 	TestRouteRules string `json:"test_route_rules,omitempty"`
+	// TestRouteJudgeEnabled enables invoking the global judge service (Jev) as a
+	// fallback check when TestRouteRules does not match. Only effective when
+	// PureClaude and TestRouteEnabled are on, and only allowed when the global
+	// judge service URL, API key and model are all configured.
+	TestRouteJudgeEnabled bool `json:"test_route_judge_enabled,omitempty"`
+	// TestRouteJudgePrompt overrides the built-in judge prompt used to classify
+	// whether a request is a test probe. Empty string uses the built-in default.
+	TestRouteJudgePrompt string `json:"test_route_judge_prompt,omitempty"`
+	// TestRouteJudgeThreshold overrides the noul score threshold (0, 1] for the
+	// judge service. Zero/unset uses 0.60.
+	TestRouteJudgeThreshold float64 `json:"test_route_judge_threshold,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`

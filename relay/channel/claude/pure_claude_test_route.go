@@ -35,6 +35,13 @@ const (
 	TestRouteRulesMaxRules = 100
 	// TestRouteRulesMaxBytes caps the total raw byte length of test_route_rules.
 	TestRouteRulesMaxBytes = 16 * 1024
+	// TestRouteRecentUserTurns caps how many recent non-empty user messages are
+	// inspected by the regex matcher so older test turns age out naturally.
+	TestRouteRecentUserTurns = 2
+
+	testRouteJudgeMaxSystemRunes   = 800
+	testRouteJudgeMaxPrevUserRunes = 500
+	testRouteJudgeMaxAskRunes      = 2000
 )
 
 // DefaultTestRouteRulesText is the built-in rule list, in the same multi-line format
@@ -574,4 +581,165 @@ func TestRouteTargetChannelID(settings dto.ChannelSettings) int {
 		return 0
 	}
 	return settings.TestRouteChannelId
+}
+
+// extractNonEmptyUserTextsFromArray extracts non-empty user text messages from a
+// JSON array field ("messages" or "input").
+func extractNonEmptyUserTextsFromArray(body []byte, path string) []string {
+	var texts []string
+	gjson.GetBytes(body, path).ForEach(func(_, msg gjson.Result) bool {
+		if msg.Get("role").String() != "user" {
+			return true
+		}
+		content := msg.Get("content")
+		var text string
+		if content.Type == gjson.String {
+			text = content.String()
+		} else if content.IsArray() {
+			var sb strings.Builder
+			content.ForEach(func(_, block gjson.Result) bool {
+				t := block.Get("type").String()
+				if t == "text" || t == "input_text" {
+					sb.WriteString(block.Get("text").String())
+				}
+				return true
+			})
+			text = sb.String()
+		}
+		if strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+		return true
+	})
+	return texts
+}
+
+// ExtractRecentUserTexts returns up to maxTurns most recent non-empty user text
+// messages (ignoring pure tool_result turns that contain no text). If messages has
+// none, it also checks OpenAI Responses "input".
+func ExtractRecentUserTexts(body []byte, maxTurns int) []string {
+	if maxTurns <= 0 {
+		return nil
+	}
+	texts := extractNonEmptyUserTextsFromArray(body, "messages")
+	if len(texts) == 0 {
+		texts = extractNonEmptyUserTextsFromArray(body, "input")
+	}
+	if len(texts) <= maxTurns {
+		return texts
+	}
+	return texts[len(texts)-maxTurns:]
+}
+
+// IsLatestUserTurnPureToolResult reports whether the latest user turn in the request
+// body is solely a tool_result / function_call_output continuation with no new user
+// text. Such agentic continuation turns can skip synchronous judge calls.
+func IsLatestUserTurnPureToolResult(body []byte) bool {
+	if messages := gjson.GetBytes(body, "messages"); messages.IsArray() {
+		arr := messages.Array()
+		for i := len(arr) - 1; i >= 0; i-- {
+			msg := arr[i]
+			role := msg.Get("role").String()
+			if role == "tool" {
+				return true
+			}
+			if role != "user" {
+				continue
+			}
+			content := msg.Get("content")
+			if content.Type == gjson.String {
+				return false
+			}
+			if !content.IsArray() {
+				return false
+			}
+			hasToolResult := false
+			hasText := false
+			for _, block := range content.Array() {
+				blockType := block.Get("type").String()
+				if blockType == "tool_result" || blockType == "function_call_output" {
+					hasToolResult = true
+				}
+				if (blockType == "text" || blockType == "input_text") && strings.TrimSpace(block.Get("text").String()) != "" {
+					hasText = true
+				}
+			}
+			return hasToolResult && !hasText
+		}
+	}
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		arr := input.Array()
+		for i := len(arr) - 1; i >= 0; i-- {
+			item := arr[i]
+			itemType := item.Get("type").String()
+			if itemType == "function_call_output" || itemType == "tool_result" {
+				return true
+			}
+			if item.Get("role").String() == "user" {
+				content := item.Get("content")
+				if content.Type == gjson.String {
+					return false
+				}
+				if !content.IsArray() {
+					return false
+				}
+				hasToolResult := false
+				hasText := false
+				for _, block := range content.Array() {
+					blockType := block.Get("type").String()
+					if blockType == "tool_result" || blockType == "function_call_output" {
+						hasToolResult = true
+					}
+					if (blockType == "text" || blockType == "input_text") && strings.TrimSpace(block.Get("text").String()) != "" {
+						hasText = true
+					}
+				}
+				return hasToolResult && !hasText
+			}
+		}
+	}
+	return false
+}
+
+func truncateRunes(text string, maxRunes int) string {
+	trimmed := strings.TrimSpace(text)
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	return string(runes[:maxRunes]) + "\n[...truncated...]"
+}
+
+// BuildTestRouteJudgeDocument builds a short, focused state document (~3300 runes
+// max) for synchronous judge evaluation: system prompt (truncated to 800 runes),
+// optional previous user turn (500 runes), and [current ask] (2000 runes).
+func BuildTestRouteJudgeDocument(body []byte) string {
+	var parts []string
+
+	sysTexts := ExtractSystemTexts(body)
+	if len(sysTexts) > 0 {
+		joined := truncateRunes(strings.Join(sysTexts, "\n"), testRouteJudgeMaxSystemRunes)
+		if joined != "" {
+			parts = append(parts, "[system prompt]\n"+joined)
+		}
+	}
+
+	recentUsers := ExtractRecentUserTexts(body, TestRouteRecentUserTurns)
+	if len(recentUsers) >= 2 {
+		prev := truncateRunes(recentUsers[len(recentUsers)-2], testRouteJudgeMaxPrevUserRunes)
+		if prev != "" {
+			parts = append(parts, "[previous user message]\n"+prev)
+		}
+	}
+	if len(recentUsers) >= 1 {
+		current := truncateRunes(recentUsers[len(recentUsers)-1], testRouteJudgeMaxAskRunes)
+		if current != "" {
+			parts = append(parts, "[current ask]\n"+current)
+		}
+	}
+
+	return strings.Join(parts, "\n\n")
 }

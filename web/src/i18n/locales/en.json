@@ -2558,7 +2558,7 @@
     "footer.columns.related.links.oneApi": "One API",
     "footer.columns.related.title": "Related Projects",
     "footer.defaultCopyright": "All rights reserved.",
-    "footer.new\u0061pi.projectAttributionSuffix": "All rights reserved. Designed and developed by the project contributors.",
+    "footer.newapi.projectAttributionSuffix": "All rights reserved. Designed and developed by the project contributors.",
     "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment",
     "For credit and repayment that happened before this feature went live. Only records the entry — user quota is not changed.": "For credit and repayment that happened before this feature went live. Only records the entry — user quota is not changed.",
     "For private deployments, format: https://fastgpt.run/api/openapi": "For private deployments, format: https://fastgpt.run/api/openapi",
@@ -6573,6 +6573,21 @@
     "Zero retention": "Zero retention",
     "Zhipu": "Zhipu",
     "Zhipu V4": "Zhipu V4",
-    "Zoom": "Zoom"
+    "Zoom": "Zoom",
+    "Configure the judge service URL, API key, and model under System Settings -> Security & Limits -> Distillation Detection -> Judge Service before enabling.": "Configure the judge service URL, API key, and model under System Settings -> Security & Limits -> Distillation Detection -> Judge Service before enabling.",
+    "Enable judge service on regex miss": "Enable judge service on regex miss",
+    "Judge prompt": "Judge prompt",
+    "Judge prompt must be at most 8000 characters": "Judge prompt must be at most 8000 characters",
+    "Judge service is currently incomplete; either complete its settings or disable this option before saving.": "Judge service is currently incomplete; either complete its settings or disable this option before saving.",
+    "Judge threshold": "Judge threshold",
+    "Judge threshold must be greater than 0 and at most 1": "Judge threshold must be greater than 0 and at most 1",
+    "Regex matched line {{line}} (judge skipped) -> target channel": "Regex matched line {{line}} (judge skipped) -> target channel",
+    "Regex no match -> judge failed ({{reason}}) -> original channel": "Regex no match -> judge failed ({{reason}}) -> original channel",
+    "Regex no match -> judge matched (score {{score}} >= {{threshold}}, {{ms}}ms) -> target channel": "Regex no match -> judge matched (score {{score}} >= {{threshold}}, {{ms}}ms) -> target channel",
+    "Regex no match -> judge non-test (score {{score}} < {{threshold}}, {{ms}}ms) -> original channel": "Regex no match -> judge non-test (score {{score}} < {{threshold}}, {{ms}}ms) -> original channel",
+    "Restore default prompt": "Restore default prompt",
+    "Score threshold in (0, 1] above which the request is routed to the target channel. Default 0.60.": "Score threshold in (0, 1] above which the request is routed to the target channel. Default 0.60.",
+    "Single English yes/no question sent to the judge service when regex rules miss. Leave as default or customize (up to 8000 characters).": "Single English yes/no question sent to the judge service when regex rules miss. Leave as default or customize (up to 8000 characters).",
+    "When regex rules do not match, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Pure tool_result continuations are skipped automatically.": "When regex rules do not match, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Pure tool_result continuations are skipped automatically."
   }
 }

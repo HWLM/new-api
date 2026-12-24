@@ -2558,7 +2558,7 @@
     "footer.columns.related.links.oneApi": "One API",
     "footer.columns.related.title": "相关项目",
     "footer.defaultCopyright": "版权所有。",
-    "footer.new\u0061pi.projectAttributionSuffix": "版权所有，由项目贡献者设计与开发。",
+    "footer.newapi.projectAttributionSuffix": "版权所有，由项目贡献者设计与开发。",
     "For channels added after May 10, 2025, no need to remove \".\" from model names during deployment": "对于 2025 年 5 月 10 日之后添加的渠道，在部署时无需从模型名称中移除 \".\"",
     "For credit and repayment that happened before this feature went live. Only records the entry — user quota is not changed.": "用于补录本功能上线前已发生的授信与回款。只登记流水，不会改动用户额度。",
     "For private deployments, format: https://fastgpt.run/api/openapi": "对于私有部署，格式为：https://fastgpt.run/api/openapi",
@@ -6573,6 +6573,21 @@
     "Zero retention": "零数据保留",
     "Zhipu": "智谱",
     "Zhipu V4": "智谱 V4",
-    "Zoom": "缩放"
+    "Zoom": "缩放",
+    "Configure the judge service URL, API key, and model under System Settings -> Security & Limits -> Distillation Detection -> Judge Service before enabling.": "请先在「系统设置 → 安全与限制 → 蒸馏检测 → 判定服务」中配置地址、密钥和模型后再启用。",
+    "Enable judge service on regex miss": "正则未命中时启用判定服务",
+    "Judge prompt": "判定提示词",
+    "Judge prompt must be at most 8000 characters": "判定提示词不能超过 8000 个字符",
+    "Judge service is currently incomplete; either complete its settings or disable this option before saving.": "当前判定服务配置不完整，请先补齐地址、密钥和模型，或关闭该选项后再保存。",
+    "Judge threshold": "判定阈值",
+    "Judge threshold must be greater than 0 and at most 1": "判定阈值必须在 (0, 1] 之间",
+    "Regex matched line {{line}} (judge skipped) -> target channel": "正则命中第 {{line}} 行（跳过判定服务）→ 走目标渠道",
+    "Regex no match -> judge failed ({{reason}}) -> original channel": "正则未命中 → 判定服务异常（{{reason}}）→ 按非测试放行走原渠道",
+    "Regex no match -> judge matched (score {{score}} >= {{threshold}}, {{ms}}ms) -> target channel": "正则未命中 → 判定服务命中（得分 {{score}} ≥ {{threshold}}，{{ms}}ms）→ 走目标渠道",
+    "Regex no match -> judge non-test (score {{score}} < {{threshold}}, {{ms}}ms) -> original channel": "正则未命中 → 判定服务判为非测试（得分 {{score}} < {{threshold}}，{{ms}}ms）→ 走原渠道",
+    "Restore default prompt": "还原默认提示词",
+    "Score threshold in (0, 1] above which the request is routed to the target channel. Default 0.60.": "得分达到或超过该阈值（0 ~ 1）时改走目标渠道，默认 0.60。",
+    "Single English yes/no question sent to the judge service when regex rules miss. Leave as default or customize (up to 8000 characters).": "正则未命中时发送给判定服务的单段英文是非题面，可直接用默认或自定义（最多 8000 字符）。",
+    "When regex rules do not match, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Pure tool_result continuations are skipped automatically.": "正则未命中时调用全局判定服务补漏（2 秒超时，超时或报错按非测试放行走原渠道）；纯 tool_result 续传轮次自动跳过。"
   }
 }

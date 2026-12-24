@@ -135,6 +135,7 @@ import {
   getChannels,
   getGroups,
   getPrefillGroups,
+  getTestRouteJudgeStatus,
   matchTestRouteRules,
   refreshCodexCredential,
 } from '../../api'
@@ -171,6 +172,8 @@ import {
 } from '../../lib'
 import { ENFORCE_MAX_TOKENS_DEFAULT_LIMIT } from '../../lib/enforce-max-tokens'
 import {
+  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+  DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   DEFAULT_TEST_ROUTE_RULES,
   isDefaultTestRouteRules,
 } from '../../lib/test-route-rules'
@@ -725,6 +728,17 @@ export function ChannelMutateDrawer({
     staleTime: 60_000,
   })
 
+  const { data: testRouteJudgeStatusData } = useQuery({
+    queryKey: ['channels', 'test-route-judge-status'],
+    queryFn: getTestRouteJudgeStatus,
+    enabled: open,
+    staleTime: 10_000,
+  })
+  const testRouteJudgeStatus = testRouteJudgeStatusData?.success
+    ? testRouteJudgeStatusData.data
+    : undefined
+  const testRouteJudgeReady = testRouteJudgeStatus?.ready === true
+
   const { copyToClipboard } = useCopyToClipboard()
 
   const {
@@ -799,6 +813,11 @@ export function ChannelMutateDrawer({
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentTestRouteEnabled = form.watch('test_route_enabled')
   const currentTestRouteRules = form.watch('test_route_rules')
+  const currentTestRouteJudgeEnabled = form.watch('test_route_judge_enabled')
+  const currentTestRouteJudgePrompt = form.watch('test_route_judge_prompt')
+  const currentTestRouteJudgeThreshold = form.watch(
+    'test_route_judge_threshold'
+  )
   const currentDisableTaskPollingSleep = form.watch(
     'disable_task_polling_sleep'
   )
@@ -1700,17 +1719,68 @@ export function ChannelMutateDrawer({
     }
     setTestRouteProbeLoading(true)
     try {
+      const useJudge = currentTestRouteJudgeEnabled === true
       const result = await matchTestRouteRules(
         currentTestRouteRules ?? '',
-        testRouteProbeText
+        testRouteProbeText,
+        useJudge
+          ? {
+              judge_enabled: true,
+              judge_prompt: currentTestRouteJudgePrompt ?? '',
+              judge_threshold:
+                currentTestRouteJudgeThreshold ??
+                DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
+            }
+          : undefined
       )
       if (result.error) {
         setTestRouteProbeResult(
           t('Rule error: {{error}}', { error: result.error })
         )
+      } else if (result.source === 'judge' || result.judge_called) {
+        if (result.judge_skipped || result.judge_error) {
+          setTestRouteProbeResult(
+            t(
+              'Regex no match -> judge failed ({{reason}}) -> original channel',
+              {
+                reason: result.judge_error || result.judge_skipped,
+              }
+            )
+          )
+        } else if (result.hit) {
+          setTestRouteProbeResult(
+            t(
+              'Regex no match -> judge matched (score {{score}} >= {{threshold}}, {{ms}}ms) -> target channel',
+              {
+                score: (result.judge_score ?? 0).toFixed(3),
+                threshold: (
+                  result.judge_threshold ?? DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                ).toFixed(2),
+                ms: result.judge_duration_ms ?? 0,
+              }
+            )
+          )
+        } else {
+          setTestRouteProbeResult(
+            t(
+              'Regex no match -> judge non-test (score {{score}} < {{threshold}}, {{ms}}ms) -> original channel',
+              {
+                score: (result.judge_score ?? 0).toFixed(3),
+                threshold: (
+                  result.judge_threshold ?? DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                ).toFixed(2),
+                ms: result.judge_duration_ms ?? 0,
+              }
+            )
+          )
+        }
       } else if (result.hit) {
         setTestRouteProbeResult(
-          t('Matched: line {{line}}', { line: result.line })
+          useJudge
+            ? t('Regex matched line {{line}} (judge skipped) -> target channel', {
+                line: result.line,
+              })
+            : t('Matched: line {{line}}', { line: result.line })
         )
       } else {
         setTestRouteProbeResult(t('No match'))
@@ -1722,7 +1792,14 @@ export function ChannelMutateDrawer({
     } finally {
       setTestRouteProbeLoading(false)
     }
-  }, [currentTestRouteRules, testRouteProbeText, t])
+  }, [
+    currentTestRouteRules,
+    currentTestRouteJudgeEnabled,
+    currentTestRouteJudgePrompt,
+    currentTestRouteJudgeThreshold,
+    testRouteProbeText,
+    t,
+  ])
 
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
@@ -4371,6 +4448,159 @@ export function ChannelMutateDrawer({
                                   </FormItem>
                                 )}
                               />
+
+                              <div className='border-border/60 mt-4 border-t pt-4'>
+                                <FormField
+                                  control={form.control}
+                                  name='test_route_judge_enabled'
+                                  render={({ field }) => (
+                                    <FormItem className='flex items-center justify-between gap-4'>
+                                      <div className='space-y-0.5'>
+                                        <FormLabel>
+                                          {t(
+                                            'Enable judge service on regex miss'
+                                          )}
+                                        </FormLabel>
+                                        <FormDescription>
+                                          {testRouteJudgeReady
+                                            ? t(
+                                                'When regex rules do not match, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Pure tool_result continuations are skipped automatically.'
+                                              )
+                                            : t(
+                                                'Configure the judge service URL, API key, and model under System Settings -> Security & Limits -> Distillation Detection -> Judge Service before enabling.'
+                                              )}
+                                        </FormDescription>
+                                        {field.value === true &&
+                                          !testRouteJudgeReady && (
+                                            <p className='text-xs text-amber-600 dark:text-amber-400'>
+                                              {t(
+                                                'Judge service is currently incomplete; either complete its settings or disable this option before saving.'
+                                              )}
+                                            </p>
+                                          )}
+                                      </div>
+                                      <FormControl>
+                                        <Switch
+                                          checked={field.value === true}
+                                          disabled={
+                                            !currentTestRouteEnabled ||
+                                            (!testRouteJudgeReady &&
+                                              field.value !== true)
+                                          }
+                                          onCheckedChange={(checked) => {
+                                            field.onChange(checked)
+                                            setTestRouteProbeResult(null)
+                                          }}
+                                        />
+                                      </FormControl>
+                                    </FormItem>
+                                  )}
+                                />
+
+                                {currentTestRouteJudgeEnabled && (
+                                  <div className='mt-4 space-y-4'>
+                                    <FormField
+                                      control={form.control}
+                                      name='test_route_judge_prompt'
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>
+                                            {t('Judge prompt')}
+                                          </FormLabel>
+                                          <FormControl>
+                                            <Textarea
+                                              rows={5}
+                                              className='font-mono text-xs'
+                                              disabled={
+                                                !currentTestRouteEnabled
+                                              }
+                                              {...field}
+                                              value={field.value ?? ''}
+                                            />
+                                          </FormControl>
+                                          <FormDescription>
+                                            {t(
+                                              'Single English yes/no question sent to the judge service when regex rules miss. Leave as default or customize (up to 8000 characters).'
+                                            )}
+                                          </FormDescription>
+                                          <FormMessage />
+                                          <div className='flex justify-end'>
+                                            <Button
+                                              type='button'
+                                              variant='outline'
+                                              size='sm'
+                                              disabled={
+                                                !currentTestRouteEnabled
+                                              }
+                                              onClick={() => {
+                                                form.setValue(
+                                                  'test_route_judge_prompt',
+                                                  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+                                                  {
+                                                    shouldDirty: true,
+                                                    shouldValidate: true,
+                                                  }
+                                                )
+                                                form.clearErrors(
+                                                  'test_route_judge_prompt'
+                                                )
+                                                setTestRouteProbeResult(null)
+                                              }}
+                                            >
+                                              {t('Restore default prompt')}
+                                            </Button>
+                                          </div>
+                                        </FormItem>
+                                      )}
+                                    />
+
+                                    <FormField
+                                      control={form.control}
+                                      name='test_route_judge_threshold'
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>
+                                            {t('Judge threshold')}
+                                          </FormLabel>
+                                          <FormControl>
+                                            <Input
+                                              type='number'
+                                              step='0.05'
+                                              min='0.01'
+                                              max='1'
+                                              className='max-w-40'
+                                              disabled={
+                                                !currentTestRouteEnabled
+                                              }
+                                              placeholder='0.60'
+                                              value={
+                                                field.value == null ||
+                                                Number.isNaN(field.value)
+                                                  ? ''
+                                                  : field.value
+                                              }
+                                              onChange={(e) => {
+                                                const raw = e.target.value
+                                                field.onChange(
+                                                  raw === ''
+                                                    ? undefined
+                                                    : Number(raw)
+                                                )
+                                              }}
+                                            />
+                                          </FormControl>
+                                          <FormDescription>
+                                            {t(
+                                              'Score threshold in (0, 1] above which the request is routed to the target channel. Default 0.60.'
+                                            )}
+                                          </FormDescription>
+                                          <FormMessage />
+                                        </FormItem>
+                                      )}
+                                    />
+                                  </div>
+                                )}
+                              </div>
 
                               <div className='mt-4 space-y-2'>
                                 <p className='text-sm font-medium'>

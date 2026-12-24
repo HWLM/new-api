@@ -255,6 +255,10 @@ export const ERROR_MESSAGES = {
     'Max tokens threshold must be a positive integer',
   INVALID_TEST_ROUTE_CHANNEL:
     'Select a target channel when test routing is enabled',
+  INVALID_TEST_ROUTE_JUDGE_THRESHOLD:
+    'Judge threshold must be greater than 0 and at most 1',
+  INVALID_TEST_ROUTE_JUDGE_PROMPT:
+    'Judge prompt must be at most 8000 characters',
   CREATE_FAILED: 'Failed to create channel',
   UPDATE_FAILED: 'Failed to update channel',
   DELETE_FAILED: 'Failed to delete channel',
