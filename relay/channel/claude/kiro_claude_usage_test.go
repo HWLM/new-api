@@ -277,3 +277,89 @@ func TestPureClaudeStripsPrivateCacheCreationFieldsOnlyWhenEnabled(t *testing.T)
 	assert.NotContains(t, strippedStart, "claude_cache_creation_1_h_tokens")
 	assert.EqualValues(t, 10, gjson.Get(strippedStart, "message.usage.input_tokens").Int())
 }
+
+func TestHandleStreamResponseDataOpenAIFormatEnrichesKiroCacheUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	info := kiroCacheTestRelayInfo()
+	info.RelayFormat = types.RelayFormatOpenAI
+	info.ShouldIncludeUsage = true
+	info.SetEstimatePromptTokens(999)
+	info.KiroClaudeCache = &relaycommon.KiroClaudeCacheState{
+		TotalSimulatedInput:         1000,
+		SimulatedUncachedInput:      0,
+		SimulatedCacheReadInput:     800,
+		SimulatedCacheCreationInput: 200,
+		SimulatedEphemeral5mInput:   200,
+	}
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_oai_1","type":"message","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":1000,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+		`{"type":"content_block_stop","index":0}`,
+		`{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":40}}`,
+	}
+	for _, event := range events {
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+	}
+	HandleStreamFinalResponse(c, info, claudeInfo)
+
+	assert.Equal(t, "anthropic", claudeInfo.Usage.UsageSemantic)
+	assert.Equal(t, 0, claudeInfo.Usage.PromptTokens, "PromptTokens=0 with cache tokens must not be overwritten by fallback estimate")
+	assert.Equal(t, 800, claudeInfo.Usage.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 200, claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens)
+	assert.Equal(t, 200, claudeInfo.Usage.ClaudeCacheCreation5mTokens)
+	assert.Equal(t, 40, claudeInfo.Usage.CompletionTokens)
+
+	var finalUsageLine string
+	for _, line := range strings.Split(w.Body.String(), "\n") {
+		if strings.HasPrefix(line, "data: ") && strings.Contains(line, `"usage"`) {
+			finalUsageLine = strings.TrimPrefix(line, "data: ")
+		}
+	}
+	require.NotEmpty(t, finalUsageLine)
+	assert.EqualValues(t, 1000, gjson.Get(finalUsageLine, "usage.prompt_tokens").Int())
+	assert.EqualValues(t, 800, gjson.Get(finalUsageLine, "usage.prompt_tokens_details.cached_tokens").Int())
+	assert.EqualValues(t, 40, gjson.Get(finalUsageLine, "usage.completion_tokens").Int())
+	assert.EqualValues(t, 1040, gjson.Get(finalUsageLine, "usage.total_tokens").Int())
+}
+
+func TestHandleClaudeResponseDataOpenAIFormatEnrichesKiroCacheUsage(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	info := kiroCacheTestRelayInfo()
+	info.RelayFormat = types.RelayFormatOpenAI
+	info.KiroClaudeCache = &relaycommon.KiroClaudeCacheState{
+		TotalSimulatedInput:         1000,
+		SimulatedUncachedInput:      0,
+		SimulatedCacheReadInput:     800,
+		SimulatedCacheCreationInput: 200,
+		SimulatedEphemeral5mInput:   200,
+	}
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+	body := `{"type":"message","id":"msg_oai_2","model":"claude-opus-5-5","content":[{"type":"text","text":"hello"}],"usage":{"input_tokens":1000,"output_tokens":30}}`
+
+	err := HandleClaudeResponseData(c, info, claudeInfo, nil, []byte(body))
+	require.Nil(t, err)
+
+	assert.Equal(t, "anthropic", claudeInfo.Usage.UsageSemantic)
+	assert.Equal(t, 0, claudeInfo.Usage.PromptTokens)
+	assert.Equal(t, 800, claudeInfo.Usage.PromptTokensDetails.CachedTokens)
+	assert.Equal(t, 200, claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens)
+	assert.Equal(t, 200, claudeInfo.Usage.ClaudeCacheCreation5mTokens)
+	assert.Equal(t, 30, claudeInfo.Usage.CompletionTokens)
+
+	respText := w.Body.String()
+	assert.EqualValues(t, 1000, gjson.Get(respText, "usage.prompt_tokens").Int())
+	assert.EqualValues(t, 800, gjson.Get(respText, "usage.prompt_tokens_details.cached_tokens").Int())
+	assert.EqualValues(t, 30, gjson.Get(respText, "usage.completion_tokens").Int())
+	assert.EqualValues(t, 1030, gjson.Get(respText, "usage.total_tokens").Int())
+}

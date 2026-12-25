@@ -206,6 +206,18 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			// marked the context so the scanner stops reading upstream).
 			return nil
 		}
+		if kiroClaudeCacheEnrichmentActive(info) {
+			switch claudeResponse.Type {
+			case "message_start":
+				if claudeResponse.Message != nil && claudeResponse.Message.Usage != nil {
+					service.EnrichKiroClaudeUsage(info, claudeResponse.Message.Usage)
+				}
+			case "message_delta":
+				if claudeResponse.Usage != nil {
+					service.EnrichKiroClaudeUsage(info, claudeResponse.Usage)
+				}
+			}
+		}
 		response := StreamResponseClaude2OpenAI(&claudeResponse)
 
 		if !FormatClaudeResponseInfo(&claudeResponse, response, claudeInfo) {
@@ -254,7 +266,9 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 			(!claudeInfo.Done && fallback.CompletionTokens > claudeInfo.Usage.CompletionTokens) {
 			claudeInfo.Usage.CompletionTokens = fallback.CompletionTokens
 		}
-		if claudeInfo.Usage.PromptTokens == 0 {
+		if claudeInfo.Usage.PromptTokens == 0 &&
+			claudeInfo.Usage.PromptTokensDetails.CachedTokens == 0 &&
+			claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens == 0 {
 			claudeInfo.Usage.PromptTokens = fallback.PromptTokens
 		}
 		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens

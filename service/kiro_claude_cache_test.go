@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
 	"strings"
 	"testing"
 	"time"
@@ -296,4 +298,298 @@ func TestEnrichKiroClaudeUsageKeepsUpstreamCacheValues(t *testing.T) {
 	assert.Equal(t, 33, usage.CacheReadInputTokens)
 	assert.False(t, info.KiroClaudeCache.Applied)
 	assert.True(t, info.KiroClaudeCache.SimulationSuppressed)
+}
+
+func TestKiroClaudeCacheMovingBreakpointLookbackHitsPreviousTurn(t *testing.T) {
+	useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	sysText := strings.Repeat("系", 1200)
+	historyText := strings.Repeat("历", 1500)
+
+	// Turn 1: bp1 on system, bp2 on U2.
+	turn1Req := &dto.ClaudeRequest{
+		Model: "claude-opus-5-5",
+		System: []any{map[string]any{
+			"type":          "text",
+			"text":          sysText,
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}},
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": historyText}}},
+			{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "assistant turn 1 reply"}}},
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          "turn 1 follow-up question",
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info1, turn1Req)
+	s1 := info1.KiroClaudeCache
+	require.NotNil(t, s1)
+	assert.Zero(t, s1.SimulatedCacheReadInput)
+	assert.Equal(t, s1.TotalSimulatedInput, s1.SimulatedCacheCreationInput)
+	require.True(t, EnrichKiroClaudeUsage(info1, &dto.ClaudeUsage{InputTokens: s1.TotalSimulatedInput, OutputTokens: 10}))
+	CommitKiroClaudeCache(ctx, info1)
+
+	// Turn 2: client moves bp2 from U2 to U3 (removing cache_control from U2).
+	turn2Req := &dto.ClaudeRequest{
+		Model: "claude-opus-5-5",
+		System: []any{map[string]any{
+			"type":          "text",
+			"text":          sysText,
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}},
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": historyText}}},
+			{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "assistant turn 1 reply"}}},
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": "turn 1 follow-up question"}}},
+			{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "assistant turn 2 reply"}}},
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          "turn 2 next question",
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info2 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info2, turn2Req)
+	s2 := info2.KiroClaudeCache
+	require.NotNil(t, s2)
+	assert.Equal(t, s1.TotalSimulatedInput, s2.SimulatedCacheReadInput, "entire turn-1 history must hit cache_read via lookback")
+	assert.Equal(t, s2.TotalSimulatedInput-s1.TotalSimulatedInput, s2.SimulatedCacheCreationInput, "only newly added turn-2 messages should be billed as cache_creation")
+	assert.Zero(t, s2.SimulatedUncachedInput)
+	require.True(t, EnrichKiroClaudeUsage(info2, &dto.ClaudeUsage{InputTokens: s2.TotalSimulatedInput, OutputTokens: 10}))
+	CommitKiroClaudeCache(ctx, info2)
+
+	// Turn 3: bp2 moves again from U3 to U4.
+	turn3Req := &dto.ClaudeRequest{
+		Model:  "claude-opus-5-5",
+		System: turn2Req.System,
+		Messages: append(
+			[]dto.ClaudeMessage{
+				{Role: "user", Content: []any{map[string]any{"type": "text", "text": historyText}}},
+				{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "assistant turn 1 reply"}}},
+				{Role: "user", Content: []any{map[string]any{"type": "text", "text": "turn 1 follow-up question"}}},
+				{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "assistant turn 2 reply"}}},
+				{Role: "user", Content: []any{map[string]any{"type": "text", "text": "turn 2 next question"}}},
+			},
+			dto.ClaudeMessage{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "assistant turn 3 reply"}}},
+			dto.ClaudeMessage{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          "turn 3 next question",
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		),
+	}
+	info3 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info3, turn3Req)
+	s3 := info3.KiroClaudeCache
+	require.NotNil(t, s3)
+	assert.Equal(t, s2.TotalSimulatedInput, s3.SimulatedCacheReadInput, "turn-2 full prefix must hit cache_read via lookback")
+	assert.Equal(t, s3.TotalSimulatedInput-s2.TotalSimulatedInput, s3.SimulatedCacheCreationInput)
+}
+
+func TestKiroClaudeCacheLookbackRespects20BlockLimit(t *testing.T) {
+	useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	baseText := strings.Repeat("基", 1200)
+
+	// Seed Turn 1 cache at block index 0.
+	turn1Req := &dto.ClaudeRequest{
+		Model: "claude-opus-5-5",
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          baseText,
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info1, turn1Req)
+	baseTokens := info1.KiroClaudeCache.TotalSimulatedInput
+	require.True(t, EnrichKiroClaudeUsage(info1, &dto.ClaudeUsage{InputTokens: baseTokens, OutputTokens: 1}))
+	CommitKiroClaudeCache(ctx, info1)
+
+	makeWithExtra := func(extraBlocks int) *dto.ClaudeRequest {
+		msgs := []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": baseText}}},
+		}
+		for i := 1; i <= extraBlocks; i++ {
+			role := "assistant"
+			if i%2 == 0 {
+				role = "user"
+			}
+			block := map[string]any{"type": "text", "text": fmt.Sprintf("block-%d", i)}
+			if i == extraBlocks {
+				block["cache_control"] = map[string]any{"type": "ephemeral"}
+			}
+			msgs = append(msgs, dto.ClaudeMessage{Role: role, Content: []any{block}})
+		}
+		return &dto.ClaudeRequest{Model: "claude-opus-5-5", Messages: msgs}
+	}
+
+	// Exactly 20 blocks ahead: index 0 is within 20-block lookback -> HIT.
+	infoWithin := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, infoWithin, makeWithExtra(20))
+	assert.Equal(t, baseTokens, infoWithin.KiroClaudeCache.SimulatedCacheReadInput)
+	assert.Equal(t, infoWithin.KiroClaudeCache.TotalSimulatedInput-baseTokens, infoWithin.KiroClaudeCache.SimulatedCacheCreationInput)
+
+	// 21 blocks ahead: index 0 is outside 20-block lookback -> MISS.
+	infoBeyond := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, infoBeyond, makeWithExtra(21))
+	assert.Zero(t, infoBeyond.KiroClaudeCache.SimulatedCacheReadInput)
+	assert.Equal(t, infoBeyond.KiroClaudeCache.TotalSimulatedInput, infoBeyond.KiroClaudeCache.SimulatedCacheCreationInput)
+}
+
+func TestKiroClaudeCacheTopLevelAutoCacheControl(t *testing.T) {
+	useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	sysText := strings.Repeat("自", 1200)
+
+	// Turn 1: top-level cache_control only (no block-level cache_control).
+	turn1Req := &dto.ClaudeRequest{
+		Model:        "claude-opus-5-5",
+		CacheControl: json.RawMessage(`{"type":"ephemeral"}`),
+		System:       sysText,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: "question 1"},
+		},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info1, turn1Req)
+	s1 := info1.KiroClaudeCache
+	require.NotNil(t, s1)
+	assert.Zero(t, s1.SimulatedCacheReadInput)
+	assert.Equal(t, s1.TotalSimulatedInput, s1.SimulatedCacheCreationInput)
+	require.True(t, EnrichKiroClaudeUsage(info1, &dto.ClaudeUsage{InputTokens: s1.TotalSimulatedInput, OutputTokens: 5}))
+	CommitKiroClaudeCache(ctx, info1)
+
+	// Turn 2: top-level cache_control again with appended history -> lookback hits Turn 1.
+	turn2Req := &dto.ClaudeRequest{
+		Model:        "claude-opus-5-5",
+		CacheControl: json.RawMessage(`{"type":"ephemeral"}`),
+		System:       sysText,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: "question 1"},
+			{Role: "assistant", Content: "answer 1"},
+			{Role: "user", Content: "question 2"},
+		},
+	}
+	info2 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info2, turn2Req)
+	s2 := info2.KiroClaudeCache
+	require.NotNil(t, s2)
+	assert.Equal(t, s1.TotalSimulatedInput, s2.SimulatedCacheReadInput)
+	assert.Equal(t, s2.TotalSimulatedInput-s1.TotalSimulatedInput, s2.SimulatedCacheCreationInput)
+}
+
+func TestPrepareKiroClaudeCacheForOpenAIOptionB(t *testing.T) {
+	server := useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	sysText := strings.Repeat("规", 1200)
+
+	// Respects switch: disabled when PureClaudeKiroCompat is false.
+	offInfo := kiroClaudeCacheTestInfo()
+	offInfo.ChannelMeta.ChannelSetting.PureClaudeKiroCompat = false
+	PrepareKiroClaudeCacheForOpenAI(ctx, offInfo, &dto.ClaudeRequest{
+		Model:    "claude-opus-5-5",
+		System:   sysText,
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: "hello"}},
+	})
+	assert.Nil(t, offInfo.KiroClaudeCache)
+
+	// Short prompt (< 1024 tokens): stays 1.0x uncached input with zero cache creation.
+	shortInfo := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCacheForOpenAI(ctx, shortInfo, &dto.ClaudeRequest{
+		Model:    "claude-opus-5-5",
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: "short hello"}},
+	})
+	require.NotNil(t, shortInfo.KiroClaudeCache)
+	assert.Empty(t, shortInfo.KiroClaudeCache.Breakpoints)
+	assert.Zero(t, shortInfo.KiroClaudeCache.SimulatedCacheReadInput)
+	assert.Zero(t, shortInfo.KiroClaudeCache.SimulatedCacheCreationInput)
+	assert.Equal(t, shortInfo.KiroClaudeCache.TotalSimulatedInput, shortInfo.KiroClaudeCache.SimulatedUncachedInput)
+
+	// Turn 1 (cold): Option B bills cacheable prefix as 5m cache_creation (1.25x).
+	turn1Req := &dto.ClaudeRequest{
+		Model:  "claude-opus-5-5",
+		System: sysText,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: strings.Repeat("问", 300)},
+		},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCacheForOpenAI(ctx, info1, turn1Req)
+	s1 := info1.KiroClaudeCache
+	require.NotNil(t, s1)
+	assert.Zero(t, s1.SimulatedCacheReadInput)
+	assert.Equal(t, s1.TotalSimulatedInput, s1.SimulatedCacheCreationInput)
+	assert.Equal(t, s1.TotalSimulatedInput, s1.SimulatedEphemeral5mInput)
+	assert.Zero(t, s1.SimulatedEphemeral1hInput)
+	assert.Zero(t, s1.SimulatedUncachedInput)
+	require.Len(t, s1.Breakpoints, 2, "should plan static system prefix + full prompt prefix")
+
+	usage1 := &dto.ClaudeUsage{InputTokens: s1.TotalSimulatedInput, OutputTokens: 20}
+	require.True(t, EnrichKiroClaudeUsage(info1, usage1))
+	assert.Zero(t, usage1.InputTokens)
+	assert.Zero(t, usage1.CacheReadInputTokens)
+	assert.Equal(t, s1.TotalSimulatedInput, usage1.CacheCreationInputTokens)
+	require.NotNil(t, usage1.CacheCreation)
+	assert.Equal(t, s1.TotalSimulatedInput, usage1.CacheCreation.Ephemeral5mInputTokens)
+	CommitKiroClaudeCache(ctx, info1)
+	require.Len(t, server.Keys(), 2)
+
+	// Turn 2 (same session): full Turn 1 hits cache_read, new delta is billed as 5m cache_creation.
+	turn2Req := &dto.ClaudeRequest{
+		Model:  "claude-opus-5-5",
+		System: sysText,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: strings.Repeat("问", 300)},
+			{Role: "assistant", Content: "turn 1 answer"},
+			{Role: "user", Content: "turn 2 question"},
+		},
+	}
+	info2 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCacheForOpenAI(ctx, info2, turn2Req)
+	s2 := info2.KiroClaudeCache
+	require.NotNil(t, s2)
+	assert.Equal(t, s1.TotalSimulatedInput, s2.SimulatedCacheReadInput)
+	assert.Equal(t, s2.TotalSimulatedInput-s1.TotalSimulatedInput, s2.SimulatedCacheCreationInput)
+	assert.Equal(t, s2.TotalSimulatedInput-s1.TotalSimulatedInput, s2.SimulatedEphemeral5mInput)
+	assert.Zero(t, s2.SimulatedUncachedInput)
+
+	usage2 := &dto.ClaudeUsage{InputTokens: s2.TotalSimulatedInput, OutputTokens: 15}
+	require.True(t, EnrichKiroClaudeUsage(info2, usage2))
+	assert.Equal(t, s1.TotalSimulatedInput, usage2.CacheReadInputTokens)
+	assert.Equal(t, s2.TotalSimulatedInput-s1.TotalSimulatedInput, usage2.CacheCreationInputTokens)
+	assert.Zero(t, usage2.InputTokens)
+	CommitKiroClaudeCache(ctx, info2)
+
+	// New session with same system prompt: static system prefix hits cache_read, new message is 5m cache_creation.
+	newSessionReq := &dto.ClaudeRequest{
+		Model:    "claude-opus-5-5",
+		System:   sysText,
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: "completely different conversation"}},
+	}
+	info3 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCacheForOpenAI(ctx, info3, newSessionReq)
+	s3 := info3.KiroClaudeCache
+	require.NotNil(t, s3)
+	assert.Equal(t, s1.Breakpoints[0].SegmentTokens, s3.SimulatedCacheReadInput)
+	assert.Equal(t, s3.TotalSimulatedInput-s3.SimulatedCacheReadInput, s3.SimulatedCacheCreationInput)
+	assert.Zero(t, s3.SimulatedUncachedInput)
+
+	// Namespace isolation: Claude /v1/messages cache does not share OpenAI keys.
+	claudeReq := &dto.ClaudeRequest{
+		Model:        "claude-opus-5-5",
+		CacheControl: json.RawMessage(`{"type":"ephemeral"}`),
+		System:       sysText,
+		Messages:     []dto.ClaudeMessage{{Role: "user", Content: strings.Repeat("问", 300)}},
+	}
+	claudeInfo := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, claudeInfo, claudeReq)
+	assert.Zero(t, claudeInfo.KiroClaudeCache.SimulatedCacheReadInput)
 }
