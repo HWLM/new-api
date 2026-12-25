@@ -6588,6 +6588,6 @@
     "Restore default prompt": "还原默认提示词",
     "Score threshold in (0, 1] above which the request is routed to the target channel. Default 0.60.": "得分达到或超过该阈值（0 ~ 1）时改走目标渠道，默认 0.60。",
     "Single English yes/no question sent to the judge service when regex rules miss. Leave as default or customize (up to 8000 characters).": "正则未命中时发送给判定服务的单段英文是非题面，可直接用默认或自定义（最多 8000 字符）。",
-    "When regex rules do not match, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Pure tool_result continuations are skipped automatically.": "正则未命中时调用全局判定服务补漏（2 秒超时，超时或报错按非测试放行走原渠道）；纯 tool_result 续传轮次自动跳过。"
+    "When regex rules do not match on a new conversation, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Multi-turn follow-ups and tool_result continuations skip the judge and only use regex rules.": "仅新会话在正则未命中时调用全局判定服务补漏（2 秒超时，超时或报错按非测试放行走原渠道）；多轮续写和 tool_result 轮次仅走正则识别，不调用判定服务。"
   }
 }

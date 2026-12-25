@@ -4,6 +4,7 @@ import (
 	"net/http/httptest"
 	"testing"
 
+	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
 )
@@ -88,4 +89,20 @@ func TestMatchTestRouteBodyOnlyInspectsLatestTwoUserTurns(t *testing.T) {
 	}`)
 	c3, _ := gin.CreateTestContext(httptest.NewRecorder())
 	assert.False(t, matchTestRouteBody(c3, bodyTurn3, 73, ""))
+}
+
+func TestShouldInvokeTestRouteJudgeOnlyForNewConversations(t *testing.T) {
+	enabled := dto.ChannelSettings{TestRouteJudgeEnabled: true}
+	disabled := dto.ChannelSettings{TestRouteJudgeEnabled: false}
+
+	newSingle := []byte(`{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}]}`)
+	newSplitUsers := []byte(`{"messages":[{"role":"user","content":"ctx"},{"role":"user","content":"question"}]}`)
+	followUp := []byte(`{"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"follow up"}]}`)
+	responsesFollowUp := []byte(`{"previous_response_id":"resp_1","input":"follow up"}`)
+
+	assert.True(t, shouldInvokeTestRouteJudge(enabled, newSingle))
+	assert.True(t, shouldInvokeTestRouteJudge(enabled, newSplitUsers))
+	assert.False(t, shouldInvokeTestRouteJudge(disabled, newSingle))
+	assert.False(t, shouldInvokeTestRouteJudge(enabled, followUp))
+	assert.False(t, shouldInvokeTestRouteJudge(enabled, responsesFollowUp))
 }

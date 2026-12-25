@@ -4464,7 +4464,7 @@ export function ChannelMutateDrawer({
                                         <FormDescription>
                                           {testRouteJudgeReady
                                             ? t(
-                                                'When regex rules do not match, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Pure tool_result continuations are skipped automatically.'
+                                                'When regex rules do not match on a new conversation, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Multi-turn follow-ups and tool_result continuations skip the judge and only use regex rules.'
                                               )
                                             : t(
                                                 'Configure the judge service URL, API key, and model under System Settings -> Security & Limits -> Distillation Detection -> Judge Service before enabling.'

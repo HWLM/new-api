@@ -83,9 +83,10 @@ type ChannelSettings struct {
 	// lines). See relay/channel/claude/pure_claude_test_route.go.
 	TestRouteRules string `json:"test_route_rules,omitempty"`
 	// TestRouteJudgeEnabled enables invoking the global judge service (Jev) as a
-	// fallback check when TestRouteRules does not match. Only effective when
-	// PureClaude and TestRouteEnabled are on, and only allowed when the global
-	// judge service URL, API key and model are all configured.
+	// fallback check on new conversations when TestRouteRules does not match.
+	// Multi-turn follow-ups skip the judge and only run regex matching. Only
+	// effective when PureClaude and TestRouteEnabled are on, and only allowed
+	// when the global judge service URL, API key and model are all configured.
 	TestRouteJudgeEnabled bool `json:"test_route_judge_enabled,omitempty"`
 	// TestRouteJudgePrompt overrides the built-in judge prompt used to classify
 	// whether a request is a test probe. Empty string uses the built-in default.

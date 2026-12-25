@@ -505,7 +505,7 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	matchedBy := ""
 	if matchTestRouteBody(c, body, channel.Id, settings.TestRouteRules) {
 		matchedBy = "regex"
-	} else if settings.TestRouteJudgeEnabled && !claudechannel.IsLatestUserTurnPureToolResult(body) {
+	} else if shouldInvokeTestRouteJudge(settings, body) {
 		doc := claudechannel.BuildTestRouteJudgeDocument(body)
 		if doc != "" {
 			res := service.JudgeTestRoute(c.Request.Context(), doc, settings.TestRouteJudgePrompt, settings.TestRouteJudgeThreshold, true)
@@ -528,6 +528,16 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	// the target fails (see ShouldFallbackFromTestRouteTarget).
 	markTestRouteRedirect(c, channel.Id, target.Id)
 	return target
+}
+
+// shouldInvokeTestRouteJudge reports whether a regex-missed request is eligible
+// for the optional Jev judge fallback. Only new conversations (no assistant or
+// tool history and no previous_response_id) invoke the judge; multi-turn
+// follow-ups rely solely on regex matching.
+func shouldInvokeTestRouteJudge(settings dto.ChannelSettings, body []byte) bool {
+	return settings.TestRouteJudgeEnabled &&
+		claudechannel.IsTestRouteNewConversation(body) &&
+		!claudechannel.IsLatestUserTurnPureToolResult(body)
 }
 
 // matchTestRouteBody extracts the latest two non-empty user messages and system

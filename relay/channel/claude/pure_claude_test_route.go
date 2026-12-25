@@ -631,6 +631,88 @@ func ExtractRecentUserTexts(body []byte, maxTurns int) []string {
 	return texts[len(texts)-maxTurns:]
 }
 
+// IsTestRouteNewConversation reports whether the request represents a new
+// conversation (first turn) with no prior assistant/tool history and no
+// stateful continuation (previous_response_id).
+//
+// Specifically:
+//   - OpenAI Responses requests carrying a non-empty previous_response_id are
+//     not new conversations.
+//   - In "messages" (Claude /v1/messages, OpenAI /v1/chat/completions),
+//     system/developer messages are ignored and multiple initial user messages
+//     are allowed, but any assistant/tool/function message or tool_result /
+//     tool_use / function_call / function_call_output content block marks the
+//     request as a follow-up turn.
+//   - In "input" (OpenAI /v1/responses), a string input is a new conversation;
+//     an array input containing assistant/tool/function roles or tool/reasoning/
+//     output continuation items is a follow-up turn.
+func IsTestRouteNewConversation(body []byte) bool {
+	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+		return false
+	}
+
+	hasContinuationBlock := func(content gjson.Result) bool {
+		if !content.IsArray() {
+			return false
+		}
+		found := false
+		content.ForEach(func(_, block gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(block.Get("type").String())) {
+			case "tool_result", "tool_use", "function_call", "function_call_output", "output_text":
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+
+	if messages := gjson.GetBytes(body, "messages"); messages.IsArray() {
+		isNew := true
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(msg.Get("role").String())) {
+			case "assistant", "tool", "function":
+				isNew = false
+				return false
+			}
+			if hasContinuationBlock(msg.Get("content")) {
+				isNew = false
+				return false
+			}
+			return true
+		})
+		if !isNew {
+			return false
+		}
+	}
+
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		isNew := true
+		input.ForEach(func(_, item gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(item.Get("role").String())) {
+			case "assistant", "tool", "function":
+				isNew = false
+				return false
+			}
+			switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+			case "function_call", "function_call_output", "tool_result", "tool_use", "reasoning", "compaction", "item_reference":
+				isNew = false
+				return false
+			}
+			if hasContinuationBlock(item.Get("content")) {
+				isNew = false
+				return false
+			}
+			return true
+		})
+		if !isNew {
+			return false
+		}
+	}
+
+	return true
+}
+
 // IsLatestUserTurnPureToolResult reports whether the latest user turn in the request
 // body is solely a tool_result / function_call_output continuation with no new user
 // text. Such agentic continuation turns can skip synchronous judge calls.
