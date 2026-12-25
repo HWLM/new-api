@@ -4599,7 +4599,7 @@ export function ChannelMutateDrawer({
                                           <FormControl>
                                             <Input
                                               type='number'
-                                              step='0.05'
+                                              step='0.01'
                                               min='0.01'
                                               max='1'
                                               className='max-w-40'
