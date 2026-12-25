@@ -170,10 +170,12 @@ func TestShouldTestRouteTruncatedPrefix(t *testing.T) {
 }
 
 func TestTestRouteTargetChannelID(t *testing.T) {
-	// off / not pure_claude / invalid target → 0
+	// off / invalid target → 0; works independently of pure_claude
 	assert.Equal(t, 0, TestRouteTargetChannelID(dtoChannelSettings(false, false, 0)))
 	assert.Equal(t, 0, TestRouteTargetChannelID(dtoChannelSettings(true, true, 0)))
 	assert.Equal(t, 0, TestRouteTargetChannelID(dtoChannelSettings(true, false, 42)))
+	assert.Equal(t, 0, TestRouteTargetChannelID(dtoChannelSettings(false, false, 42)))
+	assert.Equal(t, 42, TestRouteTargetChannelID(dtoChannelSettings(false, true, 42)))
 	assert.Equal(t, 42, TestRouteTargetChannelID(dtoChannelSettings(true, true, 42)))
 }
 

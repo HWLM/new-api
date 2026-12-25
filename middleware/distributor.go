@@ -357,7 +357,7 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
-		// pure_claude 测试请求改路由：先走正则，正则未命中且开启判定服务时再走 Jev。
+		// 测试请求改路由（独立于 pure_claude）：先走正则，正则未命中且开启判定服务时再走 Jev。
 		// 目标渠道不可用/未配置时保留原渠道（内部 info 日志，不改变请求内容）。
 		// 被测试改路由切走的请求不写渠道亲和性，避免后续正常对话粘到目标渠道。
 		originalChannelID := 0
@@ -480,8 +480,9 @@ func redirectToFallbackChannel(c *gin.Context, original *model.Channel, modelNam
 	return &fallbackResolution{channel: fb, group: group}
 }
 
-// redirectToTestRouteChannel switches a pure_claude channel's test-request traffic to
-// the channel configured in TestRouteChannelId. It only reads the request body to
+// redirectToTestRouteChannel switches a channel's test-request traffic to
+// the channel configured in TestRouteChannelId (works independently of
+// pure_claude). It only reads the request body to
 // extract user-message text; nothing is rewritten. Any failure (unreadable body,
 // no match, unavailable target) keeps the original channel. Billing/logs follow the
 // returned channel because SetupContextForSelectedChannel re-derives everything from it.

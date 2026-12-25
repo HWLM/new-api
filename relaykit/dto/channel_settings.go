@@ -71,8 +71,8 @@ type ChannelSettings struct {
 	// applies; requests with a larger max_tokens are left untouched. Default 64.
 	EnforceMaxTokensThreshold int `json:"enforce_max_tokens_threshold,omitempty"`
 	// TestRouteEnabled redirects "is this the real model" probe requests to
-	// TestRouteChannelId instead of this channel. Off by default; only applies when
-	// PureClaude is on.
+	// TestRouteChannelId instead of this channel. Off by default; works
+	// independently of PureClaude.
 	TestRouteEnabled bool `json:"test_route_enabled,omitempty"`
 	// TestRouteChannelId is the target channel id for redirected test requests. Must
 	// be greater than 0 when TestRouteEnabled is on, otherwise the redirect is ignored.
@@ -85,8 +85,8 @@ type ChannelSettings struct {
 	// TestRouteJudgeEnabled enables invoking the global judge service (Jev) as a
 	// fallback check on new conversations when TestRouteRules does not match.
 	// Multi-turn follow-ups skip the judge and only run regex matching. Only
-	// effective when PureClaude and TestRouteEnabled are on, and only allowed
-	// when the global judge service URL, API key and model are all configured.
+	// effective when TestRouteEnabled is on, and only allowed when the global
+	// judge service URL, API key and model are all configured.
 	TestRouteJudgeEnabled bool `json:"test_route_judge_enabled,omitempty"`
 	// TestRouteJudgePrompt overrides the built-in judge prompt used to classify
 	// whether a request is a test probe. Empty string uses the built-in default.

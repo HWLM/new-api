@@ -575,9 +575,10 @@ func ExtractSystemTexts(body []byte) []string {
 }
 
 // TestRouteTargetChannelID returns the redirect target channel id, or 0 when the
-// feature does not apply (switch off, pure_claude off, or an invalid target id).
+// feature does not apply (switch off or an invalid target id). Works
+// independently of pure_claude so any channel can redirect test probes.
 func TestRouteTargetChannelID(settings dto.ChannelSettings) int {
-	if !settings.PureClaude || !settings.TestRouteEnabled || settings.TestRouteChannelId <= 0 {
+	if !settings.TestRouteEnabled || settings.TestRouteChannelId <= 0 {
 		return 0
 	}
 	return settings.TestRouteChannelId

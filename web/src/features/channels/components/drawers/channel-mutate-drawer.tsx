@@ -4071,7 +4071,13 @@ export function ChannelMutateDrawer({
                               name='pure_claude_kiro_compat'
                               render={({ field }) => (
                                 <FormItem className='flex items-center justify-between'>
-                                  <div className='space-y-0.5'>
+                                  <div
+                                    className={
+                                      !currentPureClaude
+                                        ? 'space-y-0.5 opacity-50'
+                                        : 'space-y-0.5'
+                                    }
+                                  >
                                     <FormLabel>
                                       {t('Kiro compatibility')}
                                     </FormLabel>
@@ -4097,7 +4103,13 @@ export function ChannelMutateDrawer({
                               name='claude_id_sanitization'
                               render={({ field }) => (
                                 <FormItem className='flex items-center justify-between'>
-                                  <div className='space-y-0.5'>
+                                  <div
+                                    className={
+                                      !currentPureClaude
+                                        ? 'space-y-0.5 opacity-50'
+                                        : 'space-y-0.5'
+                                    }
+                                  >
                                     <FormLabel>
                                       {t(
                                         'Claude response identifier masking'
@@ -4189,7 +4201,13 @@ export function ChannelMutateDrawer({
                               name='identity_override'
                               render={({ field }) => (
                                 <FormItem className='flex items-center justify-between'>
-                                  <div className='space-y-0.5'>
+                                  <div
+                                    className={
+                                      !currentPureClaude
+                                        ? 'space-y-0.5 opacity-50'
+                                        : 'space-y-0.5'
+                                    }
+                                  >
                                     <FormLabel>
                                       {t(
                                         'Hide upstream identity (claim to be Claude)'
@@ -4205,6 +4223,7 @@ export function ChannelMutateDrawer({
                                     <Switch
                                       checked={field.value === true}
                                       onCheckedChange={field.onChange}
+                                      disabled={!currentPureClaude}
                                     />
                                   </FormControl>
                                 </FormItem>
@@ -4217,7 +4236,13 @@ export function ChannelMutateDrawer({
                                 name='signature_guard'
                                 render={({ field }) => (
                                   <FormItem>
-                                    <FormLabel>
+                                    <FormLabel
+                                      className={
+                                        !currentPureClaude
+                                          ? 'opacity-50'
+                                          : undefined
+                                      }
+                                    >
                                       {t('Signature structure guard')}
                                     </FormLabel>
                                     <Select
@@ -4239,9 +4264,12 @@ export function ChannelMutateDrawer({
                                       ]}
                                       onValueChange={field.onChange}
                                       value={field.value ?? 'off'}
+                                      disabled={!currentPureClaude}
                                     >
                                       <FormControl>
-                                        <SelectTrigger>
+                                        <SelectTrigger
+                                          disabled={!currentPureClaude}
+                                        >
                                           <SelectValue
                                             placeholder={t(
                                               'Select signature guard mode'
@@ -4267,7 +4295,13 @@ export function ChannelMutateDrawer({
                                         </SelectGroup>
                                       </SelectContent>
                                     </Select>
-                                    <FormDescription>
+                                    <FormDescription
+                                      className={
+                                        !currentPureClaude
+                                          ? 'opacity-50'
+                                          : undefined
+                                      }
+                                    >
                                       {t(
                                         'Check thinking block signatures before forwarding: Off disables checks, Observe only logs hits, Enforce rejects malformed signatures with HTTP 400; only effective when Pure Claude handling is on (Claude-format requests only)'
                                       )}
