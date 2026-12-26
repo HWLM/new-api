@@ -5612,6 +5612,8 @@
     "Test Model": "Test Model",
     "Test models and prompts from the browser": "Test models and prompts from the browser",
     "Test request redirect": "Test request redirect",
+    "Fallback to target channel on error": "Fallback to target channel on error",
+    "When a normal request on this channel fails with an upstream error (such as 503/5xx/429/401/403), automatically retry once on the target channel above without locking channel affinity": "When a normal request on this channel fails with an upstream error (such as 503/5xx/429/401/403), automatically retry once on the target channel above without locking channel affinity",
     "Test selected models": "Test selected models",
     "Test send failed": "Test send failed",
     "Testing all enabled channels started. Please refresh to see results.": "Testing all enabled channels started. Please refresh to see results.",

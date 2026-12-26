@@ -100,6 +100,7 @@ export interface ChannelSettings {
   enforce_max_tokens_threshold?: number
   test_route_enabled?: boolean
   test_route_channel_id?: number
+  test_route_fallback_on_error?: boolean
   test_route_rules?: string
   test_route_judge_enabled?: boolean
   test_route_judge_prompt?: string

@@ -303,6 +303,7 @@ export const channelFormSchema = z
     enforce_max_tokens_threshold: z.number().optional(),
     test_route_enabled: z.boolean().optional(),
     test_route_channel_id: z.number().int().optional(),
+    test_route_fallback_on_error: z.boolean().optional(),
     test_route_rules: z.string().optional(),
     test_route_judge_enabled: z.boolean().optional(),
     test_route_judge_prompt: z.string().optional(),
@@ -595,6 +596,7 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   enforce_max_tokens_threshold: ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
   test_route_enabled: false,
   test_route_channel_id: 0,
+  test_route_fallback_on_error: false,
   test_route_rules: DEFAULT_TEST_ROUTE_RULES,
   test_route_judge_enabled: false,
   test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
@@ -670,6 +672,7 @@ export function transformChannelToFormDefaults(
       ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
     test_route_enabled: false,
     test_route_channel_id: 0,
+    test_route_fallback_on_error: false,
     test_route_rules: DEFAULT_TEST_ROUTE_RULES,
     test_route_judge_enabled: false,
     test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
@@ -711,6 +714,7 @@ export function transformChannelToFormDefaults(
           ),
         test_route_enabled: parsed.test_route_enabled || false,
         test_route_channel_id: parsed.test_route_channel_id || 0,
+        test_route_fallback_on_error: parsed.test_route_fallback_on_error === true,
         test_route_rules:
           typeof parsed.test_route_rules === 'string' &&
           parsed.test_route_rules.length > 0
@@ -963,6 +967,8 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.enforce_max_tokens_threshold,
     test_route_enabled: formData.test_route_enabled || false,
     test_route_channel_id: formData.test_route_channel_id || 0,
+    test_route_fallback_on_error:
+      formData.test_route_fallback_on_error === true,
     test_route_rules: normalizeTestRouteRulesForStorage(
       formData.test_route_rules ?? ''
     ),

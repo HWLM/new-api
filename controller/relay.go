@@ -319,6 +319,14 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 			retryParam.ResetRetryNextTry()
 			continue
 		}
+		// test route error fallback: the original channel failed on a normal request
+		// and test_route_fallback_on_error is enabled; retry once on the configured
+		// target channel even when global RetryTimes == 0 or channel affinity skips
+		// regular retries.
+		if middleware.ShouldFallbackToTestRouteTarget(c, channel.Id, relayInfo.OriginModelName, newAPIError) {
+			retryParam.ResetRetryNextTry()
+			continue
+		}
 
 		if !shouldRetry(c, newAPIError, common.RetryTimes-retryParam.GetRetry()) {
 			break
@@ -380,6 +388,14 @@ func fastTokenCountMetaForPricing(request dto.Request) *types.TokenCountMeta {
 }
 
 func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service.RetryParam) (*model.Channel, *types.NewAPIError) {
+	// test route error fallback: original channel failed and triggered a one-shot
+	// fallback to its configured test_route_channel_id. Checked before ChannelMeta
+	// so it works reliably even if the first attempt failed before InitChannelMeta.
+	if fallbackID := middleware.TakeTestRouteErrorFallbackChannelID(c); fallbackID > 0 {
+		if channel, fallbackErr := setupTestRouteFallbackChannel(c, info, fallbackID); channel != nil || fallbackErr != nil {
+			return channel, fallbackErr
+		}
+	}
 	if info.ChannelMeta == nil {
 		autoBan := c.GetBool("auto_ban")
 		autoBanInt := 1
@@ -463,7 +479,7 @@ func setupTestRouteFallbackChannel(c *gin.Context, info *relaycommon.RelayInfo, 
 	if apiErr := middleware.SetupContextForSelectedChannel(c, channel, info.OriginModelName); apiErr != nil {
 		return nil, apiErr
 	}
-	logger.LogInfo(c, fmt.Sprintf("test route: retrying on original channel %d", channel.Id))
+	logger.LogInfo(c, fmt.Sprintf("test route fallback: retrying on channel %d", channel.Id))
 	return channel, nil
 }
 

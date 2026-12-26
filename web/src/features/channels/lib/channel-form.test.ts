@@ -313,4 +313,21 @@ describe('Test route judge service', () => {
     expect(settings.test_route_judge_prompt).toBe('')
     expect(settings.test_route_judge_threshold).toBeUndefined()
   })
+
+  it('stores and restores test_route_fallback_on_error', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      test_route_enabled: true,
+      test_route_channel_id: 147,
+      test_route_fallback_on_error: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.test_route_fallback_on_error).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.test_route_fallback_on_error).toBe(true)
+  })
 })

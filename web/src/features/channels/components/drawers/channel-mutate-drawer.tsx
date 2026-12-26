@@ -812,6 +812,7 @@ export function ChannelMutateDrawer({
   const currentSaveClaudeSignature = form.watch('save_claude_signature')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentTestRouteEnabled = form.watch('test_route_enabled')
+  const currentTestRouteChannelId = form.watch('test_route_channel_id')
   const currentTestRouteRules = form.watch('test_route_rules')
   const currentTestRouteJudgeEnabled = form.watch('test_route_judge_enabled')
   const currentTestRouteJudgePrompt = form.watch('test_route_judge_prompt')
@@ -4436,6 +4437,39 @@ export function ChannelMutateDrawer({
                                     <FormMessage />
                                   </FormItem>
                                 )}
+                              />
+
+                              <FormField
+                                control={form.control}
+                                name='test_route_fallback_on_error'
+                                render={({ field }) => {
+                                  const fallbackDisabled =
+                                    !currentTestRouteEnabled ||
+                                    !(Number(currentTestRouteChannelId) > 0)
+                                  return (
+                                    <FormItem
+                                      className={`mt-4 flex items-center justify-between${fallbackDisabled ? ' opacity-50' : ''}`}
+                                    >
+                                      <div className='space-y-0.5 pr-4'>
+                                        <FormLabel>
+                                          {t('Fallback to target channel on error')}
+                                        </FormLabel>
+                                        <FormDescription>
+                                          {t(
+                                            'When a normal request on this channel fails with an upstream error (such as 503/5xx/429/401/403), automatically retry once on the target channel above without locking channel affinity'
+                                          )}
+                                        </FormDescription>
+                                      </div>
+                                      <FormControl>
+                                        <Switch
+                                          checked={field.value === true}
+                                          disabled={fallbackDisabled}
+                                          onCheckedChange={field.onChange}
+                                        />
+                                      </FormControl>
+                                    </FormItem>
+                                  )
+                                }}
                               />
 
                               <FormField

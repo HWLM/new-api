@@ -77,6 +77,12 @@ type ChannelSettings struct {
 	// TestRouteChannelId is the target channel id for redirected test requests. Must
 	// be greater than 0 when TestRouteEnabled is on, otherwise the redirect is ignored.
 	TestRouteChannelId int `json:"test_route_channel_id,omitempty"`
+	// TestRouteFallbackOnError retries once on TestRouteChannelId when a normal
+	// request on this channel fails with a fallback-eligible upstream error (5xx,
+	// 429, 401/403/408, or channel error), even when RetryTimes == 0 or channel
+	// affinity skips regular retries. Only effective when TestRouteEnabled is on
+	// and TestRouteChannelId > 0. Off by default.
+	TestRouteFallbackOnError bool `json:"test_route_fallback_on_error,omitempty"`
 	// TestRouteRules overrides the built-in test-request detection rules for this
 	// channel. Empty string means use the default rules; otherwise it is multi-line
 	// rule text (one Go RE2 regexp per line, "#" comments, or minN: multi-condition

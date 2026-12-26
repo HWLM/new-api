@@ -369,7 +369,7 @@ func Distribute() func(c *gin.Context) {
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
 		c.Next()
-		if channel != nil && !testRouteRedirected && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
+		if channel != nil && !testRouteRedirected && !UsedTestRouteErrorFallback(c) && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
@@ -497,10 +497,16 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	}
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
+		if settings.TestRouteFallbackOnError {
+			markTestRouteErrorFallback(c, channel.Id, targetID)
+		}
 		return channel
 	}
 	body, err := storage.Bytes()
 	if err != nil {
+		if settings.TestRouteFallbackOnError {
+			markTestRouteErrorFallback(c, channel.Id, targetID)
+		}
 		return channel
 	}
 	matchedBy := ""
@@ -517,6 +523,9 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 		}
 	}
 	if matchedBy == "" {
+		if settings.TestRouteFallbackOnError {
+			markTestRouteErrorFallback(c, channel.Id, targetID)
+		}
 		return channel
 	}
 	target, err := model.CacheGetChannel(targetID)
