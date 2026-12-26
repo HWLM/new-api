@@ -87,6 +87,108 @@ func TestIsTestRouteNewConversation(t *testing.T) {
 	}
 }
 
+func TestIsTestRouteJudgeEligible(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+		want bool
+	}{
+		{
+			name: "1 user turn eligible",
+			body: `{"messages":[{"role":"user","content":"你好"}]}`,
+			want: true,
+		},
+		{
+			name: "2 user turns plain chat eligible",
+			body: `{"messages":[{"role":"user","content":"你好"},{"role":"assistant","content":"你好！"},{"role":"user","content":"用SVG画只戴墨镜弹吉他的猫"}]}`,
+			want: true,
+		},
+		{
+			name: "4 user turns plain chat eligible",
+			body: `{"messages":[
+				{"role":"user","content":"t1"},{"role":"assistant","content":"a1"},
+				{"role":"user","content":"t2"},{"role":"assistant","content":"a2"},
+				{"role":"user","content":"t3"},{"role":"assistant","content":"a3"},
+				{"role":"user","content":"t4"}
+			]}`,
+			want: true,
+		},
+		{
+			name: "5 user turns plain chat skipped",
+			body: `{"messages":[
+				{"role":"user","content":"t1"},{"role":"assistant","content":"a1"},
+				{"role":"user","content":"t2"},{"role":"assistant","content":"a2"},
+				{"role":"user","content":"t3"},{"role":"assistant","content":"a3"},
+				{"role":"user","content":"t4"},{"role":"assistant","content":"a4"},
+				{"role":"user","content":"t5"}
+			]}`,
+			want: false,
+		},
+		{
+			name: "assistant tool_use history skipped even within 4 turns",
+			body: `{"messages":[
+				{"role":"user","content":"fix bug"},
+				{"role":"assistant","content":[{"type":"tool_use","id":"t1","name":"read","input":{}}]},
+				{"role":"user","content":[{"type":"tool_result","tool_use_id":"t1","content":"ok"}]},
+				{"role":"assistant","content":"done"},
+				{"role":"user","content":"thanks"}
+			]}`,
+			want: false,
+		},
+		{
+			name: "openai tool role skipped",
+			body: `{"messages":[{"role":"user","content":"hi"},{"role":"tool","content":"result"},{"role":"user","content":"next"}]}`,
+			want: false,
+		},
+		{
+			name: "responses string input eligible",
+			body: `{"input":"用SVG画只猫"}`,
+			want: true,
+		},
+		{
+			name: "responses with previous_response_id skipped",
+			body: `{"previous_response_id":"resp_1","input":"next"}`,
+			want: false,
+		},
+		{
+			name: "responses array 4 user turns eligible",
+			body: `{"input":[
+				{"role":"user","content":"t1"},{"role":"assistant","content":"a1"},
+				{"role":"user","content":"t2"},{"role":"assistant","content":"a2"},
+				{"role":"user","content":"t3"},{"role":"assistant","content":"a3"},
+				{"role":"user","content":"t4"}
+			]}`,
+			want: true,
+		},
+		{
+			name: "responses array 5 user turns skipped",
+			body: `{"input":[
+				{"role":"user","content":"t1"},{"role":"assistant","content":"a1"},
+				{"role":"user","content":"t2"},{"role":"assistant","content":"a2"},
+				{"role":"user","content":"t3"},{"role":"assistant","content":"a3"},
+				{"role":"user","content":"t4"},{"role":"assistant","content":"a4"},
+				{"role":"user","content":"t5"}
+			]}`,
+			want: false,
+		},
+		{
+			name: "responses function_call_output skipped",
+			body: `{"input":[{"role":"user","content":"hi"},{"type":"function_call_output","output":"ok"},{"role":"user","content":"next"}]}`,
+			want: false,
+		},
+		{
+			name: "empty messages skipped",
+			body: `{"messages":[]}`,
+			want: false,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			assert.Equal(t, tc.want, IsTestRouteJudgeEligible([]byte(tc.body)))
+		})
+	}
+}
+
 func TestIsLatestUserTurnPureToolResult(t *testing.T) {
 	cases := []struct {
 		name string

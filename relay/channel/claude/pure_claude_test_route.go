@@ -38,6 +38,10 @@ const (
 	// TestRouteRecentUserTurns caps how many recent non-empty user messages are
 	// inspected by the regex matcher so older test turns age out naturally.
 	TestRouteRecentUserTurns = 2
+	// TestRouteJudgeMaxUserTurns caps how many non-empty user message turns in a
+	// conversation (without tool history) remain eligible for the synchronous
+	// Jev judge fallback.
+	TestRouteJudgeMaxUserTurns = 4
 
 	testRouteJudgeMaxSystemRunes   = 800
 	testRouteJudgeMaxPrevUserRunes = 500
@@ -712,6 +716,91 @@ func IsTestRouteNewConversation(body []byte) bool {
 	}
 
 	return true
+}
+
+// IsTestRouteJudgeEligible reports whether a request is eligible for the
+// synchronous Jev judge fallback when regex rules miss:
+//   - OpenAI Responses requests carrying a non-empty previous_response_id are
+//     skipped (stateful continuation; prior turn count is unknown).
+//   - Conversations containing any tool/function/compaction activity (role
+//     "tool"/"function", or tool_use/tool_result/function_call/
+//     function_call_output/compaction/item_reference items) are skipped so
+//     agentic coding loops never incur extra judge latency or cost.
+//   - Plain chat conversations with 1 to TestRouteJudgeMaxUserTurns (4)
+//     non-empty user turns (or a non-empty Responses string input) are eligible.
+func IsTestRouteJudgeEligible(body []byte) bool {
+	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+		return false
+	}
+
+	hasToolBlock := func(content gjson.Result) bool {
+		if !content.IsArray() {
+			return false
+		}
+		found := false
+		content.ForEach(func(_, block gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(block.Get("type").String())) {
+			case "tool_result", "tool_use", "function_call", "function_call_output":
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+
+	hasToolHistory := false
+	if messages := gjson.GetBytes(body, "messages"); messages.IsArray() {
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(msg.Get("role").String())) {
+			case "tool", "function":
+				hasToolHistory = true
+				return false
+			}
+			if hasToolBlock(msg.Get("content")) {
+				hasToolHistory = true
+				return false
+			}
+			return true
+		})
+		if hasToolHistory {
+			return false
+		}
+	}
+
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		input.ForEach(func(_, item gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(item.Get("role").String())) {
+			case "tool", "function":
+				hasToolHistory = true
+				return false
+			}
+			switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+			case "function_call", "function_call_output", "tool_result", "tool_use", "compaction", "item_reference":
+				hasToolHistory = true
+				return false
+			}
+			if hasToolBlock(item.Get("content")) {
+				hasToolHistory = true
+				return false
+			}
+			return true
+		})
+		if hasToolHistory {
+			return false
+		}
+	}
+
+	userTurns := len(extractNonEmptyUserTextsFromArray(body, "messages"))
+	if userTurns == 0 {
+		input := gjson.GetBytes(body, "input")
+		if input.Type == gjson.String && strings.TrimSpace(input.String()) != "" {
+			userTurns = 1
+		} else if input.IsArray() {
+			userTurns = len(extractNonEmptyUserTextsFromArray(body, "input"))
+		}
+	}
+	return userTurns > 0 && userTurns <= TestRouteJudgeMaxUserTurns
 }
 
 // IsLatestUserTurnPureToolResult reports whether the latest user turn in the request

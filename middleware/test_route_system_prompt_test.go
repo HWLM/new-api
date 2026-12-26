@@ -91,18 +91,41 @@ func TestMatchTestRouteBodyOnlyInspectsLatestTwoUserTurns(t *testing.T) {
 	assert.False(t, matchTestRouteBody(c3, bodyTurn3, 73, ""))
 }
 
-func TestShouldInvokeTestRouteJudgeOnlyForNewConversations(t *testing.T) {
+func TestShouldInvokeTestRouteJudgeUpToFourNonToolUserTurns(t *testing.T) {
 	enabled := dto.ChannelSettings{TestRouteJudgeEnabled: true}
 	disabled := dto.ChannelSettings{TestRouteJudgeEnabled: false}
 
 	newSingle := []byte(`{"messages":[{"role":"system","content":"sys"},{"role":"user","content":"hello"}]}`)
 	newSplitUsers := []byte(`{"messages":[{"role":"user","content":"ctx"},{"role":"user","content":"question"}]}`)
-	followUp := []byte(`{"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"follow up"}]}`)
+	followUp2 := []byte(`{"messages":[{"role":"user","content":"hello"},{"role":"assistant","content":"hi"},{"role":"user","content":"follow up"}]}`)
+	followUp4 := []byte(`{"messages":[
+		{"role":"user","content":"u1"},{"role":"assistant","content":"a1"},
+		{"role":"user","content":"u2"},{"role":"assistant","content":"a2"},
+		{"role":"user","content":"u3"},{"role":"assistant","content":"a3"},
+		{"role":"user","content":"u4"}
+	]}`)
+	followUp5 := []byte(`{"messages":[
+		{"role":"user","content":"u1"},{"role":"assistant","content":"a1"},
+		{"role":"user","content":"u2"},{"role":"assistant","content":"a2"},
+		{"role":"user","content":"u3"},{"role":"assistant","content":"a3"},
+		{"role":"user","content":"u4"},{"role":"assistant","content":"a4"},
+		{"role":"user","content":"u5"}
+	]}`)
+	toolSession := []byte(`{"messages":[
+		{"role":"user","content":"fix bug"},
+		{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"read","input":{}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]},
+		{"role":"assistant","content":"done"},
+		{"role":"user","content":"next"}
+	]}`)
 	responsesFollowUp := []byte(`{"previous_response_id":"resp_1","input":"follow up"}`)
 
 	assert.True(t, shouldInvokeTestRouteJudge(enabled, newSingle))
 	assert.True(t, shouldInvokeTestRouteJudge(enabled, newSplitUsers))
+	assert.True(t, shouldInvokeTestRouteJudge(enabled, followUp2))
+	assert.True(t, shouldInvokeTestRouteJudge(enabled, followUp4))
 	assert.False(t, shouldInvokeTestRouteJudge(disabled, newSingle))
-	assert.False(t, shouldInvokeTestRouteJudge(enabled, followUp))
+	assert.False(t, shouldInvokeTestRouteJudge(enabled, followUp5))
+	assert.False(t, shouldInvokeTestRouteJudge(enabled, toolSession))
 	assert.False(t, shouldInvokeTestRouteJudge(enabled, responsesFollowUp))
 }
