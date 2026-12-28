@@ -140,6 +140,9 @@ export function DetailsSummaryTable({
             {!currentView && (
               <>
                 <TableHead className='text-right'>
+                  {t('Cumulative Total Consumption')}
+                </TableHead>
+                <TableHead className='text-right'>
                   {t('Total Credit Consumption Amount')}
                 </TableHead>
                 <TableHead
@@ -158,7 +161,7 @@ export function DetailsSummaryTable({
           {isLoading || rows.length === 0 ? (
             <TablePlaceholderRows
               isLoading={isLoading}
-              colSpan={currentView ? 8 : 10}
+              colSpan={currentView ? 8 : 11}
             />
           ) : (
             rows.map((row) => (
@@ -178,6 +181,9 @@ export function DetailsSummaryTable({
                 </TableCell>
                 {!currentView && (
                   <>
+                    <TableCell className='text-right tabular-nums'>
+                      {formatAmount(row.cumulative_consumption)}
+                    </TableCell>
                     <TableCell className='text-right tabular-nums'>
                       {formatAmount(row.total_consumption)}
                     </TableCell>

@@ -7,7 +7,6 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"gorm.io/gorm"
-	"gorm.io/gorm/clause"
 )
 
 // CreditRoundState 是锁定用户后，在同一事务内读取的最新轮状态。
@@ -96,99 +95,6 @@ func RunCreditTransaction(userId int, fn func(tx *gorm.DB) error) error {
 				return err
 			}
 			if err := fn(tx); err != nil {
-				return err
-			}
-			if err := tx.Exec("COMMIT").Error; err != nil {
-				return err
-			}
-			committed = true
-			return nil
-		})
-		var coded interface{ Code() int }
-		if err == nil || !errors.As(err, &coded) || (coded.Code()&0xff != 5 && coded.Code()&0xff != 6) {
-			return err
-		}
-		if attempt < 2 {
-			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
-		}
-	}
-	return err
-}
-
-// CreditConfirmationState 必须在调用者事务内读取；同一开关行串行化管理操作和业务写入。
-// 缺省未启用。不可解析的状态返回错误，不能误放行。
-func CreditConfirmationState(tx *gorm.DB) (enabled bool, disputed []int, version string, err error) {
-	base := tx.Session(&gorm.Session{NewDB: true})
-	if err = base.Clauses(clause.OnConflict{DoNothing: true}).Create(&Option{Key: "credit_v4_enabled", Value: "false"}).Error; err != nil {
-		return
-	}
-	var option Option
-	if err = lockForUpdate(base).Where(&Option{Key: "credit_v4_enabled"}).First(&option).Error; err != nil {
-		return
-	}
-	switch option.Value {
-	case "true":
-		enabled = true
-	case "false", "":
-	default:
-		err = fmt.Errorf("invalid credit_v4_enabled state")
-		return
-	}
-	var options []Option
-	if err = base.Where(map[string]interface{}{"key": []string{"credit_fill_version", "credit_v4_disputed_user_ids"}}).Find(&options).Error; err != nil {
-		return
-	}
-	for _, row := range options {
-		if row.Key == "credit_fill_version" {
-			version = row.Value
-		} else if row.Value != "" {
-			if err = common.UnmarshalJsonStr(row.Value, &disputed); err != nil {
-				return
-			}
-		}
-	}
-	return
-}
-
-// CreditFrozenCheck 只读取全局冻结态；逐用户争议隔离由写入口读取 State 后检查。
-func CreditFrozenCheck(tx *gorm.DB) (bool, error) {
-	enabled, _, _, err := CreditConfirmationState(tx)
-	return !enabled, err
-}
-
-// RunCreditConfirmationTransaction 不依赖目标用户；回调可重入，审计必须成功后执行。
-func RunCreditConfirmationTransaction(fn func(tx *gorm.DB) error) error {
-	write := func(tx *gorm.DB) error {
-		if _, _, _, err := CreditConfirmationState(tx); err != nil {
-			return err
-		}
-		return fn(tx)
-	}
-	if !common.UsingMainDatabase(common.DatabaseTypeSQLite) {
-		return DB.Transaction(write)
-	}
-	var err error
-	for attempt := 0; attempt < 3; attempt++ {
-		err = DB.Connection(func(conn *gorm.DB) error {
-			tx := conn.Session(&gorm.Session{NewDB: true, SkipDefaultTransaction: true})
-			var previousTimeout int
-			if err := tx.Raw("PRAGMA busy_timeout").Scan(&previousTimeout).Error; err != nil {
-				return err
-			}
-			if err := tx.Exec("PRAGMA busy_timeout = 5000").Error; err != nil {
-				return err
-			}
-			defer tx.Exec(fmt.Sprintf("PRAGMA busy_timeout = %d", previousTimeout))
-			if err := tx.Exec("BEGIN IMMEDIATE").Error; err != nil {
-				return err
-			}
-			committed := false
-			defer func() {
-				if !committed {
-					tx.Exec("ROLLBACK")
-				}
-			}()
-			if err := write(tx); err != nil {
 				return err
 			}
 			if err := tx.Exec("COMMIT").Error; err != nil {

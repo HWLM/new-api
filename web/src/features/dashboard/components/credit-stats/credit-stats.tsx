@@ -23,7 +23,6 @@ import {
   fetchCreditTrend,
 } from './api'
 import { BackfillDialog } from './backfill-dialog'
-import { ConfirmationPanel } from './confirmation-panel'
 import { rangeToDates, type CreditDateRange } from './date-range'
 import {
   DetailsFilterBar,
@@ -32,6 +31,7 @@ import {
 import { DetailsMonthlyTable } from './details-monthly-table'
 import { DetailsSummaryTable } from './details-summary-table'
 import { FilterBar } from './filter-bar'
+import { CreditV5MutationFreezeControl } from './mutation-freeze-control'
 import { RecordsDialog, type RecordsTarget } from './records-dialog'
 import { RepaymentDialog, type RepaymentTarget } from './repayment-dialog'
 import { DisposalDialog, type DisposalTarget } from './disposal-dialog'
@@ -72,12 +72,6 @@ export function CreditStats() {
     ADMIN_PERMISSION_RESOURCES.CREDIT_STATS,
     ADMIN_PERMISSION_ACTIONS.REPAYMENT_EDIT
   )
-  const canEditConfirmation = hasPermission(
-    currentUser,
-    ADMIN_PERMISSION_RESOURCES.CREDIT_STATS,
-    'credit_stats_confirmation_edit'
-  )
-
   // 卡片明细弹窗的标题用这组维度名，与趋势图下拉的口径保持一致
   const amountDimensionLabels: Record<AmountDetailsDimension, string> = {
     recharge: t('Recharge'),
@@ -125,7 +119,6 @@ export function CreditStats() {
   >(null)
   // 历史数据补录弹窗
   const [backfillOpen, setBackfillOpen] = useState(false)
-  const [confirmationOpen, setConfirmationOpen] = useState(false)
 
   const { data: filterOptions } = useQuery({
     queryKey: ['user-stats-filter-options'],
@@ -267,26 +260,13 @@ export function CreditStats() {
         onGranularityChange={setGranularity}
       />
 
-      {confirmationOpen && (
-        <ConfirmationPanel
-          canEdit={canEditConfirmation}
-          onClose={() => setConfirmationOpen(false)}
-        />
-      )}
-
       <Card>
         <CardHeader className='flex flex-row items-center justify-between space-y-0'>
           <CardTitle className='text-base'>{t('Credit')}</CardTitle>
           <div className='flex items-center gap-1'>
-            <Button
-              variant={confirmationOpen ? 'default' : 'outline'}
-              size='sm'
-              onClick={() => setConfirmationOpen((open) => !open)}
-            >
-              {t('Credit Confirmation')}
-            </Button>
             {canEditRepayment && (
               <>
+                <CreditV5MutationFreezeControl />
                 <Button
                   variant='outline'
                   size='sm'

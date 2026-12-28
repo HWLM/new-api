@@ -26,7 +26,7 @@ For commercial licensing, please contact support@quantumnous.com
 // 原文件说明（保留）：
 // F-10（BUG-016 + BUG-017）独立复验（测试B owner，2026-12-21）：pending 1e-6 容差（残差<=1e-6 显示 0.00、
 //   不显示处置按钮；>1e-6 保留按钮）；全额核销/已处置差额统一显示 Fully repaid、不再出现 Fully disposed；
-//   Fully repaid / Confirm credit history 七语非空 + static-keys 登记。
+//   Fully repaid 七语非空 + static-keys 登记。
 // CR-004 前端行为红测契约（测试A owner，2026-12-19）：回款 Records Tab 隐藏 Business No 表头与行值
 //   （空态/加载占位 colSpan 对齐 repayment=7、其他=8）；处置弹窗隐藏只读源单号 Field，submit 仍携带
 //   business_no=target.business_no。
@@ -372,7 +372,7 @@ describe('F-10 pending tolerance and repayment labels (BUG-016 + BUG-017)', () =
     assert.ok(!rowElements[3].textContent?.includes('Fully repaid'), 'applied=0 must not claim Fully repaid')
   })
 
-  test('Fully repaid and Confirm credit history exist in all 7 locales and static-keys; component no longer uses Fully disposed', () => {
+  test('Fully repaid exists in all 7 locales and static-keys; component no longer uses Fully disposed', () => {
     const expectedRepaid: Record<string, string> = {
       en: 'Fully repaid',
       zh: '已全额核销',
@@ -382,23 +382,9 @@ describe('F-10 pending tolerance and repayment labels (BUG-016 + BUG-017)', () =
       ru: 'Погашено полностью',
       vi: 'Đã hoàn trả toàn bộ',
     }
-    const expectedHistory: Record<string, string> = {
-      en: 'Confirm credit history',
-      zh: '确认授信历史',
-      'zh-TW': '確認授信歷史',
-      fr: "Confirmer l'historique du crédit",
-      ja: '信用履歴を確認',
-      ru: 'Подтвердить историю кредита',
-      vi: 'Xác nhận lịch sử tín dụng',
-    }
     for (const locale of ['en', 'zh', 'zh-TW', 'fr', 'ja', 'ru', 'vi']) {
       const dict = loadLocale(locale)
       assert.equal(dict['Fully repaid'], expectedRepaid[locale], `${locale} Fully repaid`)
-      assert.equal(
-        dict['Confirm credit history'],
-        expectedHistory[locale],
-        `${locale} Confirm credit history`
-      )
       assert.ok(dict['Fully disposed'], `${locale} legacy Fully disposed key preserved`)
     }
 
@@ -407,7 +393,6 @@ describe('F-10 pending tolerance and repayment labels (BUG-016 + BUG-017)', () =
       'utf8'
     )
     assert.ok(staticKeys.includes("'Fully repaid'"))
-    assert.ok(staticKeys.includes("'Confirm credit history'"))
     assert.ok(staticKeys.includes("'Fully disposed'"))
 
     const componentSource = readFileSync(

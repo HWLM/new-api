@@ -338,29 +338,6 @@ describe('t009a repayment dialog contract (先行落盘)', () => {
     assert.equal(exceed, 'Disposal amount exceeds pending amount')
   })
 
-  test('CREDIT_CONFIRMATION_FROZEN 双文案：争议 message 走 i18n 键', () => {
-    const disputed = getCreditMutationErrorMessage(
-      {
-        response: {
-          data: { code: 'CREDIT_CONFIRMATION_FROZEN', message: '该客户历史待核对' },
-        },
-      },
-      'fb',
-      t
-    )
-    assert.equal(disputed, 'This customer requires historical credit verification')
-    const frozen = getCreditMutationErrorMessage(
-      {
-        response: {
-          data: { code: 'CREDIT_CONFIRMATION_FROZEN', message: '' },
-        },
-      },
-      'fb',
-      t
-    )
-    assert.equal(frozen, 'Credit writes are paused until historical confirmation is complete')
-  })
-
   test('无 code 兜底：不露 axios 英文，落回 fallback 键', () => {
     const result = getCreditMutationErrorMessage(
       { response: { data: {} }, isAxiosError: true, message: 'Request failed with status code 409' },
@@ -387,6 +364,5 @@ describe('t009a repayment dialog contract (先行落盘)', () => {
   //     409 CREDIT_BIZNO_CONFLICT → toast「单号已存在且金额不一致」（i18n 键，7 locale 齐全）；
   //     403 CREDIT_NO_ACTIVE_ROUND → toast「当前无未结清授信」；
   //     400 CREDIT_DISPOSAL_EXCEED → 处置弹窗场景「处置金额超过待处理余额」（本文件仅回款，该码归 t009a-disposal-dialog）；
-  //     403 CREDIT_CONFIRMATION_FROZEN → 展示服务端 message（兼容「该客户历史待核对」）；
   //   每码断言 toast 恰一次（无双 toast，D-06：请求走 skipErrorHandler 或统一 helper）。
 })

@@ -18,8 +18,6 @@ import type {
   CreditRecordsFilter,
   CreditRecordsResp,
   CreditMutationResult,
-  CreditConfirmationConfirmPayload,
-  CreditConfirmationResponse,
   CreditRepaymentPayload,
   CreditSummary,
   CreditSummaryFilter,
@@ -66,60 +64,6 @@ function appendPagination(
 ): void {
   if (filter.page) params.page = String(filter.page)
   if (filter.page_size) params.page_size = String(filter.page_size)
-}
-
-export async function fetchCreditConfirmation(): Promise<CreditConfirmationResponse> {
-  try {
-    const res = await api.get<ApiResp<CreditConfirmationResponse>>(
-      '/api/credit_stats/confirmation',
-      { skipBusinessError: true, skipErrorHandler: true }
-    )
-    throwCreditMutationError(res.data)
-    return res.data.data
-  } catch (error) {
-    throw normalizeCreditError(error)
-  }
-}
-
-export async function freezeCreditConfirmation(): Promise<void> {
-  try {
-    const res = await api.post<ApiResp<null>>(
-      '/api/credit_stats/confirmation/freeze',
-      undefined,
-      { skipBusinessError: true, skipErrorHandler: true }
-    )
-    throwCreditMutationError(res.data)
-  } catch (error) {
-    throw normalizeCreditError(error)
-  }
-}
-
-export async function confirmCreditConfirmation(
-  payload: CreditConfirmationConfirmPayload
-): Promise<void> {
-  try {
-    const res = await api.post<ApiResp<null>>(
-      '/api/credit_stats/confirmation/confirm',
-      payload,
-      { skipBusinessError: true, skipErrorHandler: true }
-    )
-    throwCreditMutationError(res.data)
-  } catch (error) {
-    throw normalizeCreditError(error)
-  }
-}
-
-export async function enableCreditConfirmation(): Promise<void> {
-  try {
-    const res = await api.post<ApiResp<null>>(
-      '/api/credit_stats/confirmation/enable',
-      undefined,
-      { skipBusinessError: true, skipErrorHandler: true }
-    )
-    throwCreditMutationError(res.data)
-  } catch (error) {
-    throw normalizeCreditError(error)
-  }
 }
 
 export async function fetchCreditSummary(
@@ -265,4 +209,29 @@ export async function createCreditBackfill(
   } catch (error) {
     throw normalizeCreditError(error)
   }
+}
+
+export type CreditV5MutationFreezeState = {
+  frozen: boolean
+}
+
+export async function fetchCreditV5MutationFreeze(): Promise<CreditV5MutationFreezeState> {
+  const res = await api.get<ApiResp<CreditV5MutationFreezeState>>(
+    '/api/credit_stats/mutation_freeze'
+  )
+  return res.data.data
+}
+
+export async function setCreditV5MutationFreeze(
+  frozen: boolean
+): Promise<CreditV5MutationFreezeState> {
+  const res = await api.put<ApiResp<CreditV5MutationFreezeState>>(
+    '/api/credit_stats/mutation_freeze',
+    { frozen },
+    { skipBusinessError: true, skipErrorHandler: true }
+  )
+  if (!res.data.success) {
+    throw new Error(res.data.message || 'Failed to update credit write freeze')
+  }
+  return res.data.data
 }

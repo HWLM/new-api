@@ -433,48 +433,24 @@ func writeCreditMutationError(c *gin.Context, err error) {
 	common.ApiError(c, err)
 }
 
-// creditConfirmationStateError 标记读取冻结/争议状态失败，禁止后续幂等回查吞掉该失败。
-type creditConfirmationStateError struct {
-	err error
+// rejectCreditV5MutationWhileFrozen 在授信 v5 迁移冻结窗口内拦下管理端授信写。
+// 只冻结管理端新增授信、冲回、回款、处置、补录；客户普通请求不受影响。
+func rejectCreditV5MutationWhileFrozen(c *gin.Context) bool {
+	if !model.CreditV5MutationsFrozen() {
+		return false
+	}
+	writeCreditMutationError(c, &creditWriteError{
+		http.StatusServiceUnavailable,
+		"CREDIT_V5_MUTATION_FROZEN",
+		"授信历史迁移进行中，当前暂停管理端授信写操作，请稍后再试",
+	})
+	return true
 }
 
-func (e *creditConfirmationStateError) Error() string { return e.err.Error() }
-func (e *creditConfirmationStateError) Unwrap() error { return e.err }
-
-// requireCreditWriteEnabled 必须在业务事务内、任何业务查询或写入前调用。
-// State 对开关行加锁；拒绝时回滚，缺省占位行也不会留下。
-func requireCreditWriteEnabled(tx *gorm.DB, userId int) error {
-	enabled, disputed, _, err := model.CreditConfirmationState(tx)
-	if err != nil {
-		return &creditConfirmationStateError{err: err}
-	}
-	if !enabled {
-		return &creditWriteError{http.StatusForbidden, "CREDIT_CONFIRMATION_FROZEN", "授信历史核对尚未完成，当前暂停授信写入"}
-	}
-	for _, id := range disputed {
-		if id == userId {
-			return &creditWriteError{http.StatusForbidden, "CREDIT_CONFIRMATION_FROZEN", "该客户历史待核对"}
-		}
-	}
-	return nil
-}
-
-func isCreditConfirmationError(err error) bool {
-	var stateErr *creditConfirmationStateError
-	if errors.As(err, &stateErr) {
-		return true
-	}
-	var businessErr *creditWriteError
-	return errors.As(err, &businessErr) && businessErr.code == "CREDIT_CONFIRMATION_FROZEN"
-}
-
-// creditBusinessRetryAfterGuard 在新事务中重新确认当前开关状态，再做唯一键竞态幂等回查。
-func creditBusinessRetryAfterGuard(userId, recordType int, businessNo string, amount float64, parentId int) (*model.CreditRecord, error) {
+// creditBusinessRetryAfterFailure 在失败事务之外按业务单号回查既有单据，兜底唯一键竞态。
+func creditBusinessRetryAfterFailure(userId, recordType int, businessNo string, amount float64, parentId int) (*model.CreditRecord, error) {
 	var existing *model.CreditRecord
 	err := model.RunCreditTransaction(userId, func(tx *gorm.DB) error {
-		if err := requireCreditWriteEnabled(tx, userId); err != nil {
-			return err
-		}
 		var err error
 		existing, err = creditBusinessRetry(tx, userId, recordType, businessNo, amount, parentId)
 		return err
@@ -501,6 +477,9 @@ func creditBusinessRetry(tx *gorm.DB, userId, recordType int, businessNo string,
 
 // CreateCreditRepayment 登记实收并仅核销当前未结清轮，不改变用户额度。
 func CreateCreditRepayment(c *gin.Context) {
+	if rejectCreditV5MutationWhileFrozen(c) {
+		return
+	}
 	var req creditRepaymentRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
@@ -516,9 +495,6 @@ func CreateCreditRepayment(c *gin.Context) {
 	created := false
 	err := model.RunCreditTransaction(req.UserId, func(tx *gorm.DB) error {
 		created = false
-		if err := requireCreditWriteEnabled(tx, req.UserId); err != nil {
-			return err
-		}
 		var err error
 		record, err = creditBusinessRetry(tx, req.UserId, model.CreditRecordTypeRepayment, req.BusinessNo, req.Amount, 0)
 		if err != nil || record != nil {
@@ -551,9 +527,9 @@ func CreateCreditRepayment(c *gin.Context) {
 		created = true
 		return nil
 	})
-	if err != nil && !isCreditConfirmationError(err) {
-		// 唯一键竞态后离开失败事务；新事务再次通过状态门禁后才能查既有单据。
-		existing, retryErr := creditBusinessRetryAfterGuard(req.UserId, model.CreditRecordTypeRepayment, req.BusinessNo, req.Amount, 0)
+	if err != nil {
+		// 唯一键竞态后离开失败事务，新事务按业务单号回查既有单据。
+		existing, retryErr := creditBusinessRetryAfterFailure(req.UserId, model.CreditRecordTypeRepayment, req.BusinessNo, req.Amount, 0)
 		if retryErr != nil {
 			err = retryErr
 		} else if existing != nil {
@@ -586,6 +562,9 @@ type creditDisposalNote struct {
 }
 
 func CreateCreditDisposal(c *gin.Context) {
+	if rejectCreditV5MutationWhileFrozen(c) {
+		return
+	}
 	var req creditDisposalRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
@@ -608,9 +587,6 @@ func CreateCreditDisposal(c *gin.Context) {
 	created := false
 	err = model.RunCreditTransaction(req.UserId, func(tx *gorm.DB) error {
 		parentId, created, record = 0, false, nil
-		if err := requireCreditWriteEnabled(tx, req.UserId); err != nil {
-			return err
-		}
 		var source model.CreditRecord
 		if err := tx.Where("user_id = ? AND business_no = ? AND type = ?", req.UserId, req.BusinessNo, model.CreditRecordTypeRepayment).First(&source).Error; err != nil {
 			return err
@@ -643,8 +619,8 @@ func CreateCreditDisposal(c *gin.Context) {
 		created = true
 		return nil
 	})
-	if err != nil && parentId != 0 && !isCreditConfirmationError(err) {
-		existing, retryErr := creditBusinessRetryAfterGuard(req.UserId, model.CreditRecordTypeDisposal, req.DisposalNo, req.Amount, parentId)
+	if err != nil && parentId != 0 {
+		existing, retryErr := creditBusinessRetryAfterFailure(req.UserId, model.CreditRecordTypeDisposal, req.DisposalNo, req.Amount, parentId)
 		if retryErr != nil {
 			err = retryErr
 		} else if existing != nil {
@@ -678,6 +654,9 @@ type creditBackfillRequest struct {
 // 补录当天，月度明细的逐月滚动（月初/月末未回款）就会全错。
 // POST /api/credit_stats/backfill
 func CreateCreditBackfill(c *gin.Context) {
+	if rejectCreditV5MutationWhileFrozen(c) {
+		return
+	}
 	var req creditBackfillRequest
 	if err := common.DecodeJson(c.Request.Body, &req); err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
@@ -703,9 +682,6 @@ func CreateCreditBackfill(c *gin.Context) {
 
 	var record model.CreditRecord
 	if err := model.RunCreditTransaction(req.UserId, func(tx *gorm.DB) error {
-		if err := requireCreditWriteEnabled(tx, req.UserId); err != nil {
-			return err
-		}
 		record = model.CreditRecord{
 			UserId:     req.UserId,
 			Type:       req.Type,
@@ -972,7 +948,8 @@ func sumCreditReceivable(creditUserIds []int) (receivable, outstanding float64, 
 // （与「新用户统计」总消耗额同口径，不乘支付价格）。startDate 为空表示不设起点（全时间）。
 //
 // 历史段走 vip_daily_consumptions（WHERE user_id IN (授信用户)，走 user_id 索引，
-// 扫到的行数 = 授信用户数 × 天数，与表总量无关），取 credited_quota（ClickHouse 取 quota）；今天查快照侧表。
+// 扫到的行数 = 授信用户数 × 天数，与表总量无关）：生效日 D 之前取旧 quota，
+// D 日起取 credited_quota（ClickHouse 仍取 quota）；生效前今天查 logs，生效后查快照侧表。
 func sumCreditConsumptionByUsers(startDate, endDate string, userIds []int) (map[int]float64, error) {
 	quotaMap := make(map[int]int64)
 	result := make(map[int]float64)
@@ -1002,6 +979,13 @@ func sumCreditConsumptionByUsers(startDate, endDate string, userIds []int) (map[
 		selectExpr := "user_id, COALESCE(SUM(credited_quota), 0) AS total"
 		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 			selectExpr = "user_id, COALESCE(SUM(quota), 0) AS total"
+		} else if cutoverDate := model.CreditV5CutoverDate(); cutoverDate != "" {
+			// 授信 v5 生效日 D：D 前整日仍走旧 quota 口径（方案 A 的历史口径），
+			// D 日起才用请求开始时快照汇总的 credited_quota。
+			selectExpr = fmt.Sprintf(
+				"user_id, COALESCE(SUM(CASE WHEN stat_date < '%s' THEN quota ELSE credited_quota END), 0) AS total",
+				cutoverDate,
+			)
 		}
 		if err := tx.Select(selectExpr).
 			Group("user_id").
@@ -1030,8 +1014,8 @@ func sumCreditConsumptionByUsers(startDate, endDate string, userIds []int) (map[
 	return result, nil
 }
 
-// sumTodayConsumptionByUsers 从 LOG_DB 快照侧表按用户聚合净额（退款已为负），
-// 与日汇总 credited_quota 同源；ClickHouse 不创建授信侧表，回退到原 logs 口径。
+// sumTodayConsumptionByUsers 在授信 v5 生效后从 LOG_DB 快照侧表按用户聚合净额（退款已为负），
+// 与日汇总 credited_quota 同源；生效前走旧 logs 口径；ClickHouse 始终回退原 logs 口径。
 func sumTodayConsumptionByUsers(startTs, endTs int64, userIds []int) (map[int]int64, error) {
 	type row struct {
 		UserId int
@@ -1040,6 +1024,10 @@ func sumTodayConsumptionByUsers(startTs, endTs int64, userIds []int) (map[int]in
 	var rows []row
 	if len(userIds) == 0 {
 		return map[int]int64{}, nil
+	}
+	if !model.CreditV5ActiveNow() {
+		// 生效时间之前仍是旧口径：从消费/退款日志按原口径聚合，不读快照侧表。
+		return model.SumNetQuotaByUsersFromLogs(startTs, endTs, userIds)
 	}
 	query := model.LOG_DB.Model(&model.CreditLogSnapshot{})
 	selectExpr := "user_id, COALESCE(SUM(quota), 0) AS total"
@@ -1243,16 +1231,17 @@ func sumRechargeOrGiftByUserInRange(startDate, endDate, dimension string) (map[i
 
 // creditSummaryRow 汇总表一行：按用户汇总全时间范围的授信与回款
 type creditSummaryRow struct {
-	UserId             int     `json:"user_id"`
-	Username           string  `json:"username"`
-	DisplayName        string  `json:"display_name"`
-	BusinessChannel    string  `json:"business_channel"`     // 归属渠道（inviter.business_channel）
-	InviterDisplayName string  `json:"inviter_display_name"` // 归属销售（inviter.display_name）
-	TotalCredit        float64 `json:"total_credit"`         // 总授信金额（¥）
-	TotalRepayment     float64 `json:"total_repayment"`      // 总回款金额（¥）
-	Outstanding        float64 `json:"outstanding"`          // 未回款授信金额（¥）
-	TotalConsumption   float64 `json:"total_consumption"`    // 总授信消耗金额（全时间，quota/QuotaPerUnit）
-	Receivable         float64 `json:"receivable"`           // 剩余应收金额 = 总授信消耗 - 总回款，不为负
+	UserId                int     `json:"user_id"`
+	Username              string  `json:"username"`
+	DisplayName           string  `json:"display_name"`
+	BusinessChannel       string  `json:"business_channel"`       // 归属渠道（inviter.business_channel）
+	InviterDisplayName    string  `json:"inviter_display_name"`   // 归属销售（inviter.display_name）
+	TotalCredit           float64 `json:"total_credit"`           // 总授信金额（¥）
+	TotalRepayment        float64 `json:"total_repayment"`        // 总回款金额（¥）
+	Outstanding           float64 `json:"outstanding"`            // 未回款授信金额（¥）
+	CumulativeConsumption float64 `json:"cumulative_consumption"` // 累计总消耗（全时间）= users.used_quota / QuotaPerUnit，不按授信轮归属
+	TotalConsumption      float64 `json:"total_consumption"`      // 总授信消耗金额（全时间，quota/QuotaPerUnit）
+	Receivable            float64 `json:"receivable"`             // 剩余应收金额 = 总授信消耗 - 总回款，不为负
 }
 
 // creditCurrentSummaryRow 是 current 视图的响应投影；消耗与应收不可按轮归属，故不声明字段。
@@ -1331,7 +1320,7 @@ func GetCreditDetailsSummary(c *gin.Context) {
 
 	var users []userRow
 	if err := userTx.Where("id IN ?", recordUserIds).
-		Select("id, username, display_name, inviter_id").
+		Select("id, username, display_name, inviter_id, used_quota").
 		Order("id DESC").
 		Find(&users).Error; err != nil {
 		common.ApiError(c, err)
@@ -1387,16 +1376,17 @@ func GetCreditDetailsSummary(c *gin.Context) {
 		summaryConsumption += consumption
 		summaryReceivable += receivable
 		allRows = append(allRows, creditSummaryRow{
-			UserId:             u.Id,
-			Username:           u.Username,
-			DisplayName:        u.DisplayName,
-			BusinessChannel:    inviterChannelMap[u.InviterId],
-			InviterDisplayName: inviterDisplayMap[u.InviterId],
-			TotalCredit:        amt.TotalCredit,
-			TotalRepayment:     amt.TotalRepayment,
-			Outstanding:        outstanding,
-			TotalConsumption:   consumption,
-			Receivable:         receivable,
+			UserId:                u.Id,
+			Username:              u.Username,
+			DisplayName:           u.DisplayName,
+			BusinessChannel:       inviterChannelMap[u.InviterId],
+			InviterDisplayName:    inviterDisplayMap[u.InviterId],
+			TotalCredit:           amt.TotalCredit,
+			TotalRepayment:        amt.TotalRepayment,
+			Outstanding:           outstanding,
+			CumulativeConsumption: quotaToUSD(u.UsedQuota),
+			TotalConsumption:      consumption,
+			Receivable:            receivable,
 		})
 	}
 
@@ -1740,6 +1730,12 @@ func sumCreditConsumptionByUserMonth(startMonth, endMonth string, userIds []int)
 		selectExpr := "SUBSTR(stat_date, 1, 7) AS month, user_id, COALESCE(SUM(credited_quota), 0) AS total"
 		if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 			selectExpr = "SUBSTR(stat_date, 1, 7) AS month, user_id, COALESCE(SUM(quota), 0) AS total"
+		} else if cutoverDate := model.CreditV5CutoverDate(); cutoverDate != "" {
+			// 授信 v5 生效日 D：D 前整日仍走旧 quota 口径，D 日起才用 credited_quota。
+			selectExpr = fmt.Sprintf(
+				"SUBSTR(stat_date, 1, 7) AS month, user_id, COALESCE(SUM(CASE WHEN stat_date < '%s' THEN quota ELSE credited_quota END), 0) AS total",
+				cutoverDate,
+			)
 		}
 		if err := model.DB.Model(&model.VipDailyConsumption{}).
 			Where("user_id IN ?", userIds).
@@ -1848,4 +1844,5 @@ type userRow struct {
 	Username    string
 	DisplayName string
 	InviterId   int
+	UsedQuota   int64
 }

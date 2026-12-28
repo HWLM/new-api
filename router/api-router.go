@@ -458,10 +458,6 @@ func SetApiRouter(router *gin.Engine) {
 		creditStatsRoute := apiRouter.Group("/credit_stats")
 		creditStatsRoute.Use(middleware.AdminAuth())
 		{
-			creditStatsRoute.GET("/confirmation", controller.GetCreditConfirmation)
-			creditStatsRoute.POST("/confirmation/freeze", middleware.RequirePermission(authz.CreditStatsConfirmationEdit), controller.FreezeCreditConfirmation)
-			creditStatsRoute.POST("/confirmation/confirm", middleware.RequirePermission(authz.CreditStatsConfirmationEdit), controller.ConfirmCreditConfirmation)
-			creditStatsRoute.POST("/confirmation/enable", middleware.RequirePermission(authz.CreditStatsConfirmationEdit), controller.EnableCreditConfirmation)
 			creditStatsRoute.GET("/summary", controller.GetCreditStatsSummary)
 			creditStatsRoute.GET("/trend", controller.GetCreditStatsTrend)
 			creditStatsRoute.GET("/details_summary", controller.GetCreditDetailsSummary)
@@ -471,6 +467,8 @@ func SetApiRouter(router *gin.Engine) {
 			creditStatsRoute.POST("/repayment", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditRepayment)
 			creditStatsRoute.POST("/disposal", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditDisposal)
 			creditStatsRoute.POST("/backfill", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditBackfill)
+			creditStatsRoute.GET("/mutation_freeze", controller.GetCreditV5MutationFreeze)
+			creditStatsRoute.PUT("/mutation_freeze", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.SetCreditV5MutationFreeze)
 		}
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
 		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)

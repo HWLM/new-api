@@ -488,6 +488,57 @@ func TestCreditDetailsSummaryConsumptionAndSort(t *testing.T) {
 	assert.Equal(t, []int{3, 2, 1}, []int{body.Rows[0].UserId, body.Rows[1].UserId, body.Rows[2].UserId})
 }
 
+// 累计总消耗取 users.used_quota（账户生命周期累计已用额度）/ QuotaPerUnit，
+// 不读 vip_daily_consumptions.credited_quota 的历史口径，也不影响总授信消耗与合计。
+func TestCreditDetailsSummaryCumulativeConsumptionUsesUsedQuota(t *testing.T) {
+	db := setupCreditStatsTestDB(t)
+	now := time.Now().Unix()
+	yesterday := time.Now().AddDate(0, 0, -1).Format("2006-01-02")
+
+	originalQuotaPerUnit := common.QuotaPerUnit
+	t.Cleanup(func() { common.QuotaPerUnit = originalQuotaPerUnit })
+	common.QuotaPerUnit = 500_000.0
+
+	for _, u := range []model.User{
+		{Id: 1, Username: "u1", AffCode: "a1", UsedQuota: 1_500_000},
+		{Id: 2, Username: "u2", AffCode: "a2", UsedQuota: 300_000},
+	} {
+		require.NoError(t, db.Create(&u).Error)
+	}
+	seedCreditRecord(t, db, 1, model.CreditRecordTypeCredit, 10, now)
+	seedCreditRecord(t, db, 2, model.CreditRecordTypeCredit, 20, now)
+	// 干扰项：历史授信消耗与今天快照都不应进入累计总消耗列。
+	require.NoError(t, db.Create(&model.VipDailyConsumption{
+		UserId: 1, StatDate: yesterday, Quota: 4_000_000, CreditedQuota: 500_000,
+	}).Error)
+	seedConsumeLog(t, db, 1, 500_000, now)
+	seedCreditSnapshot(t, db, 301, 1, 500_000, now)
+
+	body := callCreditDetailsSummary(t, "page=1&page_size=10")
+	require.Len(t, body.Rows, 2)
+	byID := map[int]creditSummaryRow{}
+	for _, row := range body.Rows {
+		byID[row.UserId] = row
+	}
+	assert.InDelta(t, 3, byID[1].CumulativeConsumption, 1e-9, "u1 used_quota 1,500,000 / 500,000")
+	assert.InDelta(t, 0.6, byID[2].CumulativeConsumption, 1e-9, "u2 used_quota 300,000 / 500,000")
+	assert.InDelta(t, 2, byID[1].TotalConsumption, 1e-9, "总授信消耗口径不变：历史 1 + 今日快照 1")
+	assert.InDelta(t, 2, body.SummaryConsumption, 1e-9, "黄条合计不含累计总消耗")
+
+	// 当前授信视图不返回累计总消耗字段（该 Tab 不显示此列）。
+	require.NoError(t, db.Model(&model.CreditRecord{}).Where("user_id = ?", 1).Update("cycle_no", 1).Error)
+	raw := cr002SummaryRaw(t, "view=current&page=1&page_size=20")
+	rowsAny, ok := raw["rows"].([]any)
+	require.True(t, ok)
+	require.Len(t, rowsAny, 1)
+	row, ok := rowsAny[0].(map[string]any)
+	require.True(t, ok)
+	_, hasCumulative := row["cumulative_consumption"]
+	assert.False(t, hasCumulative, "current 视图应省略 cumulative_consumption")
+	_, hasTotalConsumption := row["total_consumption"]
+	assert.False(t, hasTotalConsumption, "current 视图应继续省略 total_consumption")
+}
+
 // 明细表：本月授信消耗按月拆分（历史月走汇总表，本月含今天 logs）；
 // 只有消耗、无授信回款且不欠款的月份也要出现。
 func TestCreditDetailsMonthlyConsumption(t *testing.T) {
@@ -603,9 +654,6 @@ func setupR001CreditStatsDB(t *testing.T) *gorm.DB {
 		&model.User{}, &model.Log{}, &model.VipDailyConsumption{}, &model.CreditRecord{},
 		&model.CasbinRule{}, &model.AuthzRole{}, &model.CreditLogSnapshot{}, &model.Option{},
 	))
-	// T-016：回款/处置写入口要求启用态；本 setup 仅供 credit_stats_r001_test.go 的 T-003 用例使用。
-	require.NoError(t, db.Create(&model.Option{Key: "credit_v4_enabled", Value: "true"}).Error)
-
 	t.Cleanup(func() { _ = sqlDB.Close() })
 	return db
 }
@@ -1733,8 +1781,6 @@ func t003bSetup(t *testing.T) (*gorm.DB, *gorm.DB) {
 	common.MemoryCacheEnabled = false
 	common.BatchUpdateEnabled = false
 	require.NoError(t, mainDB.AutoMigrate(&model.User{}, &model.CreditRecord{}, &model.Option{}))
-	// T-016：授信写入口在事务内要求 credit_v4_enabled=true；本 setup 供 T-003B/T-004B 既有用例共用。
-	require.NoError(t, mainDB.Create(&model.Option{Key: "credit_v4_enabled", Value: "true"}).Error)
 	require.NoError(t, logDB.AutoMigrate(&model.Log{}))
 	t.Cleanup(func() {
 		if sdb, err := mainDB.DB(); err == nil {

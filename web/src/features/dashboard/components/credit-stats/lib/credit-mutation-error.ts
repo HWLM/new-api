@@ -55,30 +55,6 @@ export function getCreditMutationErrorMessage(
       return t('No active credit round')
     case 'CREDIT_DISPOSAL_EXCEED':
       return t('Disposal amount exceeds pending amount')
-    case 'CREDIT_CONFIRMATION_FROZEN':
-      if (normalized.message === '该客户历史待核对') return t('This customer requires historical credit verification')
-      if (!normalized.message || normalized.message === '授信历史核对尚未完成，当前暂停授信写入') {
-        return t('Credit writes are paused until historical confirmation is complete')
-      }
-      return normalized.message
-    case 'CREDIT_CONFIRMATION_ENABLED':
-      return t('Credit confirmation is already enabled')
-    case 'CREDIT_CONFIRMATION_VERSION_CONFLICT':
-      return t('Credit confirmation has changed. Refresh and try again')
-    case 'CREDIT_CONFIRMATION_NOT_FROZEN':
-      return t('Freeze credit writes before confirming selected customers')
-    case 'CREDIT_CONFIRMATION_DISPUTED':
-      return t(
-        'Selected customers include disputed records and cannot be confirmed'
-      )
-    case 'CREDIT_CONFIRMATION_UNCONFIRMED':
-      return t(
-        'Confirm all non-disputed customers before enabling credit rounds'
-      )
-    case 'CREDIT_CONFIRMATION_INVALID_USER':
-      return t('Selected customers cannot be confirmed')
-    case 'CREDIT_CH_UNSUPPORTED':
-      return t('Credit confirmation is unavailable with ClickHouse')
     case 'CREDIT_ROUND_SETTLED':
       return t('This credit round is already settled')
     case 'CREDIT_REVERSAL_EXCEED':

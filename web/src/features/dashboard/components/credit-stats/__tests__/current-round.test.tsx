@@ -19,7 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 // R-012 合并文件：credit-stats/__tests__/current-round.test.tsx（原 2 个文件合并；断言原样搬移，未删用例）
 // 来源与用例清单：
 //   t-cr002-current-round.test.tsx（8）→ CR-002 当前授信仅当前轮（前端行为契约：隐藏消耗/应收两列与合计、
-//       保留人数/合计范围/跨页合计、月度视图回归、说明文案 7 语与接线、colSpan 8/10）
+//       保留人数/合计范围/跨页合计、月度视图回归、说明文案 7 语与接线、colSpan 8/11）
 //   t-r02-current-view.test.ts（9）→ R-002 当前授信视图静态/纯逻辑契约（F-01..F-22：Tab/queryKey/页码/门控/失效/文案）
 // 合并说明：仅合并 import 与公共夹具/helper（LOCALES/loadLocale 同名同实现保留一处）；断言与条件未改。
 
@@ -40,7 +40,7 @@ const LOCALES = ['en', 'zh', 'zh-TW', 'fr', 'ja', 'ru', 'vi'] as const
 
 // ===== 来源：t-cr002-current-round.test.tsx =====
 // CR-002 前端行为红测契约（测试B owner，2026-12-19）。
-// 用户已选 A：仅「当前授信」Tab 统计当前有效轮金额，并隐藏「总授信消耗金额」「剩余应收金额」
+// 用户已选 A：仅「当前授信」Tab 统计当前有效轮金额，并隐藏「累计总消耗」「总授信消耗金额」「剩余应收金额」
 // 两列及对应合计（不显示保留期部分金额、不填 0 伪装）；汇总/详情（summary/monthly）保持原样。
 // 说明文案（PM 定稿）：仅显示当前存在未结清授信轮的客户；金额仅统计各客户当前授信轮，不含历史轮及历史补录记录。
 
@@ -53,12 +53,13 @@ const ZH_DESC =
   '仅显示当前存在未结清授信轮的客户；金额仅统计各客户当前授信轮，不含历史轮及历史补录记录。'
 
 const HIDDEN_LABELS = [
+  'Cumulative Total Consumption', // 累计总消耗（全时间）
   'Total Credit Consumption Amount', // 总授信消耗金额（表头 + 合计条）
   'Receivable Amount', // 剩余应收金额（表头 + 合计条）
 ] as const
 
 // 隐藏列/合计所对应的数值：current 视图不得以任何形式展示（含 0 伪装/保留期部分金额）。
-const HIDDEN_VALUES = ['123.45', '67.89', '333.33', '222.22'] as const
+const HIDDEN_VALUES = ['888.88', '123.45', '67.89', '333.33', '222.22'] as const
 
 const browser = new Window()
 const globals = ['window', 'document', 'navigator', 'HTMLElement', 'Element', 'Node', 'IS_REACT_ACT_ENVIRONMENT'] as const
@@ -132,6 +133,7 @@ const summaryRows: CreditSummaryListResp['rows'] = [
     total_credit: 100,
     total_repayment: 40,
     outstanding: 60,
+    cumulative_consumption: 888.88,
     total_consumption: 333.33,
     receivable: 222.22,
   },
@@ -210,7 +212,7 @@ const monthlyData: CreditMonthlyListResp = {
 }
 
 describe('CR-002 当前授信仅当前轮（前端红测契约 · 测试B）', () => {
-  test('CR-002-01 current 视图隐藏「总授信消耗金额」「剩余应收金额」两列及对应合计，不显示部分金额或 0 伪装', async () => {
+  test('CR-002-01 current 视图隐藏「累计总消耗」「总授信消耗金额」「剩余应收金额」三列及对应合计，不显示部分金额或 0 伪装', async () => {
     const el = await mount(summaryTable(true))
     const text = el.textContent ?? ''
 
@@ -245,14 +247,14 @@ describe('CR-002 当前授信仅当前轮（前端红测契约 · 测试B）', (
       )
     }
 
-    // 列数：原 10 列（含消耗、应收、操作）→ current 8 列
+    // 列数：summary 11 列（含累计总消耗）→ current 8 列
     const headers = el.querySelectorAll('th')
     assert.equal(headers.length, 8, `current 表头应为 8 列（实际 ${headers.length}）`)
     const cells = el.querySelectorAll('tbody tr td')
     assert.equal(cells.length, 8, `current 行应为 8 个单元格（实际 ${cells.length}）`)
   })
 
-  test('CR-002-02 summary 视图（currentView=false）保留全部 10 列与 5 项合计（回归）', async () => {
+  test('CR-002-02 summary 视图（currentView=false）保留全部 11 列与 5 项合计（回归）', async () => {
     const el = await mount(summaryTable(false))
     const text = el.textContent ?? ''
 
@@ -261,16 +263,17 @@ describe('CR-002 当前授信仅当前轮（前端红测契约 · 测试B）', (
       'Total Repayment Amount',
       'Outstanding Amount',
       'Outstanding Credit Amount',
+      'Cumulative Total Consumption',
       'Total Credit Consumption Amount',
       'Receivable Amount',
     ]) {
       assert.ok(text.includes(label), `summary 视图应保留「${label}」`)
     }
-    for (const value of ['300.00', '130.00', '170.00', '123.45', '67.89', '333.33', '222.22']) {
+    for (const value of ['300.00', '130.00', '170.00', '888.88', '123.45', '67.89', '333.33', '222.22']) {
       assert.ok(text.includes(value), `summary 视图应保留金额 ${value}`)
     }
-    assert.equal(el.querySelectorAll('th').length, 10, 'summary 表头应保持 10 列')
-    assert.equal(el.querySelectorAll('tbody tr td').length, 10, 'summary 行应保持 10 个单元格')
+    assert.equal(el.querySelectorAll('th').length, 11, 'summary 表头应保持 11 列')
+    assert.equal(el.querySelectorAll('tbody tr td').length, 11, 'summary 行应保持 11 个单元格')
     // 原视图不出现当前视图专属说明
     assert.equal(text.includes('Current credit customers'), false, 'summary 不显示当前视图人数')
     assert.equal(text.includes('Totals cover all filtered results'), false, 'summary 不显示当前视图合计范围标注')
@@ -364,7 +367,7 @@ describe('CR-002 当前授信仅当前轮（前端红测契约 · 测试B）', (
     assert.ok(tableSrc.includes("t('Totals cover all filtered results')"), '合计范围标注必须保留')
   })
 
-  test('CR-002-08 current 视图空态/加载态占位行 colSpan=8；summary 保持 colSpan=10（红）', async () => {
+  test('CR-002-08 current 视图空态/加载态占位行 colSpan=8；summary 保持 colSpan=11（红）', async () => {
     const currentEmpty = await mount(summaryTable(true, emptySummaryData, false))
     const currentEmptyTd = currentEmpty.querySelector('tbody td')
     assert.ok(currentEmptyTd, '空态应有占位行')
@@ -390,8 +393,8 @@ describe('CR-002 当前授信仅当前轮（前端红测契约 · 测试B）', (
     assert.ok(summaryEmptyTd, 'summary 空态应有占位行')
     assert.equal(
       summaryEmptyTd.getAttribute('colspan'),
-      '10',
-      'summary 空态占位行 colSpan 应保持 10'
+      '11',
+      'summary 空态占位行 colSpan 应保持 11'
     )
   })
 })

@@ -35,7 +35,6 @@ import { readFileSync } from 'node:fs'
 import { describe, test } from 'node:test'
 
 import {
-  CreditMutationError,
   getCreditMutationErrorMessage,
   normalizeCreditError,
 } from '../lib/credit-mutation-error'
@@ -261,8 +260,7 @@ describe('t009a credit-stats types/api contract (先行落盘)', () => {
 
   // TODO(待 T-009 弹窗组件交付后转运行断言) —— CP09-02/03 组件行为：
   //   repayment-dialog：回款单号由系统生成、表单不再校验（strip 语义）、提交体携带 business_no、
-  //   按 code 映射 409 CREDIT_BIZNO_CONFLICT / 403 CREDIT_NO_ACTIVE_ROUND /
-  //   403 CREDIT_CONFIRMATION_FROZEN（服务端 message），无双 toast。
+  //   按 code 映射 409 CREDIT_BIZNO_CONFLICT / 403 CREDIT_NO_ACTIVE_ROUND，无双 toast。
   // TODO(待处置弹窗交付后) —— CP09-05：disposal-dialog 双单号 label（源回款单号 vs 处置凭据号）、
   //   金额>0≤1e9、400 CREDIT_DISPOSAL_EXCEED 映射。
   // TODO(待 records 弹窗交付后) —— CP09-06/07：四筛选、settle/disposal 行、pending 列、
@@ -366,47 +364,6 @@ describe('T-009 credit mutation error normalization', () => {
       getCreditMutationErrorMessage(error, 'Unknown failure', t),
       'Repayment business number already exists with a different amount'
     )
-  })
-
-  test('keeps the disputed-customer frozen message in a localized form', () => {
-    const error = normalizeCreditError({
-      response: {
-        status: 403,
-        data: {
-          code: 'CREDIT_CONFIRMATION_FROZEN',
-          message: '该客户历史待核对',
-        },
-      },
-    })
-    assert.equal(
-      getCreditMutationErrorMessage(error, 'Unknown failure', t),
-      'This customer requires historical credit verification'
-    )
-  })
-
-  test('maps the remaining confirmation codes to localized messages', () => {
-    const expected = [
-      ['CREDIT_NO_ACTIVE_ROUND', 'No active credit round'],
-      ['CREDIT_DISPOSAL_EXCEED', 'Disposal amount exceeds pending amount'],
-      ['CREDIT_CONFIRMATION_ENABLED', 'Credit confirmation is already enabled'],
-      [
-        'CREDIT_CONFIRMATION_VERSION_CONFLICT',
-        'Credit confirmation has changed. Refresh and try again',
-      ],
-      ['CREDIT_CONFIRMATION_INVALID_USER', 'Selected customers cannot be confirmed'],
-      ['CREDIT_CH_UNSUPPORTED', 'Credit confirmation is unavailable with ClickHouse'],
-    ] as const
-
-    for (const [code, message] of expected) {
-      assert.equal(
-        getCreditMutationErrorMessage(
-          new CreditMutationError(code, 'backend detail'),
-          'Unknown failure',
-          t
-        ),
-        message
-      )
-    }
   })
 
   test('uses server text when no recognized business code is present', () => {

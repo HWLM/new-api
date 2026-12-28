@@ -59,6 +59,7 @@ export type CreditSummaryRow = {
   total_credit: number
   total_repayment: number
   outstanding: number
+  cumulative_consumption: number // 累计总消耗（全时间）= users.used_quota / QuotaPerUnit，不受授信轮限制
   total_consumption: number // 总授信消耗金额（全时间）
   receivable: number // 剩余应收金额 = 总授信消耗 - 总回款，不为负
 }
@@ -192,31 +193,4 @@ export type CreditBackfillPayload = {
   amount: number
   occurred_at: string // YYYY-MM-DD
   remark?: string
-}
-
-export type CreditConfirmationVersion = {
-  count: number
-  max_id: number
-}
-
-export type CreditConfirmationRow = {
-  user_id: number
-  total_credit: number
-  total_repayment: number
-  outstanding: number
-  excess: number
-  disputed: boolean
-  confirmed: boolean
-}
-
-export type CreditConfirmationResponse = {
-  version: CreditConfirmationVersion
-  rows: CreditConfirmationRow[]
-  frozen?: boolean
-  enabled?: boolean
-}
-
-export type CreditConfirmationConfirmPayload = {
-  version: CreditConfirmationVersion
-  user_ids: number[]
 }

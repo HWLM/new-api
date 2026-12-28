@@ -1330,9 +1330,6 @@ const creditAmountTolerance = 1e-9
 // 否则以金额（元，amount 的绝对值）为权威；返回本次实际额度变动（appliedDelta）与实际金额（appliedAmount，正数元）。
 func changeUserCreditQuota(userId, quotaDelta int, amount float64, targetQuota int, operatorId int, remark string) (beforeQuota, cycleNo, appliedDelta int, appliedAmount float64, err error) {
 	err = model.RunCreditTransaction(userId, func(tx *gorm.DB) error {
-		if err := requireCreditWriteEnabled(tx, userId); err != nil {
-			return err
-		}
 		round, err := model.GetCreditRoundInTx(tx, userId)
 		if err != nil {
 			return err
@@ -1457,6 +1454,15 @@ func ManageUser(c *gin.Context) {
 
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
+		return
+	}
+	if model.CreditV5MutationsFrozen() && req.Action == "add_quota" &&
+		(req.Mode == "add" || req.Mode == "subtract") && req.QuotaType == model.QuotaTypeCredit {
+		writeCreditMutationError(c, &creditWriteError{
+			http.StatusServiceUnavailable,
+			"CREDIT_V5_MUTATION_FROZEN",
+			"授信历史迁移进行中，当前暂停管理端授信写操作，请稍后再试",
+		})
 		return
 	}
 	// 授信参数及缺失类型必须在事务门禁前拒绝；不影响合法非授信调整。
