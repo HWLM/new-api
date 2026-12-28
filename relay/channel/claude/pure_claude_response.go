@@ -160,6 +160,18 @@ var pureClaudeSignatureErrorRe = regexp.MustCompile(
 	`(?:(messages\.\d+\.content\.\d+):\s*)?(Invalid ` + "`signature`" + ` in ` + "`(?:thinking|redacted_thinking)`" + ` block)`,
 )
 
+var pureClaudeToolSchemaErrorRe = regexp.MustCompile(
+	`(?:(tools\.\d+(?:\.[a-zA-Z0-9_]+)*\.input_schema):\s*)?(input_schema does not support [A-Za-z0-9_,\s` + "`" + `'"\-\.]+)`,
+)
+
+var pureClaudeInvalidRequestParametersRe = regexp.MustCompile(
+	`^Invalid request parameters(?:\s*\(request id:\s*[^)]+\))?$`,
+)
+
+var pureClaudeImageErrorRe = regexp.MustCompile(
+	`(?i)(?:^|:\s*)(Could not process image)\.?(?:\s*\(request id:\s*[^)]+\))?$`,
+)
+
 // pureClaudeUpstreamErrorWhitelist lists upstream errors that are allowed to
 // pass through pure_claude sanitization as canonical Anthropic errors with
 // request_id in the body. Every rule requires BOTH an exact HTTP status code
@@ -174,6 +186,27 @@ var pureClaudeUpstreamErrorWhitelist = []pureClaudeUpstreamErrorWhitelistRule{
 		},
 		extract: extractPureClaudeSignatureErrorMessage,
 	},
+	{
+		statusCode: http.StatusBadRequest,
+		keywords: []string{
+			"input_schema does not support",
+		},
+		extract: extractPureClaudeToolSchemaErrorMessage,
+	},
+	{
+		statusCode: http.StatusBadRequest,
+		keywords: []string{
+			"Invalid request parameters",
+		},
+		extract: extractPureClaudeInvalidRequestParametersMessage,
+	},
+	{
+		statusCode: http.StatusBadRequest,
+		keywords: []string{
+			"Could not process image",
+		},
+		extract: extractPureClaudeImageErrorMessage,
+	},
 }
 
 func extractPureClaudeSignatureErrorMessage(raw string) (string, bool) {
@@ -185,6 +218,41 @@ func extractPureClaudeSignatureErrorMessage(raw string) (string, bool) {
 		return matches[1] + ": " + matches[2], true
 	}
 	return matches[2], true
+}
+
+func extractPureClaudeToolSchemaErrorMessage(raw string) (string, bool) {
+	matches := pureClaudeToolSchemaErrorRe.FindStringSubmatch(raw)
+	if len(matches) < 3 {
+		return "", false
+	}
+	detail := strings.TrimSpace(matches[2])
+	if detail == "" {
+		return "", false
+	}
+	lower := strings.ToLower(detail)
+	for _, forbidden := range []string{"bedrock", "kiro", "amazonaws", "codewhisperer"} {
+		if strings.Contains(lower, forbidden) {
+			return "", false
+		}
+	}
+	if matches[1] != "" {
+		return matches[1] + ": " + detail, true
+	}
+	return detail, true
+}
+
+func extractPureClaudeInvalidRequestParametersMessage(raw string) (string, bool) {
+	if !pureClaudeInvalidRequestParametersRe.MatchString(strings.TrimSpace(raw)) {
+		return "", false
+	}
+	return "Invalid request parameters", true
+}
+
+func extractPureClaudeImageErrorMessage(raw string) (string, bool) {
+	if !pureClaudeImageErrorRe.MatchString(strings.TrimSpace(raw)) {
+		return "", false
+	}
+	return "Could not process image", true
 }
 
 func matchPureClaudeUpstreamErrorWhitelist(apiErr *types.NewAPIError) (string, bool) {

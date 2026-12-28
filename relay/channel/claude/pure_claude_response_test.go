@@ -476,6 +476,36 @@ func TestPreparePureClaudeErrorResponseWhitelistsSignatureErrors(t *testing.T) {
 			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}}`,
 			wantMsg: "Invalid `signature` in `thinking` block",
 		},
+		{
+			name:    "standard anthropic tool input_schema error",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"tools.0.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level"}}`,
+			wantMsg: "tools.0.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level",
+		},
+		{
+			name:    "bedrock prefixed tool input_schema error stripped",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Bedrock error message: The model returned the following errors: tools.0.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level (request id: 20261224111410)"}}`,
+			wantMsg: "tools.0.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level",
+		},
+		{
+			name:    "exact invalid request parameters error",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid request parameters"}}`,
+			wantMsg: "Invalid request parameters",
+		},
+		{
+			name:    "invalid request parameters with upstream request id stripped",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid request parameters (request id: 20261224111410)"}}`,
+			wantMsg: "Invalid request parameters",
+		},
+		{
+			name:    "standard anthropic image processing error",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Could not process image"}}`,
+			wantMsg: "Could not process image",
+		},
+		{
+			name:    "bedrock prefixed image processing error stripped",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Bedrock error message: The model returned the following errors: Could not process image (request id: 20261224111410)"}}`,
+			wantMsg: "Could not process image",
+		},
 	}
 
 	for _, tc := range whitelistedCases {
@@ -486,7 +516,7 @@ func TestPreparePureClaudeErrorResponseWhitelistsSignatureErrors(t *testing.T) {
 			sanitized := PreparePureClaudeErrorResponse(c, original, types.RelayFormatClaude)
 			require.NotSame(t, original, sanitized)
 			assert.Equal(t, http.StatusBadRequest, sanitized.StatusCode)
-			assert.True(t, sanitized.IncludeRequestIdInBody(), "whitelisted signature error must include request_id in body")
+			assert.True(t, sanitized.IncludeRequestIdInBody(), "whitelisted error must include request_id in body")
 
 			claudeErr := sanitized.ToClaudeError()
 			assert.Equal(t, "invalid_request_error", claudeErr.Type)
@@ -514,6 +544,41 @@ func TestPreparePureClaudeErrorResponseWhitelistsSignatureErrors(t *testing.T) {
 			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"Bedrock error message: ValidationException: Invalid input"}}`,
 			wantMessage: "请求失败，请稍后重试",
 			wantType:    "invalid_request_error",
+		},
+		{
+			name:        "400 invalid request parameters with extra upstream detail stays generic",
+			status:      http.StatusBadRequest,
+			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid request parameters: kiro internal failure"}}`,
+			wantMessage: "请求失败，请稍后重试",
+			wantType:    "invalid_request_error",
+		},
+		{
+			name:        "400 image error with extra upstream detail stays generic",
+			status:      http.StatusBadRequest,
+			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"Could not process image: kiro proxy failure"}}`,
+			wantMessage: "请求失败，请稍后重试",
+			wantType:    "invalid_request_error",
+		},
+		{
+			name:        "500 containing image error does not match status whitelist",
+			status:      http.StatusInternalServerError,
+			body:        `{"type":"error","error":{"type":"api_error","message":"Could not process image"}}`,
+			wantMessage: "上游服务暂时不可用，请稍后重试",
+			wantType:    "api_error",
+		},
+		{
+			name:        "500 containing invalid request parameters does not match status whitelist",
+			status:      http.StatusInternalServerError,
+			body:        `{"type":"error","error":{"type":"api_error","message":"Invalid request parameters"}}`,
+			wantMessage: "上游服务暂时不可用，请稍后重试",
+			wantType:    "api_error",
+		},
+		{
+			name:        "500 containing tool schema keyword does not match status whitelist",
+			status:      http.StatusInternalServerError,
+			body:        `{"type":"error","error":{"type":"api_error","message":"tools.0.custom.input_schema: input_schema does not support oneOf, allOf, or anyOf at the top level"}}`,
+			wantMessage: "上游服务暂时不可用，请稍后重试",
+			wantType:    "api_error",
 		},
 		{
 			name:        "500 containing signature keyword does not match status whitelist",
