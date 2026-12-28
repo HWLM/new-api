@@ -26,6 +26,7 @@ import (
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/gjson"
+	"github.com/tidwall/sjson"
 )
 
 type ModelRequest struct {
@@ -840,6 +841,20 @@ func getModelFromJSONBody(c *gin.Context) (*ModelRequest, error) {
 		return nil, err
 	}
 
+	if normalizedModel := common.NormalizeClaudeCodeLongContextModel(model); normalizedModel != model {
+		updatedBody, err := sjson.SetBytes(requestBody, "model", normalizedModel)
+		if err != nil {
+			return nil, fmt.Errorf("failed to normalize model field: %w", err)
+		}
+		if err := common.ReplaceBodyStorage(c, updatedBody); err != nil {
+			return nil, err
+		}
+		return &ModelRequest{
+			Model: normalizedModel,
+			Group: group,
+		}, nil
+	}
+
 	if _, seekErr := storage.Seek(0, io.SeekStart); seekErr != nil {
 		return nil, seekErr
 	}
@@ -1036,6 +1051,7 @@ func getModelRequest(c *gin.Context) (*ModelRequest, bool, error) {
 		common.SetContextKey(c, constant.ContextKeyTokenGroup, modelRequest.Group)
 	}
 
+	modelRequest.Model = common.NormalizeClaudeCodeLongContextModel(modelRequest.Model)
 	if strings.HasPrefix(c.Request.URL.Path, "/v1/responses/compact") && modelRequest.Model != "" {
 		modelRequest.Model = ratio_setting.WithCompactModelSuffix(modelRequest.Model)
 	}

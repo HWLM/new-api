@@ -274,7 +274,7 @@ func (e *NewAPIError) ToClaudeError() ClaudeError {
 		if openAIError, ok := e.RelayError.(OpenAIError); ok {
 			result = ClaudeError{
 				Message: e.Error(),
-				Type:    fmt.Sprintf("%v", openAIError.Code),
+				Type:    resolveClaudeErrorType(openAIError, e.StatusCode),
 			}
 		}
 	case ErrorTypeClaudeError:
@@ -294,6 +294,35 @@ func (e *NewAPIError) ToClaudeError() ClaudeError {
 		result.Message = string(e.errorType)
 	}
 	return result
+}
+
+func resolveClaudeErrorType(openAIError OpenAIError, statusCode int) string {
+	if openAIError.Code != nil {
+		if code := strings.TrimSpace(fmt.Sprintf("%v", openAIError.Code)); code != "" && code != "<nil>" {
+			return code
+		}
+	}
+	if errType := strings.TrimSpace(openAIError.Type); errType != "" && errType != "<nil>" {
+		return errType
+	}
+	switch statusCode {
+	case http.StatusBadRequest:
+		return "invalid_request_error"
+	case http.StatusUnauthorized:
+		return "authentication_error"
+	case http.StatusForbidden:
+		return "permission_error"
+	case http.StatusNotFound:
+		return "not_found_error"
+	case http.StatusRequestEntityTooLarge:
+		return "request_too_large"
+	case http.StatusTooManyRequests:
+		return "rate_limit_error"
+	case 529:
+		return "overloaded_error"
+	default:
+		return "api_error"
+	}
 }
 
 type NewAPIErrorOptions func(*NewAPIError)

@@ -144,6 +144,7 @@ func GetAndValidateResponsesRequest(c *gin.Context) (*dto.OpenAIResponsesRequest
 	if request.Model == "" {
 		return nil, errors.New("model is required")
 	}
+	request.Model = common.NormalizeClaudeCodeLongContextModel(request.Model)
 	if request.Input == nil {
 		return nil, errors.New("input is required")
 	}
@@ -181,6 +182,7 @@ func GetAndValidateResponsesCompactionRequest(c *gin.Context) (*dto.OpenAIRespon
 	if request.Model == "" {
 		return nil, errors.New("model is required")
 	}
+	request.Model = common.NormalizeClaudeCodeLongContextModel(request.Model)
 	return request, nil
 }
 
@@ -303,6 +305,7 @@ func GetAndValidateClaudeRequest(c *gin.Context) (textRequest *dto.ClaudeRequest
 	if textRequest.Model == "" {
 		return nil, errors.New("field model is required")
 	}
+	textRequest.Model = common.NormalizeClaudeCodeLongContextModel(textRequest.Model)
 	if exceedsMaxTokensLimit(textRequest.MaxTokens, textRequest.MaxTokensToSample) {
 		return nil, errors.New("max_tokens is invalid")
 	}
@@ -334,6 +337,7 @@ func GetAndValidateTextRequest(c *gin.Context, relayMode int) (*dto.GeneralOpenA
 	if textRequest.Model == "" {
 		return nil, errors.New("model is required")
 	}
+	textRequest.Model = common.NormalizeClaudeCodeLongContextModel(textRequest.Model)
 	if textRequest.WebSearchOptions != nil {
 		if textRequest.WebSearchOptions.SearchContextSize != "" {
 			validSizes := map[string]bool{
