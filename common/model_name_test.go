@@ -64,3 +64,19 @@ func TestReplaceBodyStorage(t *testing.T) {
 	require.NoError(t, UnmarshalBodyReusable(c, &decoded))
 	require.Equal(t, "claude-sonnet-5", decoded.Model)
 }
+
+func TestReplaceBodyStorageNilRequest(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+
+	updated := []byte(`{"model":"claude-sonnet-5"}`)
+	require.NoError(t, ReplaceBodyStorage(c, updated))
+	t.Cleanup(func() { CleanupBodyStorage(c) })
+
+	gotStorage, err := GetBodyStorage(c)
+	require.NoError(t, err)
+	gotBytes, err := gotStorage.Bytes()
+	require.NoError(t, err)
+	require.Equal(t, string(updated), string(gotBytes))
+}

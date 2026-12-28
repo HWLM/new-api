@@ -182,6 +182,7 @@ func GetAndValidateResponsesCompactionRequest(c *gin.Context) (*dto.OpenAIRespon
 	if request.Model == "" {
 		return nil, errors.New("model is required")
 	}
+	request.Model = common.NormalizeClaudeCodeLongContextModel(request.Model)
 	return request, nil
 }
 

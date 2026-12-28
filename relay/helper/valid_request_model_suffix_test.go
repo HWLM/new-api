@@ -62,4 +62,20 @@ func TestGetAndValidateRequestStripsClaudeCode1MSuffix(t *testing.T) {
 		require.NoError(t, err)
 		require.Equal(t, "claude-opus-5-5", req.Model)
 	})
+
+	t.Run("openai responses compaction request", func(t *testing.T) {
+		w := httptest.NewRecorder()
+		c, _ := gin.CreateTestContext(w)
+		c.Request = httptest.NewRequest(
+			http.MethodPost,
+			"/v1/responses/compact",
+			strings.NewReader(`{"model":"claude-sonnet-5[1m]","input":"hi"}`),
+		)
+		c.Request.Header.Set("Content-Type", "application/json")
+		t.Cleanup(func() { common.CleanupBodyStorage(c) })
+
+		req, err := GetAndValidateResponsesCompactionRequest(c)
+		require.NoError(t, err)
+		require.Equal(t, "claude-sonnet-5", req.Model)
+	})
 }

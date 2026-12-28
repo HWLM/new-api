@@ -112,8 +112,10 @@ func ReplaceBodyStorage(c *gin.Context, data []byte) error {
 	if _, exists := c.Get(KeyRequestBody); exists {
 		c.Set(KeyRequestBody, nil)
 	}
-	c.Request.Body = io.NopCloser(newStorage)
-	c.Request.ContentLength = int64(len(data))
+	if c.Request != nil {
+		c.Request.Body = io.NopCloser(newStorage)
+		c.Request.ContentLength = int64(len(data))
+	}
 	return nil
 }
 
