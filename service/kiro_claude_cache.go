@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"strconv"
 
@@ -17,8 +18,10 @@ import (
 
 const (
 	kiroClaudeCacheKeyPrefix       = "newapi:kiro_claude_cache:v1"
+	kiroClaudeCacheOpenAIKeyPrefix = "newapi:kiro_claude_cache_oai:v1"
 	kiroClaudeCacheMinPrefixTokens = 1024
 	kiroClaudeCacheMaxBreakpoints  = 4
+	kiroClaudeCacheLookbackBlocks  = 20
 	kiroClaudeCacheTTL5mSeconds    = 300
 	kiroClaudeCacheTTL1hSeconds    = 3600
 )
@@ -55,11 +58,47 @@ func kiroClaudeCacheModelName(info *relaycommon.RelayInfo, request *dto.ClaudeRe
 	return "claude"
 }
 
-// PrepareKiroClaudeCache plans the local prompt-cache usage for one request.
+type kiroClaudePrefixEntry struct {
+	key        string
+	cumulative int
+}
+
+type kiroClaudeBreakpointTarget struct {
+	index int
+	ttl   string
+}
+
+// PrepareKiroClaudeCache plans the local prompt-cache usage for one Claude
+// /v1/messages request. It supports both explicit block-level cache_control
+// breakpoints and top-level automatic request.CacheControl, and performs up to
+// 20-block backward prefix lookback matching Anthropic's official prompt cache
+// lookup semantics.
 // It only reads Redis: the resulting state is committed after a successful
 // upstream response (see CommitKiroClaudeCache), so failed attempts and
 // retries never create phantom cache entries.
 func PrepareKiroClaudeCache(ctx context.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) {
+	prepareKiroClaudeCacheWithMode(ctx, info, request, kiroClaudeCacheKeyPrefix, false)
+}
+
+// PrepareKiroClaudeCacheForOpenAI plans the local automatic prompt-cache usage
+// for an OpenAI /v1/chat/completions request converted to a Claude request on a
+// Kiro-compatible pure-Claude channel.
+// Following Claude / Sub2API automatic 5m prompt-caching semantics (Option B),
+// cached prefix hits are credited as cache_read_input_tokens while uncached or
+// newly appended segments up to the auto breakpoint are billed as 5m
+// cache_creation_input_tokens (1.25x). Prompts shorter than 1024 tokens remain
+// uncached 1.0x input tokens.
+func PrepareKiroClaudeCacheForOpenAI(ctx context.Context, info *relaycommon.RelayInfo, request *dto.ClaudeRequest) {
+	prepareKiroClaudeCacheWithMode(ctx, info, request, kiroClaudeCacheOpenAIKeyPrefix, true)
+}
+
+func prepareKiroClaudeCacheWithMode(
+	ctx context.Context,
+	info *relaycommon.RelayInfo,
+	request *dto.ClaudeRequest,
+	keyPrefix string,
+	openAIAutoMode bool,
+) {
 	if info == nil || info.ChannelMeta == nil || request == nil ||
 		!info.ChannelSetting.PureClaude || !info.ChannelSetting.PureClaudeKiroCompat {
 		return
@@ -82,13 +121,12 @@ func PrepareKiroClaudeCache(ctx context.Context, info *relaycommon.RelayInfo, re
 
 	channelID := info.GetChannelID()
 	userID := info.UserId
-	scope := fmt.Sprintf("%s:%d:%d:%s", kiroClaudeCacheKeyPrefix, channelID, userID, model)
+	scope := fmt.Sprintf("%s:%d:%d:%s", keyPrefix, channelID, userID, model)
 	hasher := sha256.New()
 	_, _ = hasher.Write([]byte(scope))
 
+	entries := make([]kiroClaudePrefixEntry, len(blocks))
 	cumulative := 0
-	accounted := 0
-	breakpointCount := 0
 	for i := range blocks {
 		block := &blocks[i]
 		_, _ = hasher.Write([]byte(block.role))
@@ -98,39 +136,190 @@ func PrepareKiroClaudeCache(ctx context.Context, info *relaycommon.RelayInfo, re
 		_, _ = hasher.Write(block.payload)
 		_, _ = hasher.Write([]byte{0})
 		cumulative += block.tokens
+		prefixHash := hex.EncodeToString(hasher.Sum(nil))
+		entries[i] = kiroClaudePrefixEntry{
+			key:        fmt.Sprintf("%s:%d:%d:%s:%s", keyPrefix, channelID, userID, model, prefixHash),
+			cumulative: cumulative,
+		}
+	}
 
-		if block.ttl == "" || cumulative < kiroClaudeCacheMinPrefixTokens || breakpointCount >= kiroClaudeCacheMaxBreakpoints {
+	var targets []kiroClaudeBreakpointTarget
+	if openAIAutoMode {
+		targets = collectKiroOpenAIAutoBreakpoints(blocks, entries)
+	} else {
+		targets = collectKiroClaudeBreakpoints(request, blocks, entries)
+	}
+
+	accountedIdx := -1
+	accountedTokens := 0
+	for _, target := range targets {
+		bpIdx := target.index
+		if bpIdx <= accountedIdx || entries[bpIdx].cumulative < kiroClaudeCacheMinPrefixTokens {
 			continue
 		}
 
-		prefixHash := hex.EncodeToString(hasher.Sum(nil))
-		key := fmt.Sprintf("%s:%d:%d:%s:%s", kiroClaudeCacheKeyPrefix, channelID, userID, model, prefixHash)
-		segmentTokens := cumulative - accounted
-		breakpoint := relaycommon.KiroClaudeCacheBreakpoint{
-			Key:           key,
-			TTL:           block.ttl,
-			SegmentTokens: segmentTokens,
-		}
-		value, err := common.RDB.Get(ctx, key).Result()
-		if err == nil && value != "" {
-			breakpoint.Hit = true
-			breakpoint.HitTTL = value
+		hitIdx, hitTTL := lookupKiroClaudePrefixHit(ctx, entries, bpIdx, accountedIdx)
+		if hitIdx == bpIdx {
+			segmentTokens := entries[bpIdx].cumulative - accountedTokens
 			state.SimulatedCacheReadInput += segmentTokens
+			state.Breakpoints = append(state.Breakpoints, relaycommon.KiroClaudeCacheBreakpoint{
+				Key:           entries[bpIdx].key,
+				TTL:           target.ttl,
+				SegmentTokens: segmentTokens,
+				Hit:           true,
+				HitTTL:        hitTTL,
+			})
 		} else {
-			if block.ttl == "1h" {
-				state.SimulatedEphemeral1hInput += segmentTokens
-			} else {
-				state.SimulatedEphemeral5mInput += segmentTokens
+			writeStartTokens := accountedTokens
+			if hitIdx > accountedIdx && hitIdx < bpIdx {
+				readTokens := entries[hitIdx].cumulative - accountedTokens
+				if readTokens > 0 {
+					state.SimulatedCacheReadInput += readTokens
+					state.Breakpoints = append(state.Breakpoints, relaycommon.KiroClaudeCacheBreakpoint{
+						Key:           entries[hitIdx].key,
+						TTL:           target.ttl,
+						SegmentTokens: readTokens,
+						Hit:           true,
+						HitTTL:        hitTTL,
+					})
+				}
+				writeStartTokens = entries[hitIdx].cumulative
 			}
-			state.SimulatedCacheCreationInput += segmentTokens
+
+			writeTokens := entries[bpIdx].cumulative - writeStartTokens
+			if writeTokens > 0 {
+				if target.ttl == "1h" {
+					state.SimulatedEphemeral1hInput += writeTokens
+				} else {
+					state.SimulatedEphemeral5mInput += writeTokens
+				}
+				state.SimulatedCacheCreationInput += writeTokens
+			}
+			state.Breakpoints = append(state.Breakpoints, relaycommon.KiroClaudeCacheBreakpoint{
+				Key:           entries[bpIdx].key,
+				TTL:           target.ttl,
+				SegmentTokens: writeTokens,
+				Hit:           false,
+			})
 		}
-		state.Breakpoints = append(state.Breakpoints, breakpoint)
-		accounted = cumulative
-		breakpointCount++
+
+		accountedIdx = bpIdx
+		accountedTokens = entries[bpIdx].cumulative
 	}
 
-	state.SimulatedUncachedInput = totalTokens - accounted
+	state.SimulatedUncachedInput = totalTokens - state.SimulatedCacheReadInput - state.SimulatedCacheCreationInput
+	if state.SimulatedUncachedInput < 0 {
+		state.SimulatedUncachedInput = 0
+	}
 	info.KiroClaudeCache = state
+}
+
+func collectKiroClaudeBreakpoints(
+	request *dto.ClaudeRequest,
+	blocks []kiroClaudeCacheBlock,
+	entries []kiroClaudePrefixEntry,
+) []kiroClaudeBreakpointTarget {
+	targets := make([]kiroClaudeBreakpointTarget, 0, kiroClaudeCacheMaxBreakpoints)
+	for i := range blocks {
+		if len(targets) >= kiroClaudeCacheMaxBreakpoints {
+			break
+		}
+		if blocks[i].ttl == "" || entries[i].cumulative < kiroClaudeCacheMinPrefixTokens {
+			continue
+		}
+		targets = append(targets, kiroClaudeBreakpointTarget{
+			index: i,
+			ttl:   blocks[i].ttl,
+		})
+	}
+
+	if len(targets) < kiroClaudeCacheMaxBreakpoints && len(blocks) > 0 {
+		if topTTL, ok := kiroClaudeCacheTTL(request.CacheControl); ok {
+			lastIdx := len(blocks) - 1
+			alreadySelected := len(targets) > 0 && targets[len(targets)-1].index == lastIdx
+			if !alreadySelected && entries[lastIdx].cumulative >= kiroClaudeCacheMinPrefixTokens {
+				targets = append(targets, kiroClaudeBreakpointTarget{
+					index: lastIdx,
+					ttl:   topTTL,
+				})
+			}
+		}
+	}
+	return targets
+}
+
+func collectKiroOpenAIAutoBreakpoints(
+	blocks []kiroClaudeCacheBlock,
+	entries []kiroClaudePrefixEntry,
+) []kiroClaudeBreakpointTarget {
+	if len(blocks) == 0 {
+		return nil
+	}
+	targets := make([]kiroClaudeBreakpointTarget, 0, 2)
+	staticPrefixEnd := -1
+	for i := range blocks {
+		if blocks[i].role == "tool" || blocks[i].role == "system" {
+			staticPrefixEnd = i
+		} else {
+			break
+		}
+	}
+	if staticPrefixEnd >= 0 && entries[staticPrefixEnd].cumulative >= kiroClaudeCacheMinPrefixTokens {
+		targets = append(targets, kiroClaudeBreakpointTarget{
+			index: staticPrefixEnd,
+			ttl:   "5m",
+		})
+	}
+	lastIdx := len(blocks) - 1
+	if lastIdx != staticPrefixEnd && entries[lastIdx].cumulative >= kiroClaudeCacheMinPrefixTokens {
+		targets = append(targets, kiroClaudeBreakpointTarget{
+			index: lastIdx,
+			ttl:   "5m",
+		})
+	}
+	return targets
+}
+
+// lookupKiroClaudePrefixHit checks bpIdx and up to kiroClaudeCacheLookbackBlocks
+// preceding blocks (strictly after accountedIdx) in a single Redis MGET,
+// returning the rightmost matching block index and its stored TTL.
+func lookupKiroClaudePrefixHit(
+	ctx context.Context,
+	entries []kiroClaudePrefixEntry,
+	bpIdx int,
+	accountedIdx int,
+) (int, string) {
+	minIdx := bpIdx - kiroClaudeCacheLookbackBlocks
+	if minIdx <= accountedIdx {
+		minIdx = accountedIdx + 1
+	}
+
+	candIndices := make([]int, 0, bpIdx-minIdx+1)
+	candKeys := make([]string, 0, bpIdx-minIdx+1)
+	for i := bpIdx; i >= minIdx; i-- {
+		if entries[i].cumulative < kiroClaudeCacheMinPrefixTokens {
+			break
+		}
+		candIndices = append(candIndices, i)
+		candKeys = append(candKeys, entries[i].key)
+	}
+	if len(candKeys) == 0 {
+		return -1, ""
+	}
+
+	values, err := common.RDB.MGet(ctx, candKeys...).Result()
+	if err != nil {
+		return -1, ""
+	}
+	for i, rawVal := range values {
+		if i >= len(candIndices) || rawVal == nil {
+			continue
+		}
+		if ttlStr, ok := rawVal.(string); ok && ttlStr != "" {
+			return candIndices[i], ttlStr
+		}
+	}
+	return -1, ""
 }
 
 func kiroClaudeCacheBlocks(request *dto.ClaudeRequest, model string) []kiroClaudeCacheBlock {
@@ -194,10 +383,17 @@ func appendKiroCacheBlockFromValue(blocks []kiroClaudeCacheBlock, role string, v
 	if err != nil {
 		return blocks
 	}
-	return appendKiroCacheBlock(blocks, role, payload, ttl, model)
+	return appendKiroCacheBlockWithTokens(blocks, role, payload, ttl, kiroCacheBlockWeightTokens(object, payload, model))
 }
 
 func appendKiroCacheBlock(blocks []kiroClaudeCacheBlock, role string, payload []byte, ttl string, model string) []kiroClaudeCacheBlock {
+	if len(payload) == 0 {
+		return blocks
+	}
+	return appendKiroCacheBlockWithTokens(blocks, role, payload, ttl, CountTextToken(string(payload), model))
+}
+
+func appendKiroCacheBlockWithTokens(blocks []kiroClaudeCacheBlock, role string, payload []byte, ttl string, tokens int) []kiroClaudeCacheBlock {
 	if len(payload) == 0 {
 		return blocks
 	}
@@ -205,8 +401,29 @@ func appendKiroCacheBlock(blocks []kiroClaudeCacheBlock, role string, payload []
 		role:    role,
 		payload: payload,
 		ttl:     ttl,
-		tokens:  CountTextToken(string(payload), model),
+		tokens:  tokens,
 	})
+}
+
+// kiroCacheBlockWeightTokens estimates a block's relative token weight for
+// cache-breakpoint threshold (1024) and prefix-share ratio calculation without
+// letting base64 image payloads or opaque thinking signatures distort the ratio.
+func kiroCacheBlockWeightTokens(object map[string]any, payload []byte, model string) int {
+	blockType, _ := object["type"].(string)
+	switch blockType {
+	case "image":
+		return 1600
+	case "thinking":
+		thinking, _ := object["thinking"].(string)
+		if thinking == "" {
+			return 0
+		}
+		return CountTextToken(thinking, model)
+	case "redacted_thinking":
+		return 0
+	default:
+		return CountTextToken(string(payload), model)
+	}
 }
 
 func kiroClaudeCacheTTL(cacheControl any) (string, bool) {
@@ -217,6 +434,20 @@ func kiroClaudeCacheTTL(cacheControl any) (string, bool) {
 	switch value := cacheControl.(type) {
 	case map[string]any:
 		object = value
+	case json.RawMessage:
+		if len(value) == 0 {
+			return "", false
+		}
+		if err := common.Unmarshal(value, &object); err != nil {
+			return "", false
+		}
+	case []byte:
+		if len(value) == 0 {
+			return "", false
+		}
+		if err := common.Unmarshal(value, &object); err != nil {
+			return "", false
+		}
 	default:
 		raw, err := common.Marshal(value)
 		if err != nil {
@@ -273,12 +504,13 @@ func kiroClaudeCacheTTLSeconds(ttl string) int {
 	return kiroClaudeCacheTTL5mSeconds
 }
 
-// EnrichKiroClaudeUsage applies the simulated prompt-cache split and the
-// protocol detail fields to a Claude usage object. Upstream-reported cache
-// values always win; simulated values only fill a usage that carries none.
-// thinkingTokens is only used when withThinkingDetails is true and the
-// upstream did not already supply output_tokens_details.
-func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage, thinkingTokens int, withThinkingDetails bool) bool {
+// EnrichKiroClaudeUsage applies the simulated multi-turn prompt-cache split
+// (ephemeral_5m_input_tokens, ephemeral_1h_input_tokens,
+// cache_creation_input_tokens, cache_read_input_tokens) anchored on the
+// upstream-reported input_tokens, plus standard protocol metadata fields.
+// Upstream-reported cache values and output_tokens_details (e.g. thinking_tokens
+// computed by kiro2api) are preserved untouched.
+func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage) bool {
 	if info == nil || info.KiroClaudeCache == nil || usage == nil {
 		return false
 	}
@@ -289,16 +521,17 @@ func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage, 
 		state.SimulationSuppressed = true
 		state.Applied = false
 	} else if !state.SimulationSuppressed {
-		resolveKiroClaudeCacheUsage(state, usage.InputTokens)
-		usage.InputTokens = state.InputTokens
-		usage.CacheReadInputTokens = state.CacheReadInputTokens
-		usage.CacheCreationInputTokens = state.CacheCreationInputTokens
-		usage.CacheCreation = &dto.ClaudeCacheCreationUsage{
-			Ephemeral5mInputTokens: state.Ephemeral5mInputTokens,
-			Ephemeral1hInputTokens: state.Ephemeral1hInputTokens,
+		if resolveKiroClaudeCacheUsage(state, usage.InputTokens) {
+			usage.InputTokens = state.InputTokens
+			usage.CacheReadInputTokens = state.CacheReadInputTokens
+			usage.CacheCreationInputTokens = state.CacheCreationInputTokens
+			usage.CacheCreation = &dto.ClaudeCacheCreationUsage{
+				Ephemeral5mInputTokens: state.Ephemeral5mInputTokens,
+				Ephemeral1hInputTokens: state.Ephemeral1hInputTokens,
+			}
+			state.Applied = true
+			cacheApplied = true
 		}
-		state.Applied = true
-		cacheApplied = true
 	}
 
 	if usage.ServiceTier == "" {
@@ -311,33 +544,28 @@ func EnrichKiroClaudeUsage(info *relaycommon.RelayInfo, usage *dto.ClaudeUsage, 
 		usage.Speed = "standard"
 	}
 
-	if withThinkingDetails && usage.OutputTokensDetails == nil && usage.OutputTokens > 0 {
-		if thinkingTokens < 0 {
-			thinkingTokens = 0
-		}
-		if thinkingTokens > usage.OutputTokens {
-			thinkingTokens = usage.OutputTokens
-		}
-		usage.OutputTokensDetails = &dto.ClaudeOutputTokensDetails{
-			ThinkingTokens: thinkingTokens,
-		}
-	}
 	return cacheApplied
 }
 
-func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstreamTotalInput int) {
-	if state == nil || state.Resolved {
-		return
+func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstreamTotalInput int) bool {
+	if state == nil {
+		return false
+	}
+	if state.Resolved {
+		return state.Applied
 	}
 	total := upstreamTotalInput
 	if total <= 0 {
-		total = state.TotalSimulatedInput
+		// Upstream did not report input_tokens yet (e.g. a bare message_delta
+		// before message_start, or an upstream error). Do not fabricate total
+		// input_tokens locally; wait for a positive upstream total.
+		return false
 	}
 	simulatedTotal := state.TotalSimulatedInput
 	if simulatedTotal <= 0 {
 		state.InputTokens = total
 		state.Resolved = true
-		return
+		return true
 	}
 
 	scale := func(value int) int {
@@ -369,6 +597,7 @@ func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstre
 	state.Ephemeral1hInputTokens = cacheCreation1h
 	state.InputTokens = total - cacheRead - cacheCreation
 	state.Resolved = true
+	return true
 }
 
 func hasUpstreamClaudeCacheUsage(usage *dto.ClaudeUsage) bool {
@@ -381,17 +610,4 @@ func hasUpstreamClaudeCacheUsage(usage *dto.ClaudeUsage) bool {
 	}
 	return usage.CacheCreation != nil &&
 		(usage.CacheCreation.Ephemeral5mInputTokens > 0 || usage.CacheCreation.Ephemeral1hInputTokens > 0)
-}
-
-// CountKiroThinkingTokens estimates thinking tokens from visible thinking text.
-// Callers keep the result in output_tokens_details only; billing must continue
-// to use the upstream output_tokens (which already includes thinking).
-func CountKiroThinkingTokens(thinkingText string, model string) int {
-	if thinkingText == "" {
-		return 0
-	}
-	if model == "" {
-		model = "claude"
-	}
-	return CountTextToken(thinkingText, model)
 }

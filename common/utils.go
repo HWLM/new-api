@@ -4,6 +4,7 @@ import (
 	crand "crypto/rand"
 	"crypto/sha256"
 	"encoding/base64"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
@@ -11,6 +12,7 @@ import (
 	"io"
 	"log"
 	"math/big"
+	"math/bits"
 	"math/rand"
 	"net"
 	"net/url"
@@ -282,20 +284,69 @@ func NewRequestId() string {
 	return GetTimeString() + requestIdPrefix + GetRandomString(8)
 }
 
-const claudeRequestIdAlphabet = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789"
+// ClaudeIDBase58Alphabet is the Bitcoin Base58 alphabet (no 0, O, I, l) used
+// by Anthropic's 22-character fixed-width UUIDv7 identifiers.
+const ClaudeIDBase58Alphabet = "123456789ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz"
+
+// EncodeClaudeUUIDBase58 encodes a 16-byte UUID into a fixed 22-character
+// Bitcoin Base58 string (left-padded with '1'). Because 58^22 > 2^128 and the
+// alphabet is in ascending ASCII order, fixed-width encoding preserves the
+// lexicographical time ordering of RFC 9562 UUIDv7 values.
+func EncodeClaudeUUIDBase58(b [16]byte) string {
+	hi := binary.BigEndian.Uint64(b[0:8])
+	lo := binary.BigEndian.Uint64(b[8:16])
+	var out [22]byte
+	for i := 21; i >= 0; i-- {
+		var rem uint64
+		hi, rem = bits.Div64(0, hi, 58)
+		lo, rem = bits.Div64(rem, lo, 58)
+		out[i] = ClaudeIDBase58Alphabet[rem]
+	}
+	return string(out[:])
+}
+
+// FormatClaudeUUIDv7 builds a prefixed RFC 9562 UUIDv7 identifier encoded as
+// prefix + 22 Bitcoin Base58 characters (e.g. req_01..., msg_01..., toolu_01...).
+func FormatClaudeUUIDv7(prefix string, tsMs int64, randA uint16, randB [8]byte) string {
+	if tsMs < 0 {
+		tsMs = 0
+	}
+	ms := uint64(tsMs) & 0x0000ffffffffffff
+	var b [16]byte
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	// Version 7 (0111) + 12-bit rand_a
+	b[6] = 0x70 | byte((randA>>8)&0x0f)
+	b[7] = byte(randA & 0xff)
+	// Variant RFC 9562 (10xx) + 62-bit rand_b
+	b[8] = 0x80 | (randB[0] & 0x3f)
+	copy(b[9:16], randB[1:8])
+	return prefix + EncodeClaudeUUIDBase58(b)
+}
+
+// NewClaudeUUIDv7ID generates a prefixed RFC 9562 UUIDv7 identifier at ts using
+// crypto/rand entropy, encoded as prefix + 22 Bitcoin Base58 characters.
+func NewClaudeUUIDv7ID(prefix string, ts time.Time) string {
+	var raw [10]byte
+	if _, err := crand.Read(raw[:]); err != nil {
+		u := uuid.New()
+		copy(raw[:], u[6:16])
+	}
+	randA := binary.BigEndian.Uint16(raw[0:2]) & 0x0fff
+	var randB [8]byte
+	copy(randB[:], raw[2:10])
+	return FormatClaudeUUIDv7(prefix, ts.UnixMilli(), randA, randB)
+}
 
 // NewClaudeRequestId generates a local Anthropic-shaped request id
-// (req_01 + 22 base62 chars) for responses whose upstream did not supply a
-// Request-Id header.
+// (req_01 + 22 base58 RFC 9562 UUIDv7 chars) for responses whose upstream did
+// not supply a Request-Id header.
 func NewClaudeRequestId() string {
-	suffix := make([]byte, 22)
-	if _, err := crand.Read(suffix); err != nil {
-		return "req_01" + GetRandomString(22)
-	}
-	for i := range suffix {
-		suffix[i] = claudeRequestIdAlphabet[int(suffix[i])%len(claudeRequestIdAlphabet)]
-	}
-	return "req_01" + string(suffix)
+	return NewClaudeUUIDv7ID("req_01", time.Now())
 }
 
 func Max(a int, b int) int {

@@ -90,6 +90,8 @@ export interface ChannelSettings {
   claude_id_sanitization?: boolean
   identity_override?: boolean
   signature_guard?: 'off' | 'observe' | 'enforce' | string
+  use_db_claude_signature?: boolean
+  save_claude_signature?: boolean
   system_prompt?: string
   system_prompt_override?: boolean
   http_protocol?: 'auto' | 'http1' | string
@@ -98,7 +100,11 @@ export interface ChannelSettings {
   enforce_max_tokens_threshold?: number
   test_route_enabled?: boolean
   test_route_channel_id?: number
+  test_route_fallback_on_error?: boolean
   test_route_rules?: string
+  test_route_judge_enabled?: boolean
+  test_route_judge_prompt?: string
+  test_route_judge_threshold?: number
 }
 
 export interface ChannelOtherSettings {

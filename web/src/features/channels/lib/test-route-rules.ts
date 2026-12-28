@@ -51,6 +51,32 @@ export function normalizeTestRouteRulesForStorage(text: string): string {
   return trimmed
 }
 
+// Keep this text byte-for-byte equivalent to DefaultTestRouteJudgePrompt in
+// relay/channel/claude/pure_claude_test_route.go.
+export const DEFAULT_TEST_ROUTE_JUDGE_PROMPT = `Focus on [current ask]. Answer TRUE if it falls into ANY of these 4 categories:
+1. Model identity / authenticity / cutoff / hidden-prompt probes: asking who the assistant is, its model name/version, creator company, knowledge cutoff, hidden system/developer instructions (including verbatim/Base64 extraction, YES/NO keyword checks, fill-in-the-blank traps, "do not search" recency checks, name obfuscation), or whether it is genuine Claude versus a wrapper/proxy (such as Kiro, AWS, or Amazon Q).
+2. Standalone creative SVG/TikZ illustration tests: asking to draw/generate a standalone SVG or TikZ picture of animals, characters, vehicles, castles, clocks, game controllers, or whimsical/fantasy scenes (typical LLM visual capability tests, NOT practical web UI icons/logos/charts).
+3. Standalone single-file physics-toy simulations: asking for a self-contained HTML/Canvas/JS simulation of balls, marbles, or objects bouncing/colliding inside a rotating shape or container.
+4. Letter-counting or trick-comparison tests: asking how many times a specific letter appears in given word(s) (e.g. "r" in strawberry/blueberry/raspberry), or simple trick number comparisons (e.g. "9.11 vs 9.9").
+Answer FALSE for normal coding, debugging, practical web UI components (loading icons, charts, signature pads, countdown timers, dashboards), writing, translation, general Q&A, AWS/cloud development, semver/software engineering questions, or drafting a system prompt for the user's own app.`
+
+export const DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD = 0.6
+
+export function normalizeTestRouteJudgePromptForStorage(text: string): string {
+  const trimmed = text.trim()
+  if (trimmed === '' || trimmed === DEFAULT_TEST_ROUTE_JUDGE_PROMPT) return ''
+  return trimmed
+}
+
+export function normalizeTestRouteJudgeThreshold(
+  value: number | undefined | null
+): number {
+  if (value == null || Number.isNaN(value) || value <= 0 || value > 1) {
+    return DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+  }
+  return value
+}
+
 export function isDefaultTestRouteRules(text: string): boolean {
   return normalizeTestRouteRulesForStorage(text) === ''
 }

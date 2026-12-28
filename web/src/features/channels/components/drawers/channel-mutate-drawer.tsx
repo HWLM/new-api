@@ -135,6 +135,7 @@ import {
   getChannels,
   getGroups,
   getPrefillGroups,
+  getTestRouteJudgeStatus,
   matchTestRouteRules,
   refreshCodexCredential,
 } from '../../api'
@@ -171,6 +172,8 @@ import {
 } from '../../lib'
 import { ENFORCE_MAX_TOKENS_DEFAULT_LIMIT } from '../../lib/enforce-max-tokens'
 import {
+  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+  DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   DEFAULT_TEST_ROUTE_RULES,
   isDefaultTestRouteRules,
 } from '../../lib/test-route-rules'
@@ -303,6 +306,8 @@ const SENSITIVE_FORM_FIELDS = [
   'claude_id_sanitization',
   'identity_override',
   'signature_guard',
+  'use_db_claude_signature',
+  'save_claude_signature',
   'enforce_max_tokens',
   'enforce_max_tokens_threshold',
   'system_prompt',
@@ -363,6 +368,8 @@ function hasAdvancedSettingsValues(values: ChannelFormValues): boolean {
     values.claude_id_sanitization ||
     values.identity_override ||
     (values.signature_guard && values.signature_guard !== 'off') ||
+    values.use_db_claude_signature ||
+    values.save_claude_signature ||
     values.enforce_max_tokens ||
     values.system_prompt_override ||
     (values.http_protocol && values.http_protocol !== 'auto') ||
@@ -721,6 +728,17 @@ export function ChannelMutateDrawer({
     staleTime: 60_000,
   })
 
+  const { data: testRouteJudgeStatusData } = useQuery({
+    queryKey: ['channels', 'test-route-judge-status'],
+    queryFn: getTestRouteJudgeStatus,
+    enabled: open,
+    staleTime: 10_000,
+  })
+  const testRouteJudgeStatus = testRouteJudgeStatusData?.success
+    ? testRouteJudgeStatusData.data
+    : undefined
+  const testRouteJudgeReady = testRouteJudgeStatus?.ready === true
+
   const { copyToClipboard } = useCopyToClipboard()
 
   const {
@@ -790,9 +808,17 @@ export function ChannelMutateDrawer({
   const currentClaudeIDSanitization = form.watch('claude_id_sanitization')
   const currentIdentityOverride = form.watch('identity_override')
   const currentSignatureGuard = form.watch('signature_guard')
+  const currentUseDBClaudeSignature = form.watch('use_db_claude_signature')
+  const currentSaveClaudeSignature = form.watch('save_claude_signature')
   const currentEnforceMaxTokens = form.watch('enforce_max_tokens')
   const currentTestRouteEnabled = form.watch('test_route_enabled')
+  const currentTestRouteChannelId = form.watch('test_route_channel_id')
   const currentTestRouteRules = form.watch('test_route_rules')
+  const currentTestRouteJudgeEnabled = form.watch('test_route_judge_enabled')
+  const currentTestRouteJudgePrompt = form.watch('test_route_judge_prompt')
+  const currentTestRouteJudgeThreshold = form.watch(
+    'test_route_judge_threshold'
+  )
   const currentDisableTaskPollingSleep = form.watch(
     'disable_task_polling_sleep'
   )
@@ -1082,6 +1108,8 @@ export function ChannelMutateDrawer({
     currentClaudeIDSanitization ||
     currentIdentityOverride ||
     (currentSignatureGuard && currentSignatureGuard !== 'off') ||
+    currentUseDBClaudeSignature ||
+    currentSaveClaudeSignature ||
     currentDisableTaskPollingSleep ||
     currentProxy?.trim() ||
     currentSystemPrompt?.trim() ||
@@ -1692,17 +1720,68 @@ export function ChannelMutateDrawer({
     }
     setTestRouteProbeLoading(true)
     try {
+      const useJudge = currentTestRouteJudgeEnabled === true
       const result = await matchTestRouteRules(
         currentTestRouteRules ?? '',
-        testRouteProbeText
+        testRouteProbeText,
+        useJudge
+          ? {
+              judge_enabled: true,
+              judge_prompt: currentTestRouteJudgePrompt ?? '',
+              judge_threshold:
+                currentTestRouteJudgeThreshold ??
+                DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
+            }
+          : undefined
       )
       if (result.error) {
         setTestRouteProbeResult(
           t('Rule error: {{error}}', { error: result.error })
         )
+      } else if (result.source === 'judge' || result.judge_called) {
+        if (result.judge_skipped || result.judge_error) {
+          setTestRouteProbeResult(
+            t(
+              'Regex no match -> judge failed ({{reason}}) -> original channel',
+              {
+                reason: result.judge_error || result.judge_skipped,
+              }
+            )
+          )
+        } else if (result.hit) {
+          setTestRouteProbeResult(
+            t(
+              'Regex no match -> judge matched (score {{score}} >= {{threshold}}, {{ms}}ms) -> target channel',
+              {
+                score: (result.judge_score ?? 0).toFixed(3),
+                threshold: (
+                  result.judge_threshold ?? DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                ).toFixed(2),
+                ms: result.judge_duration_ms ?? 0,
+              }
+            )
+          )
+        } else {
+          setTestRouteProbeResult(
+            t(
+              'Regex no match -> judge non-test (score {{score}} < {{threshold}}, {{ms}}ms) -> original channel',
+              {
+                score: (result.judge_score ?? 0).toFixed(3),
+                threshold: (
+                  result.judge_threshold ?? DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                ).toFixed(2),
+                ms: result.judge_duration_ms ?? 0,
+              }
+            )
+          )
+        }
       } else if (result.hit) {
         setTestRouteProbeResult(
-          t('Matched: line {{line}}', { line: result.line })
+          useJudge
+            ? t('Regex matched line {{line}} (judge skipped) -> target channel', {
+                line: result.line,
+              })
+            : t('Matched: line {{line}}', { line: result.line })
         )
       } else {
         setTestRouteProbeResult(t('No match'))
@@ -1714,7 +1793,14 @@ export function ChannelMutateDrawer({
     } finally {
       setTestRouteProbeLoading(false)
     }
-  }, [currentTestRouteRules, testRouteProbeText, t])
+  }, [
+    currentTestRouteRules,
+    currentTestRouteJudgeEnabled,
+    currentTestRouteJudgePrompt,
+    currentTestRouteJudgeThreshold,
+    testRouteProbeText,
+    t,
+  ])
 
   const onSubmit = useCallback(
     async (data: ChannelFormValues) => {
@@ -3986,7 +4072,13 @@ export function ChannelMutateDrawer({
                               name='pure_claude_kiro_compat'
                               render={({ field }) => (
                                 <FormItem className='flex items-center justify-between'>
-                                  <div className='space-y-0.5'>
+                                  <div
+                                    className={
+                                      !currentPureClaude
+                                        ? 'space-y-0.5 opacity-50'
+                                        : 'space-y-0.5'
+                                    }
+                                  >
                                     <FormLabel>
                                       {t('Kiro compatibility')}
                                     </FormLabel>
@@ -4012,7 +4104,13 @@ export function ChannelMutateDrawer({
                               name='claude_id_sanitization'
                               render={({ field }) => (
                                 <FormItem className='flex items-center justify-between'>
-                                  <div className='space-y-0.5'>
+                                  <div
+                                    className={
+                                      !currentPureClaude
+                                        ? 'space-y-0.5 opacity-50'
+                                        : 'space-y-0.5'
+                                    }
+                                  >
                                     <FormLabel>
                                       {t(
                                         'Claude response identifier masking'
@@ -4104,7 +4202,13 @@ export function ChannelMutateDrawer({
                               name='identity_override'
                               render={({ field }) => (
                                 <FormItem className='flex items-center justify-between'>
-                                  <div className='space-y-0.5'>
+                                  <div
+                                    className={
+                                      !currentPureClaude
+                                        ? 'space-y-0.5 opacity-50'
+                                        : 'space-y-0.5'
+                                    }
+                                  >
                                     <FormLabel>
                                       {t(
                                         'Hide upstream identity (claim to be Claude)'
@@ -4120,6 +4224,7 @@ export function ChannelMutateDrawer({
                                     <Switch
                                       checked={field.value === true}
                                       onCheckedChange={field.onChange}
+                                      disabled={!currentPureClaude}
                                     />
                                   </FormControl>
                                 </FormItem>
@@ -4132,7 +4237,13 @@ export function ChannelMutateDrawer({
                                 name='signature_guard'
                                 render={({ field }) => (
                                   <FormItem>
-                                    <FormLabel>
+                                    <FormLabel
+                                      className={
+                                        !currentPureClaude
+                                          ? 'opacity-50'
+                                          : undefined
+                                      }
+                                    >
                                       {t('Signature structure guard')}
                                     </FormLabel>
                                     <Select
@@ -4154,9 +4265,12 @@ export function ChannelMutateDrawer({
                                       ]}
                                       onValueChange={field.onChange}
                                       value={field.value ?? 'off'}
+                                      disabled={!currentPureClaude}
                                     >
                                       <FormControl>
-                                        <SelectTrigger>
+                                        <SelectTrigger
+                                          disabled={!currentPureClaude}
+                                        >
                                           <SelectValue
                                             placeholder={t(
                                               'Select signature guard mode'
@@ -4182,7 +4296,13 @@ export function ChannelMutateDrawer({
                                         </SelectGroup>
                                       </SelectContent>
                                     </Select>
-                                    <FormDescription>
+                                    <FormDescription
+                                      className={
+                                        !currentPureClaude
+                                          ? 'opacity-50'
+                                          : undefined
+                                      }
+                                    >
                                       {t(
                                         'Check thinking block signatures before forwarding: Off disables checks, Observe only logs hits, Enforce rejects malformed signatures with HTTP 400; only effective when Pure Claude handling is on (Claude-format requests only)'
                                       )}
@@ -4192,6 +4312,56 @@ export function ChannelMutateDrawer({
                                 )}
                               />
                             </div>
+
+                            <FormField
+                              control={form.control}
+                              name='use_db_claude_signature'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t('Use database signature')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'When the caller explicitly passes thinking, replace or inject thinking block signatures from the claude_signatures table and backfill thinking_tokens (both streaming and non-streaming); works independently of Pure Claude handling'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
+
+                            <FormField
+                              control={form.control}
+                              name='save_claude_signature'
+                              render={({ field }) => (
+                                <FormItem className='flex items-center justify-between'>
+                                  <div className='space-y-0.5'>
+                                    <FormLabel>
+                                      {t('Save Claude signature')}
+                                    </FormLabel>
+                                    <FormDescription>
+                                      {t(
+                                        'Asynchronously persist thinking block signatures returned by Claude-series models on this channel (both streaming and non-streaming); works independently of Pure Claude handling'
+                                      )}
+                                    </FormDescription>
+                                  </div>
+                                  <FormControl>
+                                    <Switch
+                                      checked={field.value === true}
+                                      onCheckedChange={field.onChange}
+                                    />
+                                  </FormControl>
+                                </FormItem>
+                              )}
+                            />
 
                             <div className='border-border/60 rounded-lg border p-4 sm:col-span-2'>
                               <FormField
@@ -4271,6 +4441,39 @@ export function ChannelMutateDrawer({
 
                               <FormField
                                 control={form.control}
+                                name='test_route_fallback_on_error'
+                                render={({ field }) => {
+                                  const fallbackDisabled =
+                                    !currentTestRouteEnabled ||
+                                    !(Number(currentTestRouteChannelId) > 0)
+                                  return (
+                                    <FormItem
+                                      className={`mt-4 flex items-center justify-between${fallbackDisabled ? ' opacity-50' : ''}`}
+                                    >
+                                      <div className='space-y-0.5 pr-4'>
+                                        <FormLabel>
+                                          {t('Fallback to target channel on error')}
+                                        </FormLabel>
+                                        <FormDescription>
+                                          {t(
+                                            'When a normal request on this channel fails with an upstream error (such as 503/5xx/429/401/403), automatically retry once on the target channel above without locking channel affinity'
+                                          )}
+                                        </FormDescription>
+                                      </div>
+                                      <FormControl>
+                                        <Switch
+                                          checked={field.value === true}
+                                          disabled={fallbackDisabled}
+                                          onCheckedChange={field.onChange}
+                                        />
+                                      </FormControl>
+                                    </FormItem>
+                                  )
+                                }}
+                              />
+
+                              <FormField
+                                control={form.control}
                                 name='test_route_rules'
                                 render={({ field }) => (
                                   <FormItem className='mt-4'>
@@ -4313,6 +4516,159 @@ export function ChannelMutateDrawer({
                                   </FormItem>
                                 )}
                               />
+
+                              <div className='border-border/60 mt-4 border-t pt-4'>
+                                <FormField
+                                  control={form.control}
+                                  name='test_route_judge_enabled'
+                                  render={({ field }) => (
+                                    <FormItem className='flex items-center justify-between gap-4'>
+                                      <div className='space-y-0.5'>
+                                        <FormLabel>
+                                          {t(
+                                            'Enable judge service on regex miss'
+                                          )}
+                                        </FormLabel>
+                                        <FormDescription>
+                                          {testRouteJudgeReady
+                                            ? t(
+                                                'When regex rules do not match and user turns <= 4 without tool history, invoke the global judge service (2s timeout, fail-open to original channel) to catch missed test probes. Deeper multi-turn chats (> 4 user turns), previous_response_id continuations, and tool conversations skip the judge and only use regex rules.'
+                                              )
+                                            : t(
+                                                'Configure the judge service URL, API key, and model under System Settings -> Security & Limits -> Distillation Detection -> Judge Service before enabling.'
+                                              )}
+                                        </FormDescription>
+                                        {field.value === true &&
+                                          !testRouteJudgeReady && (
+                                            <p className='text-xs text-amber-600 dark:text-amber-400'>
+                                              {t(
+                                                'Judge service is currently incomplete; either complete its settings or disable this option before saving.'
+                                              )}
+                                            </p>
+                                          )}
+                                      </div>
+                                      <FormControl>
+                                        <Switch
+                                          checked={field.value === true}
+                                          disabled={
+                                            !currentTestRouteEnabled ||
+                                            (!testRouteJudgeReady &&
+                                              field.value !== true)
+                                          }
+                                          onCheckedChange={(checked) => {
+                                            field.onChange(checked)
+                                            setTestRouteProbeResult(null)
+                                          }}
+                                        />
+                                      </FormControl>
+                                    </FormItem>
+                                  )}
+                                />
+
+                                {currentTestRouteJudgeEnabled && (
+                                  <div className='mt-4 space-y-4'>
+                                    <FormField
+                                      control={form.control}
+                                      name='test_route_judge_prompt'
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>
+                                            {t('Judge prompt')}
+                                          </FormLabel>
+                                          <FormControl>
+                                            <Textarea
+                                              rows={5}
+                                              className='font-mono text-xs'
+                                              disabled={
+                                                !currentTestRouteEnabled
+                                              }
+                                              {...field}
+                                              value={field.value ?? ''}
+                                            />
+                                          </FormControl>
+                                          <FormDescription>
+                                            {t(
+                                              'Single English yes/no question sent to the judge service when regex rules miss. Leave as default or customize (up to 8000 characters).'
+                                            )}
+                                          </FormDescription>
+                                          <FormMessage />
+                                          <div className='flex justify-end'>
+                                            <Button
+                                              type='button'
+                                              variant='outline'
+                                              size='sm'
+                                              disabled={
+                                                !currentTestRouteEnabled
+                                              }
+                                              onClick={() => {
+                                                form.setValue(
+                                                  'test_route_judge_prompt',
+                                                  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+                                                  {
+                                                    shouldDirty: true,
+                                                    shouldValidate: true,
+                                                  }
+                                                )
+                                                form.clearErrors(
+                                                  'test_route_judge_prompt'
+                                                )
+                                                setTestRouteProbeResult(null)
+                                              }}
+                                            >
+                                              {t('Restore default prompt')}
+                                            </Button>
+                                          </div>
+                                        </FormItem>
+                                      )}
+                                    />
+
+                                    <FormField
+                                      control={form.control}
+                                      name='test_route_judge_threshold'
+                                      render={({ field }) => (
+                                        <FormItem>
+                                          <FormLabel>
+                                            {t('Judge threshold')}
+                                          </FormLabel>
+                                          <FormControl>
+                                            <Input
+                                              type='number'
+                                              step='0.01'
+                                              min='0.01'
+                                              max='1'
+                                              className='max-w-40'
+                                              disabled={
+                                                !currentTestRouteEnabled
+                                              }
+                                              placeholder='0.60'
+                                              value={
+                                                field.value == null ||
+                                                Number.isNaN(field.value)
+                                                  ? ''
+                                                  : field.value
+                                              }
+                                              onChange={(e) => {
+                                                const raw = e.target.value
+                                                field.onChange(
+                                                  raw === ''
+                                                    ? undefined
+                                                    : Number(raw)
+                                                )
+                                              }}
+                                            />
+                                          </FormControl>
+                                          <FormDescription>
+                                            {t(
+                                              'Score threshold in (0, 1] above which the request is routed to the target channel. Default 0.60.'
+                                            )}
+                                          </FormDescription>
+                                          <FormMessage />
+                                        </FormItem>
+                                      )}
+                                    />
+                                  </div>
+                                )}
+                              </div>
 
                               <div className='mt-4 space-y-2'>
                                 <p className='text-sm font-medium'>

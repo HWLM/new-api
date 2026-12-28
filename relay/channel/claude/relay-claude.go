@@ -108,6 +108,7 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	captureClaudeSignatureStreamEvent(c, info, &claudeResponse)
 	detectPureClaudeIdentityInStreamEvent(c, info, &claudeResponse)
 	if kiroClaudeIdentityRewriteEnabled(info) {
 		if apiErr := applyKiroClaudeIdentityStreamEvent(c, info, claudeInfo, &claudeResponse, &data); apiErr != nil {
@@ -132,6 +133,13 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeResponse.Delta != nil && claudeResponse.Delta.StopReason != nil {
 		maybeMarkClaudeRefusal(c, *claudeResponse.Delta.StopReason, streamHasContent, claudeResponse.Usage)
 	}
+	if info.RelayFormat == types.RelayFormatClaude {
+		var skip bool
+		data, skip = applyClaudeDBSignatureStreamEvent(c, info, &claudeResponse, data)
+		if skip {
+			return nil
+		}
+	}
 	if info.RelayFormat == types.RelayFormatClaude && pureClaudeStopSequenceStreamStep(c, info, claudeInfo, &claudeResponse) {
 		// Local stop_sequences enforcement either consumed the text delta or
 		// emitted its terminal events (and marked the context so the stream
@@ -149,13 +157,11 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			switch claudeResponse.Type {
 			case "message_start":
 				if claudeResponse.Message != nil && claudeResponse.Message.Usage != nil {
-					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Message.Usage, 0, false)
+					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Message.Usage)
 				}
 			case "message_delta":
 				if claudeResponse.Usage != nil {
-					modelName := kiroClaudeUsageModelName(info, claudeResponse.Model, claudeInfo.Model)
-					thinkingTokens := service.CountKiroThinkingTokens(claudeInfo.ThinkingText.String(), modelName)
-					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage, thinkingTokens, true)
+					kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage)
 				}
 			}
 		}
@@ -187,18 +193,30 @@ func HandleStreamResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 			case "message_delta":
 				if claudeResponse.Usage != nil {
 					data = patchKiroClaudeUsageJSON(data, claudeResponse.Usage, "usage", kiroClaudeUsagePatchOptions{
-						IncludeCache:    kiroCacheApplied,
-						IncludeThinking: true,
+						IncludeCache: kiroCacheApplied,
 					})
 				}
 			}
 		}
+		data = stripPureClaudePrivateUsageFields(info, data)
 		helper.ClaudeChunkData(c, claudeResponse, data)
 	} else if info.RelayFormat == types.RelayFormatOpenAI {
 		if enforceStreamStepOpenAI(c, info, claudeInfo, &claudeResponse) {
 			// Truncation emitted the truncated content chunk + finish chunk (and
 			// marked the context so the scanner stops reading upstream).
 			return nil
+		}
+		if kiroClaudeCacheEnrichmentActive(info) {
+			switch claudeResponse.Type {
+			case "message_start":
+				if claudeResponse.Message != nil && claudeResponse.Message.Usage != nil {
+					service.EnrichKiroClaudeUsage(info, claudeResponse.Message.Usage)
+				}
+			case "message_delta":
+				if claudeResponse.Usage != nil {
+					service.EnrichKiroClaudeUsage(info, claudeResponse.Usage)
+				}
+			}
 		}
 		response := StreamResponseClaude2OpenAI(&claudeResponse)
 
@@ -234,6 +252,7 @@ func countClaudeStreamBillableTools(c *gin.Context, info *relaycommon.RelayInfo,
 }
 
 func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	flushClaudeSignatureStreamAccumulator(c, info)
 	if claudeInfo.Usage.PromptTokens == 0 {
 		//上游出错
 	}
@@ -247,7 +266,9 @@ func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, clau
 			(!claudeInfo.Done && fallback.CompletionTokens > claudeInfo.Usage.CompletionTokens) {
 			claudeInfo.Usage.CompletionTokens = fallback.CompletionTokens
 		}
-		if claudeInfo.Usage.PromptTokens == 0 {
+		if claudeInfo.Usage.PromptTokens == 0 &&
+			claudeInfo.Usage.PromptTokensDetails.CachedTokens == 0 &&
+			claudeInfo.Usage.PromptTokensDetails.CachedCreationTokens == 0 {
 			claudeInfo.Usage.PromptTokens = fallback.PromptTokens
 		}
 		claudeInfo.Usage.TotalTokens = claudeInfo.Usage.PromptTokens + claudeInfo.Usage.CompletionTokens
@@ -341,6 +362,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	if claudeError := claudeResponse.GetClaudeError(); claudeError != nil && claudeError.Type != "" {
 		return types.WithClaudeError(*claudeError, http.StatusInternalServerError)
 	}
+	captureClaudeSignaturesNonStream(info, &claudeResponse)
 	detectPureClaudeIdentityInResponse(c, info, &claudeResponse)
 	maybeMarkClaudeRefusal(c, claudeResponse.StopReason, len(claudeResponse.Content) > 0, claudeResponse.Usage)
 	// enforce-max-tokens: truncate text-only responses for channels that ignore
@@ -366,9 +388,7 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 	}
 	kiroCacheApplied := false
 	if kiroClaudeCacheEnrichmentActive(info) && claudeResponse.Usage != nil {
-		modelName := kiroClaudeUsageModelName(info, claudeResponse.Model, "")
-		thinkingTokens := service.CountKiroThinkingTokens(claudeThinkingText(claudeResponse.Content), modelName)
-		kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage, thinkingTokens, true)
+		kiroCacheApplied = service.EnrichKiroClaudeUsage(info, claudeResponse.Usage)
 	}
 	if claudeInfo.Usage == nil {
 		claudeInfo.Usage = &dto.Usage{}
@@ -411,14 +431,15 @@ func HandleClaudeResponseData(c *gin.Context, info *relaycommon.RelayInfo, claud
 		responseData = SanitizeClaudeResponseBody(c, info, responseData)
 		if kiroClaudeCacheEnrichmentActive(info) && claudeResponse.Usage != nil {
 			responseData = []byte(patchKiroClaudeUsageJSON(string(responseData), claudeResponse.Usage, "usage", kiroClaudeUsagePatchOptions{
-				IncludeCache:    kiroCacheApplied,
-				IncludeService:  true,
-				IncludeThinking: true,
+				IncludeCache:   kiroCacheApplied,
+				IncludeService: true,
 			}))
 		}
 		if !schemaTriggered {
 			responseData = patchKiroClaudeIdentityResponseBody(info, &claudeResponse, responseData)
 		}
+		responseData = applyClaudeDBSignatureNonStream(c, info, &claudeResponse, responseData)
+		responseData = stripPureClaudePrivateUsageFieldsBytes(info, responseData)
 	}
 
 	if claudeResponse.Usage != nil && claudeResponse.Usage.ServerToolUse != nil && claudeResponse.Usage.ServerToolUse.WebSearchRequests > 0 {

@@ -28,11 +28,19 @@ type ChannelSettings struct {
 	// also on. Off by default.
 	PureClaudeKiroCompat bool `json:"pure_claude_kiro_compat,omitempty"`
 	// ClaudeIDSanitization masks the Message ID, Tool Use ID and Request ID in
-	// Claude /v1/messages responses with stable HMAC aliases that keep the
-	// official Claude format and length; tool use IDs are restored automatically
-	// before the next request is sent upstream. Only effective when PureClaude is
-	// also on. Off by default.
+	// Claude /v1/messages responses with time-ordered RFC 9562 UUIDv7 Base58
+	// aliases that match official Claude format and length; tool use IDs are
+	// restored automatically before the next request is sent upstream, and
+	// Anthropic-Organization-Id is filled with a fresh random UUIDv4 per request
+	// when the upstream omits it.
+	// Only effective when PureClaude is also on. Off by default.
 	ClaudeIDSanitization bool `json:"claude_id_sanitization,omitempty"`
+	// ClaudeOrganizationID optionally pins the Anthropic-Organization-Id
+	// response header for this channel when the upstream does not supply one.
+	// Must be a valid UUID string; when empty or invalid, a fresh random UUIDv4
+	// is generated per request instead. Only effective when PureClaude and
+	// ClaudeIDSanitization are both on.
+	ClaudeOrganizationID string `json:"claude_organization_id,omitempty"`
 	// IdentityOverride appends an instruction telling the model to answer
 	// identity questions as Claude made by Anthropic, hiding the upstream
 	// proxy's own product identity. Only effective when PureClaude is also on.
@@ -45,6 +53,16 @@ type ChannelSettings struct {
 	// is on. Applies to Claude-format requests only; OpenAI-format requests are
 	// not checked.
 	SignatureGuard string `json:"signature_guard,omitempty"`
+	// UseDBClaudeSignature replaces or injects Claude thinking block signatures
+	// from claude_signatures when the caller explicitly passes thinking.
+	// Works independently of PureClaude for both streaming and non-streaming
+	// Claude-format responses. Off by default.
+	UseDBClaudeSignature bool `json:"use_db_claude_signature,omitempty"`
+	// SaveClaudeSignature asynchronously persists thinking block signatures
+	// returned by Claude-series models on this channel into claude_signatures.
+	// Works independently of PureClaude for both streaming and non-streaming
+	// responses. Off by default.
+	SaveClaudeSignature bool `json:"save_claude_signature,omitempty"`
 	// EnforceMaxTokens truncates upstream output to the caller's max_tokens on
 	// channels that do not respect it. Off by default. Only applies when the
 	// caller's max_tokens is at most EnforceMaxTokensThreshold.
@@ -53,17 +71,35 @@ type ChannelSettings struct {
 	// applies; requests with a larger max_tokens are left untouched. Default 64.
 	EnforceMaxTokensThreshold int `json:"enforce_max_tokens_threshold,omitempty"`
 	// TestRouteEnabled redirects "is this the real model" probe requests to
-	// TestRouteChannelId instead of this channel. Off by default; only applies when
-	// PureClaude is on.
+	// TestRouteChannelId instead of this channel. Off by default; works
+	// independently of PureClaude.
 	TestRouteEnabled bool `json:"test_route_enabled,omitempty"`
 	// TestRouteChannelId is the target channel id for redirected test requests. Must
 	// be greater than 0 when TestRouteEnabled is on, otherwise the redirect is ignored.
 	TestRouteChannelId int `json:"test_route_channel_id,omitempty"`
+	// TestRouteFallbackOnError retries once on TestRouteChannelId when a normal
+	// request on this channel fails with a fallback-eligible upstream error (5xx,
+	// 429, 401/403/408, or channel error), even when RetryTimes == 0 or channel
+	// affinity skips regular retries. Only effective when TestRouteEnabled is on
+	// and TestRouteChannelId > 0. Off by default.
+	TestRouteFallbackOnError bool `json:"test_route_fallback_on_error,omitempty"`
 	// TestRouteRules overrides the built-in test-request detection rules for this
 	// channel. Empty string means use the default rules; otherwise it is multi-line
 	// rule text (one Go RE2 regexp per line, "#" comments, or minN: multi-condition
 	// lines). See relay/channel/claude/pure_claude_test_route.go.
 	TestRouteRules string `json:"test_route_rules,omitempty"`
+	// TestRouteJudgeEnabled enables invoking the global judge service (Jev) as a
+	// fallback check on new conversations when TestRouteRules does not match.
+	// Multi-turn follow-ups skip the judge and only run regex matching. Only
+	// effective when TestRouteEnabled is on, and only allowed when the global
+	// judge service URL, API key and model are all configured.
+	TestRouteJudgeEnabled bool `json:"test_route_judge_enabled,omitempty"`
+	// TestRouteJudgePrompt overrides the built-in judge prompt used to classify
+	// whether a request is a test probe. Empty string uses the built-in default.
+	TestRouteJudgePrompt string `json:"test_route_judge_prompt,omitempty"`
+	// TestRouteJudgeThreshold overrides the noul score threshold (0, 1] for the
+	// judge service. Zero/unset uses 0.60.
+	TestRouteJudgeThreshold float64 `json:"test_route_judge_threshold,omitempty"`
 	// HTTPProtocol controls outbound HTTP version negotiation for this channel.
 	// Accepted values: "", "auto" (default), "http1".
 	HTTPProtocol string `json:"http_protocol,omitempty"`

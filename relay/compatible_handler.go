@@ -24,6 +24,9 @@ import (
 
 func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types.NewAPIError) {
 	info.InitChannelMeta(c)
+	// Each upstream attempt starts with a fresh simulated cache plan; a retry
+	// on another channel must not reuse the previous attempt's plan.
+	info.KiroClaudeCache = nil
 
 	textReq, ok := info.Request.(*dto.GeneralOpenAIRequest)
 	if !ok {
@@ -118,6 +121,10 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
+		if claudeReq, ok := convertedRequest.(*dto.ClaudeRequest); ok &&
+			info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat {
+			service.PrepareKiroClaudeCacheForOpenAI(c.Request.Context(), info, claudeReq)
+		}
 
 		if info.ChannelSetting.SystemPrompt != "" {
 			// 如果有系统提示，则将其添加到请求中

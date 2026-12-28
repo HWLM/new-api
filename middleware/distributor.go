@@ -357,13 +357,19 @@ func Distribute() func(c *gin.Context) {
 				}
 			}
 		}
-		// pure_claude 测试请求改路由：命中识别规则后改走渠道自配的目标渠道。
+		// 测试请求改路由（独立于 pure_claude）：先走正则，正则未命中且开启判定服务时再走 Jev。
 		// 目标渠道不可用/未配置时保留原渠道（内部 info 日志，不改变请求内容）。
+		// 被测试改路由切走的请求不写渠道亲和性，避免后续正常对话粘到目标渠道。
+		originalChannelID := 0
+		if channel != nil {
+			originalChannelID = channel.Id
+		}
 		channel = redirectToTestRouteChannel(c, channel, modelRequest.Model)
+		testRouteRedirected := channel != nil && originalChannelID > 0 && channel.Id != originalChannelID
 		common.SetContextKey(c, constant.ContextKeyRequestStartTime, time.Now())
 		SetupContextForSelectedChannel(c, channel, modelRequest.Model)
 		c.Next()
-		if channel != nil && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
+		if channel != nil && !testRouteRedirected && !UsedTestRouteErrorFallback(c) && c.Writer != nil && c.Writer.Status() < http.StatusBadRequest {
 			service.RecordChannelAffinity(c, channel.Id)
 		}
 	}
@@ -474,8 +480,9 @@ func redirectToFallbackChannel(c *gin.Context, original *model.Channel, modelNam
 	return &fallbackResolution{channel: fb, group: group}
 }
 
-// redirectToTestRouteChannel switches a pure_claude channel's test-request traffic to
-// the channel configured in TestRouteChannelId. It only reads the request body to
+// redirectToTestRouteChannel switches a channel's test-request traffic to
+// the channel configured in TestRouteChannelId (works independently of
+// pure_claude). It only reads the request body to
 // extract user-message text; nothing is rewritten. Any failure (unreadable body,
 // no match, unavailable target) keeps the original channel. Billing/logs follow the
 // returned channel because SetupContextForSelectedChannel re-derives everything from it.
@@ -490,32 +497,65 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	}
 	storage, err := common.GetBodyStorage(c)
 	if err != nil {
+		if settings.TestRouteFallbackOnError {
+			markTestRouteErrorFallback(c, channel.Id, targetID)
+		}
 		return channel
 	}
 	body, err := storage.Bytes()
 	if err != nil {
+		if settings.TestRouteFallbackOnError {
+			markTestRouteErrorFallback(c, channel.Id, targetID)
+		}
 		return channel
 	}
-	if !matchTestRouteBody(c, body, channel.Id, settings.TestRouteRules) {
+	matchedBy := ""
+	if matchTestRouteBody(c, body, channel.Id, settings.TestRouteRules) {
+		matchedBy = "regex"
+	} else if shouldInvokeTestRouteJudge(settings, body) {
+		doc := claudechannel.BuildTestRouteJudgeDocument(body)
+		if doc != "" {
+			res := service.JudgeTestRoute(c.Request.Context(), doc, settings.TestRouteJudgePrompt, settings.TestRouteJudgeThreshold, true)
+			if res.Hit {
+				matchedBy = fmt.Sprintf("judge(score=%.3f threshold=%.2f duration=%dms cached=%v)",
+					res.Score, res.Threshold, res.DurationMs, res.Cached)
+			}
+		}
+	}
+	if matchedBy == "" {
+		if settings.TestRouteFallbackOnError {
+			markTestRouteErrorFallback(c, channel.Id, targetID)
+		}
 		return channel
 	}
 	target, err := model.CacheGetChannel(targetID)
 	if err != nil || target == nil || target.Status != common.ChannelStatusEnabled {
-		logger.LogInfo(c, fmt.Sprintf("test route: target channel %d unavailable for channel %d (model=%q), keeping original", targetID, channel.Id, modelName))
+		logger.LogInfo(c, fmt.Sprintf("test route: target channel %d unavailable for channel %d (model=%q, by=%s), keeping original", targetID, channel.Id, modelName, matchedBy))
 		return channel
 	}
-	logger.LogInfo(c, fmt.Sprintf("test route: user=%d model=%q redirected from channel %d to channel %d", c.GetInt("id"), modelName, channel.Id, target.Id))
+	logger.LogInfo(c, fmt.Sprintf("test route: user=%d model=%q redirected from channel %d to channel %d (by=%s)", c.GetInt("id"), modelName, channel.Id, target.Id, matchedBy))
 	// Remember the original channel so the relay loop can fall back to it when
 	// the target fails (see ShouldFallbackFromTestRouteTarget).
 	markTestRouteRedirect(c, channel.Id, target.Id)
 	return target
 }
 
-// matchTestRouteBody extracts each user message and system prompt from the body,
-// truncates oversized text, and reports whether any matches a test-request rule.
-// Truncation is logged at most once per request.
+// shouldInvokeTestRouteJudge reports whether a regex-missed request is eligible
+// for the optional Jev judge fallback. Plain chat conversations with up to
+// TestRouteJudgeMaxUserTurns (4) non-empty user turns and no tool/function
+// history (or previous_response_id) invoke the judge; deeper multi-turn chats
+// and agentic tool sessions rely solely on regex matching.
+func shouldInvokeTestRouteJudge(settings dto.ChannelSettings, body []byte) bool {
+	return settings.TestRouteJudgeEnabled &&
+		claudechannel.IsTestRouteJudgeEligible(body) &&
+		!claudechannel.IsLatestUserTurnPureToolResult(body)
+}
+
+// matchTestRouteBody extracts the latest two non-empty user messages and system
+// prompts from the body, truncates oversized text, and reports whether any matches
+// a test-request rule. Truncation is logged at most once per request.
 func matchTestRouteBody(c *gin.Context, body []byte, channelID int, rulesText string) bool {
-	texts := claudechannel.ExtractUserTexts(body)
+	texts := claudechannel.ExtractRecentUserTexts(body, claudechannel.TestRouteRecentUserTurns)
 	texts = append(texts, claudechannel.ExtractSystemTexts(body)...)
 	truncatedLogged := false
 	for _, text := range texts {

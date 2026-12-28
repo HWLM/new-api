@@ -221,3 +221,113 @@ describe('Claude response identifier masking', () => {
     expect(defaults.claude_id_sanitization).toBe(false)
   })
 })
+
+describe('Use database Claude signature', () => {
+  it('stores and restores the switch independently of pure_claude', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: false,
+      use_db_claude_signature: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.use_db_claude_signature).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.use_db_claude_signature).toBe(true)
+  })
+
+  it('defaults to off for channels without the field', () => {
+    const defaults = transformChannelToFormDefaults({
+      setting: JSON.stringify({}),
+      channel_info: {},
+    } as Channel)
+    expect(defaults.use_db_claude_signature).toBe(false)
+  })
+})
+
+describe('Save Claude signature', () => {
+  it('stores and restores the switch independently of pure_claude', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: false,
+      save_claude_signature: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.save_claude_signature).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.save_claude_signature).toBe(true)
+  })
+
+  it('defaults to off for channels without the field', () => {
+    const defaults = transformChannelToFormDefaults({
+      setting: JSON.stringify({}),
+      channel_info: {},
+    } as Channel)
+    expect(defaults.save_claude_signature).toBe(false)
+  })
+})
+
+describe('Test route judge service', () => {
+  it('stores and restores switch, custom prompt, and custom threshold', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: true,
+      test_route_enabled: true,
+      test_route_channel_id: 42,
+      test_route_judge_enabled: true,
+      test_route_judge_prompt: '  Custom judge prompt?  ',
+      test_route_judge_threshold: 0.75,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.test_route_judge_enabled).toBe(true)
+    expect(settings.test_route_judge_prompt).toBe('Custom judge prompt?')
+    expect(settings.test_route_judge_threshold).toBe(0.75)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.test_route_judge_enabled).toBe(true)
+    expect(defaults.test_route_judge_prompt).toBe('Custom judge prompt?')
+    expect(defaults.test_route_judge_threshold).toBe(0.75)
+  })
+
+  it('normalizes default prompt to empty and omits default threshold', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      pure_claude: true,
+      test_route_enabled: true,
+      test_route_channel_id: 42,
+      test_route_judge_enabled: true,
+      test_route_judge_threshold: 0.6,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.test_route_judge_enabled).toBe(true)
+    expect(settings.test_route_judge_prompt).toBe('')
+    expect(settings.test_route_judge_threshold).toBeUndefined()
+  })
+
+  it('stores and restores test_route_fallback_on_error', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      test_route_enabled: true,
+      test_route_channel_id: 147,
+      test_route_fallback_on_error: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.test_route_fallback_on_error).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.test_route_fallback_on_error).toBe(true)
+  })
+})

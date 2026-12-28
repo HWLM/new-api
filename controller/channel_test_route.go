@@ -8,48 +8,94 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	claudechannel "github.com/QuantumNous/new-api/relay/channel/claude"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 	"github.com/tidwall/sjson"
 )
 
-// validateAndNormalizeTestRouteRules validates a channel's optional test route rule
-// text and normalizes it for storage: each line is trimmed and a text equivalent to
-// the built-in default rules is stored as an empty string (empty means use default).
+// validateAndNormalizeTestRouteRules validates a channel's test route settings
+// (regex rules + optional judge fallback) and normalizes defaults for storage:
+//   - test_route_rules: trimmed; text equivalent to built-in defaults stored as ""
+//   - test_route_judge_prompt: trimmed; text equivalent to built-in default stored as ""
+//   - test_route_judge_threshold: 0 (default) or within (0, 1]
+//   - test_route_judge_enabled: requires global judge service URL + API key + model
 func validateAndNormalizeTestRouteRules(channel *model.Channel) error {
 	if channel == nil || channel.Setting == nil || strings.TrimSpace(*channel.Setting) == "" {
 		return nil
 	}
 	settings := channel.GetSetting()
-	if settings.TestRouteRules == "" {
-		return nil
+	settingJSON := *channel.Setting
+	changed := false
+
+	if settings.TestRouteRules != "" {
+		if err := claudechannel.ValidateTestRouteRules(settings.TestRouteRules); err != nil {
+			return err
+		}
+		normalized := claudechannel.NormalizeTestRouteRulesForStorage(settings.TestRouteRules)
+		if normalized != settings.TestRouteRules {
+			updated, err := sjson.Set(settingJSON, "test_route_rules", normalized)
+			if err != nil {
+				return fmt.Errorf("failed to normalize test_route_rules: %w", err)
+			}
+			settingJSON = updated
+			changed = true
+		}
 	}
-	if err := claudechannel.ValidateTestRouteRules(settings.TestRouteRules); err != nil {
+
+	if err := service.ValidateTestRouteJudgePrompt(settings.TestRouteJudgePrompt); err != nil {
 		return err
 	}
-	normalized := claudechannel.NormalizeTestRouteRulesForStorage(settings.TestRouteRules)
-	if normalized == settings.TestRouteRules {
-		return nil
+	if settings.TestRouteJudgePrompt != "" {
+		normalizedPrompt := service.NormalizeTestRouteJudgePromptForStorage(settings.TestRouteJudgePrompt)
+		if normalizedPrompt != settings.TestRouteJudgePrompt {
+			updated, err := sjson.Set(settingJSON, "test_route_judge_prompt", normalizedPrompt)
+			if err != nil {
+				return fmt.Errorf("failed to normalize test_route_judge_prompt: %w", err)
+			}
+			settingJSON = updated
+			changed = true
+		}
 	}
-	updated, err := sjson.Set(*channel.Setting, "test_route_rules", normalized)
-	if err != nil {
-		return fmt.Errorf("failed to normalize test_route_rules: %w", err)
+
+	if err := service.ValidateTestRouteJudgeThreshold(settings.TestRouteJudgeThreshold); err != nil {
+		return err
 	}
-	channel.Setting = common.GetPointer[string](updated)
+
+	if settings.TestRouteJudgeEnabled && !service.GetTestRouteJudgeStatus().Ready {
+		return fmt.Errorf("启用判定服务前，请先在系统设置 → 安全与限制 → 蒸馏检测 → 判定服务中配置地址、密钥和模型")
+	}
+
+	if changed {
+		channel.Setting = common.GetPointer[string](settingJSON)
+	}
 	return nil
 }
 
-type matchTestRouteRequest struct {
-	Rules string `json:"rules"`
-	Text  string `json:"text"`
+// GetTestRouteJudgeStatus reports whether the global judge service (address, key,
+// model) is fully configured so the channel editor can enable/disable the option
+// without exposing any secret key.
+func GetTestRouteJudgeStatus(c *gin.Context) {
+	c.JSON(http.StatusOK, gin.H{
+		"success": true,
+		"message": "",
+		"data":    service.GetTestRouteJudgeStatus(),
+	})
 }
 
-// MatchTestRouteRules is the admin test endpoint for test-request detection rules:
-// POST /api/channel/test_route/match with {"rules":"...","text":"..."}. It evaluates
-// the supplied rules text (empty means default rules) against one message and returns
-// whether it hits, the 1-based line number of the first matching rule, and a compile
-// error string when any rule line is invalid. It does not depend on any channel's
-// test_route_enabled switch.
+type matchTestRouteRequest struct {
+	Rules          string  `json:"rules"`
+	Text           string  `json:"text"`
+	JudgeEnabled   bool    `json:"judge_enabled"`
+	JudgePrompt    string  `json:"judge_prompt"`
+	JudgeThreshold float64 `json:"judge_threshold"`
+}
+
+// MatchTestRouteRules is the admin test endpoint for test-request detection:
+// POST /api/channel/test_route/match.
+// It runs regex rules first; when regex misses and judge_enabled is true (with
+// non-empty text), it invokes the Jev judge service live (bypassing cache) and
+// returns the judge score, threshold, latency, and final routing verdict.
 func MatchTestRouteRules(c *gin.Context) {
 	var request matchTestRouteRequest
 	if err := c.ShouldBindJSON(&request); err != nil {
@@ -61,13 +107,64 @@ func MatchTestRouteRules(c *gin.Context) {
 		return
 	}
 	hit, line, err := claudechannel.TestRouteMatchText(request.Rules, request.Text)
-	errorText := ""
 	if err != nil {
-		errorText = err.Error()
+		c.JSON(http.StatusOK, gin.H{
+			"hit":   false,
+			"line":  0,
+			"error": err.Error(),
+		})
+		return
 	}
+	if hit {
+		c.JSON(http.StatusOK, gin.H{
+			"hit":          true,
+			"line":         line,
+			"source":       "regex",
+			"judge_called": false,
+			"error":        "",
+		})
+		return
+	}
+
+	if request.JudgeEnabled && strings.TrimSpace(request.Text) != "" {
+		if promptErr := service.ValidateTestRouteJudgePrompt(request.JudgePrompt); promptErr != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"hit":   false,
+				"line":  0,
+				"error": promptErr.Error(),
+			})
+			return
+		}
+		if thresholdErr := service.ValidateTestRouteJudgeThreshold(request.JudgeThreshold); thresholdErr != nil {
+			c.JSON(http.StatusOK, gin.H{
+				"hit":   false,
+				"line":  0,
+				"error": thresholdErr.Error(),
+			})
+			return
+		}
+		stateDoc := "[current ask]\n" + strings.TrimSpace(request.Text)
+		res := service.JudgeTestRoute(c.Request.Context(), stateDoc, request.JudgePrompt, request.JudgeThreshold, false)
+		c.JSON(http.StatusOK, gin.H{
+			"hit":               res.Hit,
+			"line":              0,
+			"source":            "judge",
+			"judge_called":      true,
+			"judge_score":       res.Score,
+			"judge_threshold":   res.Threshold,
+			"judge_duration_ms": res.DurationMs,
+			"judge_skipped":     res.Skipped,
+			"judge_error":       res.Error,
+			"error":             "",
+		})
+		return
+	}
+
 	c.JSON(http.StatusOK, gin.H{
-		"hit":   hit,
-		"line":  line,
-		"error": errorText,
+		"hit":          false,
+		"line":         0,
+		"source":       "regex",
+		"judge_called": false,
+		"error":        "",
 	})
 }

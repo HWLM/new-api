@@ -439,3 +439,137 @@ func TestDoResponseStripsInternalHeadersForPureClaude(t *testing.T) {
 	assert.Equal(t, "local-request-id", off.Header().Get("X-Oneapi-Request-Id"))
 	assert.Equal(t, "req-1", off.Header().Get("X-Request-Id"))
 }
+
+// TestPreparePureClaudeErrorResponseWhitelistsSignatureErrors verifies that
+// upstream 400 thinking-signature errors pass through with their canonical
+// Anthropic English message and request_id in the body (stripping upstream
+// wrapper prefixes like Bedrock), while non-whitelisted 400s and non-400
+// statuses keep the generic Chinese message without request_id.
+func TestPreparePureClaudeErrorResponseWhitelistsSignatureErrors(t *testing.T) {
+	whitelistedCases := []struct {
+		name    string
+		body    string
+		wantMsg string
+	}{
+		{
+			name:    "standard anthropic thinking signature error",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"messages.1.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}}`,
+			wantMsg: "messages.1.content.0: Invalid `signature` in `thinking` block",
+		},
+		{
+			name:    "bedrock prefixed thinking signature error stripped",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Bedrock error message: The model returned the following errors: messages.1.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}}`,
+			wantMsg: "messages.1.content.0: Invalid `signature` in `thinking` block",
+		},
+		{
+			name:    "trailing upstream request id stripped",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"messages.3.content.2: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block (request id: 20261224111410)"}}`,
+			wantMsg: "messages.3.content.2: Invalid `signature` in `thinking` block",
+		},
+		{
+			name:    "redacted_thinking signature error",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"messages.2.content.1: Invalid ` + "`signature`" + ` in ` + "`redacted_thinking`" + ` block"}}`,
+			wantMsg: "messages.2.content.1: Invalid `signature` in `redacted_thinking` block",
+		},
+		{
+			name:    "signature error without message index prefix",
+			body:    `{"type":"error","error":{"type":"invalid_request_error","message":"Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}}`,
+			wantMsg: "Invalid `signature` in `thinking` block",
+		},
+	}
+
+	for _, tc := range whitelistedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			original := pureClaudeUpstreamError(t, http.StatusBadRequest, tc.body)
+			c := pureClaudeContext(true)
+			c.Set(common.RequestIdKey, "20261224120000localreqid")
+			sanitized := PreparePureClaudeErrorResponse(c, original, types.RelayFormatClaude)
+			require.NotSame(t, original, sanitized)
+			assert.Equal(t, http.StatusBadRequest, sanitized.StatusCode)
+			assert.True(t, sanitized.IncludeRequestIdInBody(), "whitelisted signature error must include request_id in body")
+
+			claudeErr := sanitized.ToClaudeError()
+			assert.Equal(t, "invalid_request_error", claudeErr.Type)
+			assert.Equal(t, tc.wantMsg+" (request id: 20261224120000localreqid)", claudeErr.Message)
+			assert.NotContains(t, claudeErr.Message, "Bedrock")
+			assert.NotContains(t, claudeErr.Message, "20261224111410")
+
+			respBody := ClaudeErrorResponseBody(sanitized, "req_01TEST123")
+			assert.Equal(t, "error", respBody["type"])
+			assert.Equal(t, "req_01TEST123", respBody["request_id"])
+			assert.Equal(t, claudeErr, respBody["error"])
+		})
+	}
+
+	nonWhitelistedCases := []struct {
+		name        string
+		status      int
+		body        string
+		wantMessage string
+		wantType    string
+	}{
+		{
+			name:        "400 non-signature error stays generic without request_id",
+			status:      http.StatusBadRequest,
+			body:        `{"type":"error","error":{"type":"invalid_request_error","message":"Bedrock error message: ValidationException: Invalid input"}}`,
+			wantMessage: "请求失败，请稍后重试",
+			wantType:    "invalid_request_error",
+		},
+		{
+			name:        "500 containing signature keyword does not match status whitelist",
+			status:      http.StatusInternalServerError,
+			body:        `{"type":"error","error":{"type":"api_error","message":"messages.1.content.0: Invalid ` + "`signature`" + ` in ` + "`thinking`" + ` block"}}`,
+			wantMessage: "上游服务暂时不可用，请稍后重试",
+			wantType:    "api_error",
+		},
+		{
+			name:        "404 error stays generic without request_id",
+			status:      http.StatusNotFound,
+			body:        pureClaudeErr404Body,
+			wantMessage: "该模型当前不可用，请更换模型或稍后重试",
+			wantType:    "not_found_error",
+		},
+	}
+
+	for _, tc := range nonWhitelistedCases {
+		t.Run(tc.name, func(t *testing.T) {
+			original := pureClaudeUpstreamError(t, tc.status, tc.body)
+			c := pureClaudeContext(true)
+			c.Set(common.RequestIdKey, "20261224120000localreqid")
+			sanitized := PreparePureClaudeErrorResponse(c, original, types.RelayFormatClaude)
+			require.NotSame(t, original, sanitized)
+			assert.Equal(t, tc.status, sanitized.StatusCode)
+			assert.False(t, sanitized.IncludeRequestIdInBody(), "non-whitelisted error must NOT include request_id in body")
+
+			claudeErr := sanitized.ToClaudeError()
+			assert.Equal(t, tc.wantType, claudeErr.Type)
+			assert.Equal(t, tc.wantMessage+" (request id: 20261224120000localreqid)", claudeErr.Message)
+			assert.NotContains(t, claudeErr.Message, "202612141041391937300068268d9d6XBmZqkOT")
+
+			respBody := ClaudeErrorResponseBody(sanitized, "req_01TEST123")
+			_, hasReqID := respBody["request_id"]
+			assert.False(t, hasReqID, "non-whitelisted error response body must not have request_id")
+		})
+	}
+}
+
+func TestPreparePureClaudeErrorResponseAppendsPlatformRequestIDToLocalSchemaError(t *testing.T) {
+	c := pureClaudeContext(true)
+	c.Set(common.RequestIdKey, "20261224120000schemaid")
+	common.SetContextKey(c, constant.ContextKeyPureClaudeJSONSchema, testJSONSchema())
+	upstreamText := `{"customer":"张三","secret":"upstream-only"}`
+	claudeResponse := &dto.ClaudeResponse{
+		Content: []dto.ClaudeMediaMessage{{Type: dto.ContentTypeText, Text: &upstreamText}},
+	}
+	rewritten, apiErr := pureClaudeEnforceJSONSchemaNonStream(c, claudeResponse)
+	require.False(t, rewritten)
+	require.NotNil(t, apiErr)
+
+	final := PreparePureClaudeErrorResponse(c, apiErr, types.RelayFormatClaude)
+	require.NotSame(t, apiErr, final)
+	assert.Equal(t, http.StatusBadGateway, final.StatusCode)
+	assert.False(t, final.IncludeRequestIdInBody())
+	assert.Equal(t, pureClaudeJSONSchemaInvalidMessage+" (request id: 20261224120000schemaid)", final.ToClaudeError().Message)
+	// Original error is not mutated.
+	assert.Equal(t, pureClaudeJSONSchemaInvalidMessage, apiErr.ToClaudeError().Message)
+}

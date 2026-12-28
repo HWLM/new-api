@@ -157,6 +157,8 @@ func main() {
 	}
 	// 2. 异步埋点 writer worker
 	service.StartRequestMetricsWriter(context.Background())
+	// Claude 思考签名异步落库 writer worker
+	service.StartClaudeSignatureWriter(context.Background())
 	// 3. TTL 定期清理(默认每 6 小时跑一次,删除 N 天前明细)
 	service.StartRequestMetricsCleanup(context.Background())
 	// 4. 告警评估器(每 60s 跑一次,仅 master 节点)
@@ -192,6 +194,8 @@ func main() {
 	}
 	// 2. 异步埋点 writer worker
 	service.StartRequestMetricsWriter(context.Background())
+	// Claude 思考签名异步落库 writer worker
+	service.StartClaudeSignatureWriter(context.Background())
 	// 3. TTL 定期清理(默认每 6 小时跑一次,删除 N 天前明细)
 	service.StartRequestMetricsCleanup(context.Background())
 	// 4. 告警评估器(每 60s 跑一次,仅 master 节点)

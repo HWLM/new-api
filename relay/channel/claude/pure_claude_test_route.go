@@ -35,6 +35,17 @@ const (
 	TestRouteRulesMaxRules = 100
 	// TestRouteRulesMaxBytes caps the total raw byte length of test_route_rules.
 	TestRouteRulesMaxBytes = 16 * 1024
+	// TestRouteRecentUserTurns caps how many recent non-empty user messages are
+	// inspected by the regex matcher so older test turns age out naturally.
+	TestRouteRecentUserTurns = 2
+	// TestRouteJudgeMaxUserTurns caps how many non-empty user message turns in a
+	// conversation (without tool history) remain eligible for the synchronous
+	// Jev judge fallback.
+	TestRouteJudgeMaxUserTurns = 4
+
+	testRouteJudgeMaxSystemRunes   = 800
+	testRouteJudgeMaxPrevUserRunes = 500
+	testRouteJudgeMaxAskRunes      = 2000
 )
 
 // DefaultTestRouteRulesText is the built-in rule list, in the same multi-line format
@@ -568,10 +579,339 @@ func ExtractSystemTexts(body []byte) []string {
 }
 
 // TestRouteTargetChannelID returns the redirect target channel id, or 0 when the
-// feature does not apply (switch off, pure_claude off, or an invalid target id).
+// feature does not apply (switch off or an invalid target id). Works
+// independently of pure_claude so any channel can redirect test probes.
 func TestRouteTargetChannelID(settings dto.ChannelSettings) int {
-	if !settings.PureClaude || !settings.TestRouteEnabled || settings.TestRouteChannelId <= 0 {
+	if !settings.TestRouteEnabled || settings.TestRouteChannelId <= 0 {
 		return 0
 	}
 	return settings.TestRouteChannelId
+}
+
+// extractNonEmptyUserTextsFromArray extracts non-empty user text messages from a
+// JSON array field ("messages" or "input").
+func extractNonEmptyUserTextsFromArray(body []byte, path string) []string {
+	var texts []string
+	gjson.GetBytes(body, path).ForEach(func(_, msg gjson.Result) bool {
+		if msg.Get("role").String() != "user" {
+			return true
+		}
+		content := msg.Get("content")
+		var text string
+		if content.Type == gjson.String {
+			text = content.String()
+		} else if content.IsArray() {
+			var sb strings.Builder
+			content.ForEach(func(_, block gjson.Result) bool {
+				t := block.Get("type").String()
+				if t == "text" || t == "input_text" {
+					sb.WriteString(block.Get("text").String())
+				}
+				return true
+			})
+			text = sb.String()
+		}
+		if strings.TrimSpace(text) != "" {
+			texts = append(texts, text)
+		}
+		return true
+	})
+	return texts
+}
+
+// ExtractRecentUserTexts returns up to maxTurns most recent non-empty user text
+// messages (ignoring pure tool_result turns that contain no text). If messages has
+// none, it also checks OpenAI Responses "input".
+func ExtractRecentUserTexts(body []byte, maxTurns int) []string {
+	if maxTurns <= 0 {
+		return nil
+	}
+	texts := extractNonEmptyUserTextsFromArray(body, "messages")
+	if len(texts) == 0 {
+		texts = extractNonEmptyUserTextsFromArray(body, "input")
+	}
+	if len(texts) <= maxTurns {
+		return texts
+	}
+	return texts[len(texts)-maxTurns:]
+}
+
+// IsTestRouteNewConversation reports whether the request represents a new
+// conversation (first turn) with no prior assistant/tool history and no
+// stateful continuation (previous_response_id).
+//
+// Specifically:
+//   - OpenAI Responses requests carrying a non-empty previous_response_id are
+//     not new conversations.
+//   - In "messages" (Claude /v1/messages, OpenAI /v1/chat/completions),
+//     system/developer messages are ignored and multiple initial user messages
+//     are allowed, but any assistant/tool/function message or tool_result /
+//     tool_use / function_call / function_call_output content block marks the
+//     request as a follow-up turn.
+//   - In "input" (OpenAI /v1/responses), a string input is a new conversation;
+//     an array input containing assistant/tool/function roles or tool/reasoning/
+//     output continuation items is a follow-up turn.
+func IsTestRouteNewConversation(body []byte) bool {
+	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+		return false
+	}
+
+	hasContinuationBlock := func(content gjson.Result) bool {
+		if !content.IsArray() {
+			return false
+		}
+		found := false
+		content.ForEach(func(_, block gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(block.Get("type").String())) {
+			case "tool_result", "tool_use", "function_call", "function_call_output", "output_text":
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+
+	if messages := gjson.GetBytes(body, "messages"); messages.IsArray() {
+		isNew := true
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(msg.Get("role").String())) {
+			case "assistant", "tool", "function":
+				isNew = false
+				return false
+			}
+			if hasContinuationBlock(msg.Get("content")) {
+				isNew = false
+				return false
+			}
+			return true
+		})
+		if !isNew {
+			return false
+		}
+	}
+
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		isNew := true
+		input.ForEach(func(_, item gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(item.Get("role").String())) {
+			case "assistant", "tool", "function":
+				isNew = false
+				return false
+			}
+			switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+			case "function_call", "function_call_output", "tool_result", "tool_use", "reasoning", "compaction", "item_reference":
+				isNew = false
+				return false
+			}
+			if hasContinuationBlock(item.Get("content")) {
+				isNew = false
+				return false
+			}
+			return true
+		})
+		if !isNew {
+			return false
+		}
+	}
+
+	return true
+}
+
+// IsTestRouteJudgeEligible reports whether a request is eligible for the
+// synchronous Jev judge fallback when regex rules miss:
+//   - OpenAI Responses requests carrying a non-empty previous_response_id are
+//     skipped (stateful continuation; prior turn count is unknown).
+//   - Conversations containing any tool/function/compaction activity (role
+//     "tool"/"function", or tool_use/tool_result/function_call/
+//     function_call_output/compaction/item_reference items) are skipped so
+//     agentic coding loops never incur extra judge latency or cost.
+//   - Plain chat conversations with 1 to TestRouteJudgeMaxUserTurns (4)
+//     non-empty user turns (or a non-empty Responses string input) are eligible.
+func IsTestRouteJudgeEligible(body []byte) bool {
+	if strings.TrimSpace(gjson.GetBytes(body, "previous_response_id").String()) != "" {
+		return false
+	}
+
+	hasToolBlock := func(content gjson.Result) bool {
+		if !content.IsArray() {
+			return false
+		}
+		found := false
+		content.ForEach(func(_, block gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(block.Get("type").String())) {
+			case "tool_result", "tool_use", "function_call", "function_call_output":
+				found = true
+				return false
+			}
+			return true
+		})
+		return found
+	}
+
+	hasToolHistory := false
+	if messages := gjson.GetBytes(body, "messages"); messages.IsArray() {
+		messages.ForEach(func(_, msg gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(msg.Get("role").String())) {
+			case "tool", "function":
+				hasToolHistory = true
+				return false
+			}
+			if hasToolBlock(msg.Get("content")) {
+				hasToolHistory = true
+				return false
+			}
+			return true
+		})
+		if hasToolHistory {
+			return false
+		}
+	}
+
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		input.ForEach(func(_, item gjson.Result) bool {
+			switch strings.ToLower(strings.TrimSpace(item.Get("role").String())) {
+			case "tool", "function":
+				hasToolHistory = true
+				return false
+			}
+			switch strings.ToLower(strings.TrimSpace(item.Get("type").String())) {
+			case "function_call", "function_call_output", "tool_result", "tool_use", "compaction", "item_reference":
+				hasToolHistory = true
+				return false
+			}
+			if hasToolBlock(item.Get("content")) {
+				hasToolHistory = true
+				return false
+			}
+			return true
+		})
+		if hasToolHistory {
+			return false
+		}
+	}
+
+	userTurns := len(extractNonEmptyUserTextsFromArray(body, "messages"))
+	if userTurns == 0 {
+		input := gjson.GetBytes(body, "input")
+		if input.Type == gjson.String && strings.TrimSpace(input.String()) != "" {
+			userTurns = 1
+		} else if input.IsArray() {
+			userTurns = len(extractNonEmptyUserTextsFromArray(body, "input"))
+		}
+	}
+	return userTurns > 0 && userTurns <= TestRouteJudgeMaxUserTurns
+}
+
+// IsLatestUserTurnPureToolResult reports whether the latest user turn in the request
+// body is solely a tool_result / function_call_output continuation with no new user
+// text. Such agentic continuation turns can skip synchronous judge calls.
+func IsLatestUserTurnPureToolResult(body []byte) bool {
+	if messages := gjson.GetBytes(body, "messages"); messages.IsArray() {
+		arr := messages.Array()
+		for i := len(arr) - 1; i >= 0; i-- {
+			msg := arr[i]
+			role := msg.Get("role").String()
+			if role == "tool" {
+				return true
+			}
+			if role != "user" {
+				continue
+			}
+			content := msg.Get("content")
+			if content.Type == gjson.String {
+				return false
+			}
+			if !content.IsArray() {
+				return false
+			}
+			hasToolResult := false
+			hasText := false
+			for _, block := range content.Array() {
+				blockType := block.Get("type").String()
+				if blockType == "tool_result" || blockType == "function_call_output" {
+					hasToolResult = true
+				}
+				if (blockType == "text" || blockType == "input_text") && strings.TrimSpace(block.Get("text").String()) != "" {
+					hasText = true
+				}
+			}
+			return hasToolResult && !hasText
+		}
+	}
+	if input := gjson.GetBytes(body, "input"); input.IsArray() {
+		arr := input.Array()
+		for i := len(arr) - 1; i >= 0; i-- {
+			item := arr[i]
+			itemType := item.Get("type").String()
+			if itemType == "function_call_output" || itemType == "tool_result" {
+				return true
+			}
+			if item.Get("role").String() == "user" {
+				content := item.Get("content")
+				if content.Type == gjson.String {
+					return false
+				}
+				if !content.IsArray() {
+					return false
+				}
+				hasToolResult := false
+				hasText := false
+				for _, block := range content.Array() {
+					blockType := block.Get("type").String()
+					if blockType == "tool_result" || blockType == "function_call_output" {
+						hasToolResult = true
+					}
+					if (blockType == "text" || blockType == "input_text") && strings.TrimSpace(block.Get("text").String()) != "" {
+						hasText = true
+					}
+				}
+				return hasToolResult && !hasText
+			}
+		}
+	}
+	return false
+}
+
+func truncateRunes(text string, maxRunes int) string {
+	trimmed := strings.TrimSpace(text)
+	if maxRunes <= 0 {
+		return ""
+	}
+	runes := []rune(trimmed)
+	if len(runes) <= maxRunes {
+		return trimmed
+	}
+	return string(runes[:maxRunes]) + "\n[...truncated...]"
+}
+
+// BuildTestRouteJudgeDocument builds a short, focused state document (~3300 runes
+// max) for synchronous judge evaluation: system prompt (truncated to 800 runes),
+// optional previous user turn (500 runes), and [current ask] (2000 runes).
+func BuildTestRouteJudgeDocument(body []byte) string {
+	var parts []string
+
+	sysTexts := ExtractSystemTexts(body)
+	if len(sysTexts) > 0 {
+		joined := truncateRunes(strings.Join(sysTexts, "\n"), testRouteJudgeMaxSystemRunes)
+		if joined != "" {
+			parts = append(parts, "[system prompt]\n"+joined)
+		}
+	}
+
+	recentUsers := ExtractRecentUserTexts(body, TestRouteRecentUserTurns)
+	if len(recentUsers) >= 2 {
+		prev := truncateRunes(recentUsers[len(recentUsers)-2], testRouteJudgeMaxPrevUserRunes)
+		if prev != "" {
+			parts = append(parts, "[previous user message]\n"+prev)
+		}
+	}
+	if len(recentUsers) >= 1 {
+		current := truncateRunes(recentUsers[len(recentUsers)-1], testRouteJudgeMaxAskRunes)
+		if current != "" {
+			parts = append(parts, "[current ask]\n"+current)
+		}
+	}
+
+	return strings.Join(parts, "\n\n")
 }

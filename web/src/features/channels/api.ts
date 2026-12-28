@@ -633,16 +633,66 @@ export const getGroups = getUserGroups
 // Prefill Groups (Model Groups)
 // ============================================================================
 
+export type TestRouteJudgeStatus = {
+  ready: boolean
+  has_url: boolean
+  has_api_key: boolean
+  has_model: boolean
+}
+
+export type TestRouteMatchResponse = {
+  hit: boolean
+  line: number
+  source?: 'regex' | 'judge'
+  judge_called?: boolean
+  judge_score?: number
+  judge_threshold?: number
+  judge_duration_ms?: number
+  judge_skipped?: string
+  judge_error?: string
+  error: string
+}
+
 /**
- * Test a message against test-request detection rules (admin only, no channel state).
+ * Check whether the global judge service (URL, API key, model) is configured.
+ */
+export async function getTestRouteJudgeStatus(): Promise<{
+  success: boolean
+  message?: string
+  data?: TestRouteJudgeStatus
+}> {
+  const res = await api.get(
+    '/api/channel/test_route/judge_status',
+    channelActionConfig()
+  )
+  return res.data
+}
+
+/**
+ * Test a message against test-request detection rules (and optional judge service).
  */
 export async function matchTestRouteRules(
   rules: string,
-  text: string
-): Promise<{ hit: boolean; line: number; error: string }> {
+  text: string,
+  options?: {
+    judge_enabled?: boolean
+    judge_prompt?: string
+    judge_threshold?: number
+  }
+): Promise<TestRouteMatchResponse> {
   const res = await api.post(
     '/api/channel/test_route/match',
-    { rules, text },
+    {
+      rules,
+      text,
+      ...(options?.judge_enabled
+        ? {
+            judge_enabled: true,
+            judge_prompt: options.judge_prompt ?? '',
+            judge_threshold: options.judge_threshold ?? 0,
+          }
+        : {}),
+    },
     channelActionConfig()
   )
   return res.data

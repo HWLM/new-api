@@ -38,6 +38,7 @@ func signatureGuardContext(requestID string) *gin.Context {
 	gin.SetMode(gin.TestMode)
 	c, _ := gin.CreateTestContext(httptest.NewRecorder())
 	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	c.Request.Header.Set("anthropic-version", "2023-06-01")
 	if requestID != "" {
 		c.Set(common.RequestIdKey, requestID)
 	}
@@ -75,6 +76,12 @@ func thinkingContentBlock(signature any, includeSignature bool) map[string]any {
 }
 
 func signatureRequest(messages ...dto.ClaudeMessage) *dto.ClaudeRequest {
+	// Claude 4.6+ rejects trailing assistant prefill; append a follow-up user turn
+	// so multi-turn thinking-signature replay tests represent valid conversations
+	// while keeping all prior message indices unchanged.
+	if len(messages) > 0 && strings.EqualFold(messages[len(messages)-1].Role, "assistant") {
+		messages = append(messages, userSignatureMessage())
+	}
 	return &dto.ClaudeRequest{
 		Model:    "claude-opus-4-8",
 		Messages: messages,
@@ -441,20 +448,21 @@ func TestPureClaudeSignatureGuardEnforceResponseBody(t *testing.T) {
 	c := signatureGuardContext("req-signature-guard-1")
 	common.SetContextKey(c, constant.ContextKeyChannelSetting, dto.ChannelSettings{PureClaude: true})
 	sanitized := PreparePureClaudeErrorResponse(c, apiErr, types.RelayFormatClaude)
-	assert.Same(t, apiErr, sanitized, "local signature-guard error must not be replaced by sanitization")
+	require.NotSame(t, apiErr, sanitized, "local signature-guard error should be cloned when appending platform request id")
+	assert.Equal(t, signatureGuardErrorMessage(1, 0), apiErr.ToClaudeError().Message, "original error must remain unmutated")
 
-	body := ClaudeErrorResponseBody(sanitized, "req-signature-guard-1")
+	body := ClaudeErrorResponseBody(sanitized, "req_01sanitized")
 	raw, marshalErr := json.Marshal(body)
 	require.NoError(t, marshalErr)
 
 	var parsed map[string]any
 	require.NoError(t, json.Unmarshal(raw, &parsed))
 	assert.Equal(t, "error", parsed["type"])
-	assert.Equal(t, "req-signature-guard-1", parsed["request_id"])
+	assert.Equal(t, "req_01sanitized", parsed["request_id"])
 	errorObj, ok := parsed["error"].(map[string]any)
 	require.True(t, ok)
 	assert.Equal(t, "invalid_request_error", errorObj["type"])
-	assert.Equal(t, signatureGuardErrorMessage(1, 0), errorObj["message"])
+	assert.Equal(t, signatureGuardErrorMessage(1, 0)+" (request id: req-signature-guard-1)", errorObj["message"])
 }
 
 // TestPureClaudeSignatureGuardOpenAIFormatNotChecked verifies OpenAI-format

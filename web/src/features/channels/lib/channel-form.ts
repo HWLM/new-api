@@ -41,7 +41,11 @@ import {
   normalizeEnforceMaxTokensThreshold,
 } from './enforce-max-tokens'
 import {
+  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+  DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   DEFAULT_TEST_ROUTE_RULES,
+  normalizeTestRouteJudgePromptForStorage,
+  normalizeTestRouteJudgeThreshold,
   normalizeTestRouteRulesForStorage,
 } from './test-route-rules'
 
@@ -293,11 +297,17 @@ export const channelFormSchema = z
     claude_id_sanitization: z.boolean().optional(),
     identity_override: z.boolean().optional(),
     signature_guard: z.enum(['off', 'observe', 'enforce']).optional(),
+    use_db_claude_signature: z.boolean().optional(),
+    save_claude_signature: z.boolean().optional(),
     enforce_max_tokens: z.boolean().optional(),
     enforce_max_tokens_threshold: z.number().optional(),
     test_route_enabled: z.boolean().optional(),
     test_route_channel_id: z.number().int().optional(),
+    test_route_fallback_on_error: z.boolean().optional(),
     test_route_rules: z.string().optional(),
+    test_route_judge_enabled: z.boolean().optional(),
+    test_route_judge_prompt: z.string().optional(),
+    test_route_judge_threshold: z.number().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
     // Type-specific settings (stored in settings JSON)
@@ -509,6 +519,30 @@ export const channelFormSchema = z
         ERROR_MESSAGES.INVALID_TEST_ROUTE_CHANNEL
       )
     }
+
+    if (data.test_route_judge_enabled === true) {
+      const threshold = data.test_route_judge_threshold
+      if (
+        threshold != null &&
+        (Number.isNaN(threshold) || threshold <= 0 || threshold > 1)
+      ) {
+        addRequiredIssue(
+          ctx,
+          'test_route_judge_threshold',
+          ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_THRESHOLD
+        )
+      }
+      if (
+        typeof data.test_route_judge_prompt === 'string' &&
+        [...data.test_route_judge_prompt.trim()].length > 8000
+      ) {
+        addRequiredIssue(
+          ctx,
+          'test_route_judge_prompt',
+          ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_PROMPT
+        )
+      }
+    }
   })
 
 export type ChannelFormValues = z.infer<typeof channelFormSchema>
@@ -556,11 +590,17 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   claude_id_sanitization: false,
   identity_override: false,
   signature_guard: 'off',
+  use_db_claude_signature: false,
+  save_claude_signature: false,
   enforce_max_tokens: ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
   enforce_max_tokens_threshold: ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
   test_route_enabled: false,
   test_route_channel_id: 0,
+  test_route_fallback_on_error: false,
   test_route_rules: DEFAULT_TEST_ROUTE_RULES,
+  test_route_judge_enabled: false,
+  test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+  test_route_judge_threshold: DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   system_prompt: '',
   system_prompt_override: false,
   // Type-specific settings
@@ -624,13 +664,19 @@ export function transformChannelToFormDefaults(
     claude_id_sanitization: false,
     identity_override: false,
     signature_guard: 'off' as 'off' | 'observe' | 'enforce',
+    use_db_claude_signature: false,
+    save_claude_signature: false,
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
       ENFORCE_MAX_TOKENS_DEFAULT_ENABLED,
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
       ENFORCE_MAX_TOKENS_DEFAULT_LIMIT,
     test_route_enabled: false,
     test_route_channel_id: 0,
+    test_route_fallback_on_error: false,
     test_route_rules: DEFAULT_TEST_ROUTE_RULES,
+    test_route_judge_enabled: false,
+    test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+    test_route_judge_threshold: DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
     system_prompt: '',
     system_prompt_override: false,
   }
@@ -658,6 +704,8 @@ export function transformChannelToFormDefaults(
           parsed.signature_guard === 'enforce'
             ? (parsed.signature_guard as 'observe' | 'enforce')
             : 'off',
+        use_db_claude_signature: parsed.use_db_claude_signature === true,
+        save_claude_signature: parsed.save_claude_signature === true,
         [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
           parsed[ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled] === true,
         [ENFORCE_MAX_TOKENS_SETTING_KEYS.threshold]:
@@ -666,11 +714,21 @@ export function transformChannelToFormDefaults(
           ),
         test_route_enabled: parsed.test_route_enabled || false,
         test_route_channel_id: parsed.test_route_channel_id || 0,
+        test_route_fallback_on_error: parsed.test_route_fallback_on_error === true,
         test_route_rules:
           typeof parsed.test_route_rules === 'string' &&
           parsed.test_route_rules.length > 0
             ? parsed.test_route_rules
             : DEFAULT_TEST_ROUTE_RULES,
+        test_route_judge_enabled: parsed.test_route_judge_enabled === true,
+        test_route_judge_prompt:
+          typeof parsed.test_route_judge_prompt === 'string' &&
+          parsed.test_route_judge_prompt.trim().length > 0
+            ? parsed.test_route_judge_prompt
+            : DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+        test_route_judge_threshold: normalizeTestRouteJudgeThreshold(
+          parsed.test_route_judge_threshold
+        ),
         system_prompt: parsed.system_prompt || '',
         system_prompt_override: parsed.system_prompt_override || false,
       }
@@ -899,6 +957,8 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
     claude_id_sanitization: formData.claude_id_sanitization === true,
     identity_override: formData.identity_override === true,
     signature_guard: formData.signature_guard || 'off',
+    use_db_claude_signature: formData.use_db_claude_signature === true,
+    save_claude_signature: formData.save_claude_signature === true,
     // 表单里显示的值原样写入，不因取默认值而省略，
     // 保证界面所见与后端读到的阈值一致。
     [ENFORCE_MAX_TOKENS_SETTING_KEYS.enabled]:
@@ -907,9 +967,22 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.enforce_max_tokens_threshold,
     test_route_enabled: formData.test_route_enabled || false,
     test_route_channel_id: formData.test_route_channel_id || 0,
+    test_route_fallback_on_error:
+      formData.test_route_fallback_on_error === true,
     test_route_rules: normalizeTestRouteRulesForStorage(
       formData.test_route_rules ?? ''
     ),
+    test_route_judge_enabled: formData.test_route_judge_enabled === true,
+    test_route_judge_prompt: normalizeTestRouteJudgePromptForStorage(
+      formData.test_route_judge_prompt ?? ''
+    ),
+    ...(formData.test_route_judge_threshold != null &&
+    !Number.isNaN(formData.test_route_judge_threshold) &&
+    formData.test_route_judge_threshold > 0 &&
+    formData.test_route_judge_threshold <= 1 &&
+    formData.test_route_judge_threshold !== DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+      ? { test_route_judge_threshold: formData.test_route_judge_threshold }
+      : {}),
     system_prompt: formData.system_prompt || '',
     system_prompt_override: formData.system_prompt_override || false,
   }

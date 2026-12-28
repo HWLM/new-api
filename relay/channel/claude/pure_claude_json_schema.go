@@ -560,9 +560,10 @@ type pureClaudeStreamReduction struct {
 	text            string
 	toolUseName     string
 	toolInput       string
-	inputTokens     int
-	outputTokens    int
-	cacheRead       int
+	inputTokens         int
+	outputTokens        int
+	outputTokensDetails *dto.ClaudeOutputTokensDetails
+	cacheRead           int
 	cacheCreation   int
 	cacheCreation5m int
 	cacheCreation1h int
@@ -649,8 +650,14 @@ func reduceClaudeStream(events []string) *pureClaudeStreamReduction {
 			}
 			pendingThinking = false
 		case "message_delta":
-			if ev.Usage != nil && ev.Usage.OutputTokens > 0 {
-				r.outputTokens = ev.Usage.OutputTokens
+			if ev.Usage != nil {
+				if ev.Usage.OutputTokens > 0 {
+					r.outputTokens = ev.Usage.OutputTokens
+				}
+				if ev.Usage.OutputTokensDetails != nil {
+					details := *ev.Usage.OutputTokensDetails
+					r.outputTokensDetails = &details
+				}
 			}
 		}
 	}
@@ -767,6 +774,7 @@ func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *r
 	}
 
 	reduced := reduceClaudeStream(events)
+	captureClaudeSignaturesFromStreamReduction(info, reduced)
 
 	var compact string
 	if reduced.toolUseName == pureClaudeJSONSchemaToolName && reduced.toolInput != "" {
@@ -795,6 +803,7 @@ func pureClaudeStreamWithJSONSchema(c *gin.Context, resp *http.Response, info *r
 	}
 
 	applyKiroClaudeCacheToStreamReduction(info, reduced)
+	applyClaudeDBSignatureToStreamReduction(c, info, reduced)
 	populateClaudeInfoForJSONSchemaStream(info, claudeInfo, reduced)
 
 	detectPureClaudeIdentityOverride(c, info, pureClaudeIdentityStructuredStreamText(reduced, compact), reduced.model)
@@ -822,6 +831,7 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 		}
 		if info.RelayFormat == types.RelayFormatClaude {
 			data = SanitizeClaudeStreamEventData(c, info, data)
+			data = stripPureClaudePrivateUsageFields(info, data)
 			helper.ClaudeChunkData(c, ev.resp, data)
 			return nil
 		}
@@ -891,7 +901,7 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 	}
 
 	// merged JSON text block
-	index := 0
+	index := nextClaudeStreamBlockIndex(r.thinking)
 	emptyText := ""
 	text := compactJSON
 	if err := emit(claudeEmitEvent{resp: dto.ClaudeResponse{
@@ -931,8 +941,11 @@ func replayCanonicalClaudeStream(c *gin.Context, info *relaycommon.RelayInfo, r 
 			usage.CacheCreation = &cacheCreation
 		}
 		deltaResp.Usage = usage
-	} else if r.outputTokens > 0 {
-		deltaResp.Usage = &dto.ClaudeUsage{OutputTokens: r.outputTokens}
+	} else if r.outputTokens > 0 || r.outputTokensDetails != nil {
+		deltaResp.Usage = &dto.ClaudeUsage{
+			OutputTokens:        r.outputTokens,
+			OutputTokensDetails: r.outputTokensDetails,
+		}
 	}
 	if err := emit(claudeEmitEvent{resp: deltaResp}); err != nil {
 		return err
