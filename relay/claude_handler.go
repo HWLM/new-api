@@ -44,6 +44,13 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewError(fmt.Errorf("failed to copy request to ClaudeRequest: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
+	stripTestRouteThinking := claudechannel.ShouldStripTestRouteThinking(c, info)
+	if stripTestRouteThinking {
+		if claudechannel.StripClaudeRequestThinkingBlocks(request) {
+			logger.LogInfo(c, fmt.Sprintf("test route: stripped historical thinking blocks for target channel %d", info.ChannelId))
+		}
+	}
+
 	// 记录调用方显式传的 max_tokens（未传则为 0），供 enforce-max-tokens 截断用。
 	// 必须在应用默认 max_tokens 之前记录，否则无法区分「调用方传了短预算」和「没传」。
 	if request.MaxTokens != nil && *request.MaxTokens > 0 {
@@ -178,14 +185,20 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
-		if claudechannel.ClaudeIDSanitizationEnabled(info) && info.RelayFormat == types.RelayFormatClaude {
+		needRawMutation := stripTestRouteThinking || (claudechannel.ClaudeIDSanitizationEnabled(info) && info.RelayFormat == types.RelayFormatClaude)
+		if needRawMutation {
 			rawBody, err := storage.Bytes()
 			if err != nil {
 				return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 			}
-			restored := claudechannel.RestoreClaudeRequestToolIDs(c, info, rawBody)
-			info.UpstreamRequestBodySize = int64(len(restored))
-			requestBody = bytes.NewReader(restored)
+			if stripTestRouteThinking {
+				rawBody, _ = claudechannel.StripClaudeRawBodyThinkingBlocks(rawBody)
+			}
+			if claudechannel.ClaudeIDSanitizationEnabled(info) && info.RelayFormat == types.RelayFormatClaude {
+				rawBody = claudechannel.RestoreClaudeRequestToolIDs(c, info, rawBody)
+			}
+			info.UpstreamRequestBodySize = int64(len(rawBody))
+			requestBody = bytes.NewReader(rawBody)
 		} else {
 			info.UpstreamRequestBodySize = storage.Size()
 			requestBody = common.ReaderOnly(storage)

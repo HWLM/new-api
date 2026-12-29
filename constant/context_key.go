@@ -123,6 +123,11 @@ const (
 	ContextKeyFallbackFromChannelName ContextKey = "fallback_from_channel_name"
 	ContextKeyFallbackFromGroup       ContextKey = "fallback_from_group"
 
+	// ContextKeyTestRouteStripThinkingTargetChannelId stores the redirected test-route
+	// target channel ID when the original channel enables test_route_strip_thinking_signature
+	// on regex/Jev redirects.
+	ContextKeyTestRouteStripThinkingTargetChannelId ContextKey = "test_route_strip_thinking_target_channel_id"
+
 	ContextKeyLocalCountTokens ContextKey = "local_count_tokens"
 
 	ContextKeySystemPromptOverride ContextKey = "system_prompt_override"

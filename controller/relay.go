@@ -312,13 +312,6 @@ func Relay(c *gin.Context, relayFormat types.RelayFormat) {
 
 		processChannelError(c, *types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey, common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()), newAPIError)
 
-		// pure_claude test route: the redirected target channel failed, send the
-		// request back to the original channel. This is not a regular retry, so it
-		// does not use up a retry attempt.
-		if middleware.ShouldFallbackToTestRouteOriginal(c, channel.Id, newAPIError) {
-			retryParam.ResetRetryNextTry()
-			continue
-		}
 		// test route error fallback: the original channel failed on a normal request
 		// and test_route_fallback_on_error is enabled; retry once on the configured
 		// target channel even when global RetryTimes == 0 or channel affinity skips
@@ -409,13 +402,6 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 			AutoBan: &autoBanInt,
 		}, nil
 	}
-	// pure_claude test route fallback: the target channel failed, go back to the
-	// original channel for this attempt instead of a random one.
-	if fallbackID := middleware.TakeTestRouteFallbackChannelID(c); fallbackID > 0 {
-		if channel, fallbackErr := setupTestRouteFallbackChannel(c, info, fallbackID); channel != nil || fallbackErr != nil {
-			return channel, fallbackErr
-		}
-	}
 	channel, selectGroup, err := service.CacheGetRandomSatisfiedChannel(retryParam)
 	if err != nil {
 		// 授权/定价分组配置读不到是可重试的服务端故障：标成可重试，
@@ -449,11 +435,11 @@ func getChannel(c *gin.Context, info *relaycommon.RelayInfo, retryParam *service
 	return channel, nil
 }
 
-// setupTestRouteFallbackChannel re-selects the original channel of a redirected
-// test request after the target channel failed. The channel is set up exactly like
-// a regular retry (same context keys, so the original channel's own settings,
-// including pure_claude, apply). When the original channel is no longer enabled it
-// returns (nil, nil) so the caller falls through to the normal channel selection.
+// setupTestRouteFallbackChannel selects the configured fallback channel for a
+// one-shot test-route error fallback attempt. The channel is set up like a regular
+// retry (same context keys, so the fallback channel's own settings apply). When the
+// channel is no longer enabled it returns (nil, nil) so the caller falls through to
+// normal channel selection.
 func setupTestRouteFallbackChannel(c *gin.Context, info *relaycommon.RelayInfo, channelID int) (*model.Channel, *types.NewAPIError) {
 	channel, err := model.CacheGetChannel(channelID)
 	if err != nil || channel == nil || channel.Status != common.ChannelStatusEnabled {
@@ -725,14 +711,6 @@ func RelayTask(c *gin.Context) {
 				*types.NewChannelError(channel.Id, channel.Type, channel.Name, channel.ChannelInfo.IsMultiKey,
 					common.GetContextKeyString(c, constant.ContextKeyChannelKey), channel.GetAutoBan()),
 				types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode))
-		}
-
-		// pure_claude test route: fall back to the original channel once when the
-		// redirected target channel failed (does not use up a retry attempt).
-		if !taskErr.LocalError && middleware.ShouldFallbackToTestRouteOriginal(c, channel.Id,
-			types.NewOpenAIError(taskErr.Error, types.ErrorCodeBadResponseStatusCode, taskErr.StatusCode)) {
-			retryParam.ResetRetryNextTry()
-			continue
 		}
 
 		if !shouldRetryTaskRelay(c, channel.Id, taskErr, common.RetryTimes-retryParam.GetRetry()) {

@@ -535,9 +535,7 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 		return channel
 	}
 	logger.LogInfo(c, fmt.Sprintf("test route: user=%d model=%q redirected from channel %d to channel %d (by=%s)", c.GetInt("id"), modelName, channel.Id, target.Id, matchedBy))
-	// Remember the original channel so the relay loop can fall back to it when
-	// the target fails (see ShouldFallbackFromTestRouteTarget).
-	markTestRouteRedirect(c, channel.Id, target.Id)
+	markTestRouteStripThinking(c, target.Id, settings.TestRouteStripThinkingSignature)
 	return target
 }
 
