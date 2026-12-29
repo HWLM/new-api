@@ -755,38 +755,35 @@ func emptyDateSeries(f *chartFilter) []rechargeTrendRow {
 	return rows
 }
 
-// aggregateRechargeByDateFromLogs 从 logs 表按天聚合充值金额（有 user 过滤时用）。
-// 历史范围 [startDate, histEnd]，按 created_at 的本地日期 GROUP BY。
+// aggregateRechargeByDateFromLogs 按天取管理员充值金额（¥），有 user 过滤时用。
+// 历史范围 [startDate, histEnd]，按 vip_daily_consumption.recharge_amount 逐日读出。
 //
-// 注：跨 DB 的日期函数差异较大（MySQL FROM_UNIXTIME、PostgreSQL to_timestamp、SQLite date(...)）。
-// 这里直接在内存里按时间戳分桶，避免 SQL 方言问题。
+// 原先整段扫历史 logs（type=manage + operation_type=额度 + quota_type=充值）聚合，
+// 30 天前的数据清理后热表已无历史，且全量扫描代价高；vip_daily_consumption 的
+// recharge_amount 由 00:10 定时任务按同一口径（user_id > 0、operation_type=额度、
+// quota_type=充值）逐日落盘，直接读日表即可，不查冷表。
 func aggregateRechargeByDateFromLogs(f *chartFilter, histEnd string) (map[string]float64, error) {
 	result := make(map[string]float64)
-	loc := time.Now().Location()
-	end, _ := time.ParseInLocation("2006-01-02", histEnd, loc)
-	histEndTs := end.Add(24 * time.Hour).Add(-time.Nanosecond).Unix()
-
-	tx := model.LOG_DB.Model(&model.Log{}).
-		Where("type = ?", model.LogTypeManage).
-		Where("operation_type = ?", model.OperationTypeQuota).
-		Where("quota_type = ?", model.QuotaTypeRecharge).
-		Where("user_id > 0").
-		Where("created_at >= ? AND created_at <= ?", f.startTs, histEndTs).
-		Where("recharge_input_amount IS NOT NULL")
+	if f.userIds != nil && len(f.userIds) == 0 {
+		return result, nil
+	}
+	type row struct {
+		StatDate       string
+		RechargeAmount float64 `gorm:"column:recharge_amount"`
+	}
+	var rows []row
+	tx := model.DB.Model(&model.VipDailyConsumption{}).
+		Where("stat_date >= ? AND stat_date <= ?", f.startDate, histEnd)
 	if f.userIds != nil {
 		tx = tx.Where("user_id IN ?", f.userIds)
 	}
-	type row struct {
-		CreatedAt int64
-		Amount    float64
-	}
-	var rows []row
-	if err := tx.Select("created_at, COALESCE(recharge_input_amount, 0) AS amount").Scan(&rows).Error; err != nil {
+	if err := tx.Select("stat_date, COALESCE(SUM(recharge_amount), 0) AS recharge_amount").
+		Group("stat_date").
+		Scan(&rows).Error; err != nil {
 		return nil, err
 	}
 	for _, r := range rows {
-		date := time.Unix(r.CreatedAt, 0).In(loc).Format("2006-01-02")
-		result[date] += r.Amount
+		result[r.StatDate] = r.RechargeAmount
 	}
 	return result, nil
 }

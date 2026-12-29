@@ -36,6 +36,8 @@ import type {
   GetLogsParams,
   GetLogsResponse,
   FetchLogsConfig,
+  LogCursor,
+  LogCursorDirection,
   GetMidjourneyLogsParams,
   GetTaskLogsParams,
   UsageLogAccessScope,
@@ -71,6 +73,24 @@ export function getLogTypeConfig(type: number) {
  */
 export function isPerCallBilling(modelPrice?: number): boolean {
   return (modelPrice ?? 0) > 0
+}
+
+// 历史明细单次最多 31 天（方案 §9）。热窗内（最近 30 个自然日）查询不受此限，
+// 只有查询窗早于热窗起点（今天 00:00 - 29 天）且跨度超过 31 天时才需要提示缩小范围/走导出。
+export const HISTORY_DETAIL_MAX_RANGE_DAYS = 31
+
+export function isHistoricalDetailRangeTooWide(
+  start: Date,
+  end: Date,
+  now: Date = new Date()
+): boolean {
+  const todayStart = new Date(now)
+  todayStart.setHours(0, 0, 0, 0)
+  const hotStart = new Date(todayStart)
+  hotStart.setDate(hotStart.getDate() - 29)
+  if (start.getTime() >= hotStart.getTime()) return false
+  const rangeMs = end.getTime() - start.getTime()
+  return rangeMs > HISTORY_DETAIL_MAX_RANGE_DAYS * 24 * 3600 * 1000
 }
 
 /**
@@ -159,13 +179,16 @@ export function buildApiParams(config: {
   searchParams: Record<string, unknown>
   columnFilters?: Array<{ id: string; value: unknown }>
   accessScope: UsageLogAccessScope
+  cursor?: LogCursor | null
+  direction?: LogCursorDirection
 }): GetLogsParams {
   const {
-    page,
     pageSize,
     searchParams,
     columnFilters = [],
     accessScope,
+    cursor,
+    direction,
   } = config
   const isAdmin = accessScope === 'admin'
   const canFilterUsername = accessScope !== 'user'
@@ -186,10 +209,16 @@ export function buildApiParams(config: {
     return undefined
   }
 
-  // Build base params from search params
+  // 游标分页：不再发送旧 page 参数；page_size 复用为每页条数。
   const params: GetLogsParams = {
-    p: page,
     page_size: pageSize,
+    ...(cursor
+      ? {
+          cursor_created_at: cursor.created_at,
+          cursor_id: cursor.id,
+          direction: direction ?? 'next',
+        }
+      : {}),
     ...(searchParams.type ? { type: processType(searchParams.type) } : {}),
     ...(searchParams.model ? { model_name: String(searchParams.model) } : {}),
     ...(searchParams.token ? { token_name: String(searchParams.token) } : {}),
@@ -267,6 +296,8 @@ export async function fetchLogsByCategory(
       searchParams,
       columnFilters,
       accessScope,
+      cursor: config.cursor,
+      direction: config.direction,
     })
     return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
   }

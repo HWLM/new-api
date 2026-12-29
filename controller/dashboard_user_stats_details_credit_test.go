@@ -218,3 +218,67 @@ func callDetailsSingleDay(t *testing.T, date string) []detailsDailyRow {
 	require.True(t, body.Success, w.Body.String())
 	return body.Data.Rows
 }
+
+// setupRepairTestDB 为 /api/user_stats/repair_tokens（RG-03）准备最小库：
+// logs + vip 聚合表 + daily_summary，供热窗内日期真正走完重算落盘路径。
+func setupRepairTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	common.RedisEnabled = false
+	model.InitColumnRefs()
+
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	model.DB = db
+	model.LOG_DB = db
+	require.NoError(t, db.AutoMigrate(
+		&model.User{}, &model.Log{}, &model.VipDailyConsumption{},
+		&model.VipHourlyConsumption{}, &model.DailySummary{}, &model.CreditLogSnapshot{},
+	))
+	t.Cleanup(func() {
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	return db
+}
+
+func callRepairTokens(t *testing.T, startDate, endDate string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/user_stats/repair_tokens",
+		strings.NewReader(fmt.Sprintf(`{"start_date":%q,"end_date":%q}`, startDate, endDate)))
+	c.Request.Header.Set("Content-Type", "application/json")
+	RepairUserStatsTokens(c)
+	return w
+}
+
+// RG-03 · repair 热窗限制：start_date 早于热窗(>30 天) 返回 400；
+// 热窗内日期允许重算（200 success）。
+func TestRepairUserStatsTokensRejectsOutsideHotWindow(t *testing.T) {
+	setupRepairTestDB(t)
+
+	loc := model.LogShanghaiLocation()
+	now := time.Now().In(loc)
+	today := now.Format("2006-01-02")
+	hotBoundary := now.AddDate(0, 0, -29).Format("2006-01-02") // hotStart = 今天 00:00 - 29 天
+	outside := now.AddDate(0, 0, -31).Format("2006-01-02")     // 早于热窗
+
+	// a) 早于热窗 → 400「only dates within the last 30 days」
+	w := callRepairTokens(t, outside, today)
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "only dates within the last 30 days")
+
+	// b) 热窗内日期 → 允许重算，返回 200 success
+	w2 := callRepairTokens(t, hotBoundary, today)
+	assert.Equal(t, http.StatusOK, w2.Code, w2.Body.String())
+	var body struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(w2.Body.Bytes(), &body))
+	assert.True(t, body.Success, w2.Body.String())
+}

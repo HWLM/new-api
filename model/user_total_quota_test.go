@@ -7,7 +7,7 @@ import (
 	"github.com/stretchr/testify/require"
 )
 
-func TestFillUsersTotalQuotaInitializesLegacyValueOnce(t *testing.T) {
+func TestFillUsersTotalQuotaDoesNotPersistApproximation(t *testing.T) {
 	truncateTables(t)
 
 	users := []*User{
@@ -15,25 +15,21 @@ func TestFillUsersTotalQuotaInitializesLegacyValueOnce(t *testing.T) {
 		{Id: 102, Username: "unused-user", AffCode: "unused-102", Quota: 4000},
 	}
 	require.NoError(t, DB.Create(users).Error)
+	// 历史 logs 行不应再被在线聚合（冷热分层后不查冷表、不聚合历史 logs，方案 §8 第 10 条）
 	require.NoError(t, LOG_DB.Create([]Log{
 		{UserId: 101, Type: LogTypeConsume, Quota: 5000},
 		{UserId: 101, Type: LogTypeRefund, Quota: 2000},
 	}).Error)
 
 	require.NoError(t, FillUsersTotalQuota(users))
-	require.NotNil(t, users[0].TotalQuota)
-	require.NotNil(t, users[1].TotalQuota)
-	assert.EqualValues(t, 10000, *users[0].TotalQuota)
-	assert.EqualValues(t, 4000, *users[1].TotalQuota)
-
-	require.NoError(t, LOG_DB.Create(&Log{UserId: 101, Type: LogTypeConsume, Quota: 1000}).Error)
-	require.NoError(t, FillUsersTotalQuota(users))
-	assert.EqualValues(t, 10000, *users[0].TotalQuota)
+	// 缺失 total_quota 时保持 NULL、不落库 quota+used_quota 近似值（口径与旧 logs 净额不同，
+	// 落库后不再修正会永久偏差）。
+	assert.Nil(t, users[0].TotalQuota)
+	assert.Nil(t, users[1].TotalQuota)
 
 	var persistedTotal *int64
 	require.NoError(t, DB.Model(&User{}).Where("id = ?", 101).Select("total_quota").Scan(&persistedTotal).Error)
-	require.NotNil(t, persistedTotal)
-	assert.EqualValues(t, 10000, *persistedTotal)
+	assert.Nil(t, persistedTotal, "缺失 total_quota 不应被写入近似值")
 }
 
 func TestQuotaConsumptionAndRefundDoNotChangePersistedTotal(t *testing.T) {

@@ -395,9 +395,19 @@ export interface TaskLog {
 // Common Log Types
 // ============================================================================
 
+export type LogCursor = {
+  created_at: number
+  id: number
+}
+
+export type LogCursorDirection = 'next' | 'prev'
+
 export interface GetLogsParams {
   p?: number
   page_size?: number
+  cursor_created_at?: number
+  cursor_id?: number
+  direction?: LogCursorDirection
   type?: number
   username?: string
   token_name?: string
@@ -418,6 +428,9 @@ export interface GetLogsResponse {
     total: number
     page: number
     page_size: number
+    has_more?: boolean
+    next_cursor?: LogCursor | null
+    prev_cursor?: LogCursor | null
   }
 }
 
@@ -480,6 +493,9 @@ export interface FetchLogsConfig {
   pageSize: number
   searchParams: Record<string, unknown>
   columnFilters: Array<{ id: string; value: unknown }>
+  /** 游标分页：当前页锚点（空表示第一页） */
+  cursor?: LogCursor | null
+  direction?: LogCursorDirection
 }
 
 // ============================================================================

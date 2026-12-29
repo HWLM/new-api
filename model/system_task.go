@@ -23,6 +23,10 @@ const (
 	SystemTaskTypeModelUpdate    = "model_update"
 	SystemTaskTypeMidjourneyPoll = "midjourney_poll"
 	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
+
+	// 日志冷热分层改造新增的每日任务类型（方案 §10 / §11 / §12）。
+	SystemTaskTypeLogStatsDailyRefresh = "log_stats_daily_refresh"
+	SystemTaskTypeLogHotCleanup        = "log_hot_cleanup"
 )
 
 var ErrSystemTaskLockLost = errors.New("system task lock lost")

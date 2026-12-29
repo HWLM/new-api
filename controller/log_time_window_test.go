@@ -4,6 +4,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/QuantumNous/new-api/model"
 	"github.com/stretchr/testify/assert"
 )
 
@@ -11,7 +12,8 @@ import (
 // 没有这层兜底，空窗口的 count 与聚合会退化成全表扫描。
 func TestDefaultLogTimeWindow(t *testing.T) {
 	now := time.Now()
-	todayStart := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+	// 默认窗口起点统一按业务时区 Asia/Shanghai 取今天 00:00，不依赖服务器本地时区。
+	todayStart := model.LogDayStartUnix(now.Unix())
 
 	start, end, realtime := defaultLogTimeWindow(0, 0)
 	assert.Equal(t, todayStart, start, "start 缺省应为今天 00:00")

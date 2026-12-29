@@ -191,6 +191,9 @@ func RunUsageLogExportTask(ctx context.Context, task *model.SystemTask, runnerID
 		return err
 	}
 
+	// 任务开始时固定一次「现在」，整任务按它路由热/冷表：长导出跨上海午夜时不会中途
+	// 切换 hotStart，也不会把一个日期先按热表、后又按冷表读而漏/重行。
+	exportNow := time.Now()
 	files := make([]usageLogExportArchiveFile, 0, len(dayRanges))
 	totalRows := int64(0)
 	totalFiles := 0
@@ -206,6 +209,7 @@ func RunUsageLogExportTask(ctx context.Context, task *model.SystemTask, runnerID
 			dayRange,
 			loc,
 			locLabel,
+			exportNow,
 		)
 		if err != nil {
 			return err
@@ -289,11 +293,10 @@ func updateUsageLogExportState(taskID string, runnerID string, state UsageLogExp
 	return model.UpdateSystemTaskState(taskID, runnerID, state)
 }
 
+// usageLogExportLocation 返回导出按自然日分桶使用的时区：统一用业务时区 Asia/Shanghai，
+// 与冷热路由 hotStart / 清理日界保持同一口径，不再依赖 tzdata 里的 Asia/Taipei 或服务器 time.Local。
 func usageLogExportLocation() (*time.Location, string) {
-	loc, err := time.LoadLocation("Asia/Taipei")
-	if err != nil {
-		return time.Local, time.Local.String()
-	}
+	loc := model.LogShanghaiLocation()
 	return loc, loc.String()
 }
 
@@ -323,14 +326,30 @@ func splitUsageLogExportDayRanges(startTimestamp, endTimestamp int64, loc *time.
 	return out
 }
 
+// usageLogExportTableForDay 返回导出该自然日应读取的表名：
+// 自然日起点落在热窗（>= hotStart）内查热表 logs；早于热窗的日期按冷表路由是否可用
+// 返回 logs_archive，否则回退 logs。now 显式传入，便于测试注入固定时钟；
+// 生产调用方传 time.Now()。
+func usageLogExportTableForDay(dayStart time.Time, now time.Time) string {
+	if dayStart.Unix() < model.LogHotStartUnix(now.Unix()) {
+		return model.LogHistoryReadTable()
+	}
+	return "logs"
+}
+
 func buildUsageLogExportFilesForDay(
 	ctx context.Context,
 	payload UsageLogExportTaskPayload,
 	dayRange usageLogExportDayRange,
 	loc *time.Location,
 	locLabel string,
+	now time.Time,
 ) ([]usageLogExportArchiveFile, int64, error) {
-	baseTx, err := buildUsageLogExportQuery(payload, dayRange.dayStart.Unix(), dayRange.dayEnd.Unix())
+	// 按自然日路由：热窗内查热表 logs；早于热窗的日期在冷表路由开启时查 logs_archive，
+	// 否则回退 logs（非 PG / 开关关闭保持单表）。now 由任务入口固定后透传。
+	dayStartUnix := dayRange.dayStart.Unix()
+	tableName := usageLogExportTableForDay(dayRange.dayStart, now)
+	baseTx, err := buildUsageLogExportQuery(tableName, payload, dayStartUnix, dayRange.dayEnd.Unix())
 	if err != nil {
 		return nil, 0, err
 	}
@@ -404,9 +423,12 @@ func buildUsageLogExportFilesForDay(
 	return files, totalRows, nil
 }
 
-func buildUsageLogExportQuery(payload UsageLogExportTaskPayload, startTimestamp, endTimestamp int64) (*gorm.DB, error) {
+func buildUsageLogExportQuery(tableName string, payload UsageLogExportTaskPayload, startTimestamp, endTimestamp int64) (*gorm.DB, error) {
 	if model.LOG_DB == nil {
 		return nil, fmt.Errorf("log database is not initialized")
+	}
+	if tableName == "" {
+		tableName = "logs"
 	}
 
 	groupCol := usageLogExportQualifiedLogGroupCol()
@@ -424,8 +446,14 @@ func buildUsageLogExportQuery(payload UsageLogExportTaskPayload, startTimestamp,
 		"logs.quota",
 		"logs.other",
 	}, ", ")
-	tx := model.LOG_DB.Model(&model.Log{}).
-		Select(selectColumns).
+	var tx *gorm.DB
+	if tableName == "logs" {
+		tx = model.LOG_DB.Model(&model.Log{})
+	} else {
+		// 冷表以别名 logs 参与查询，复用下面所有 logs.* 前缀的筛选与排序。
+		tx = model.LOG_DB.Table(tableName + " AS logs")
+	}
+	tx = tx.Select(selectColumns).
 		Where("logs.type IN ?", model.NetQuotaSumTypes()).
 		Where("logs.created_at >= ? AND logs.created_at < ?", startTimestamp, endTimestamp)
 
@@ -1133,7 +1161,7 @@ func formatExportTimestamp(ts int64, loc *time.Location) string {
 		return ""
 	}
 	if loc == nil {
-		loc = time.Local
+		loc = model.LogShanghaiLocation()
 	}
 	return time.Unix(ts, 0).In(loc).Format("2006-01-02 15:04:05")
 }

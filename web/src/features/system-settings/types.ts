@@ -363,6 +363,7 @@ export type OperationsSettings = {
   WorkerAllowHttpImageRequestEnabled: boolean
   OpenAPIToken: string
   LogConsumeEnabled: boolean
+  log_archive_read_enabled: boolean
   'performance_setting.disk_cache_enabled': boolean
   'performance_setting.disk_cache_threshold_mb': number
   'performance_setting.disk_cache_max_size_mb': number

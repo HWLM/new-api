@@ -12,12 +12,10 @@ import (
 )
 
 // defaultLogTimeWindow 给统计与列表接口补默认时间窗：start 缺省取「今天 00:00」，
-// end 缺省取「现在」（容器时区即业务时区 Asia/Shanghai）。
+// end 缺省取「现在」（默认时间窗起点统一按业务时区 Asia/Shanghai 计算）。
 //
 // 不做这层兜底，start/end 都为 0 的 count 与聚合等于全表扫描：
 // 线上单条 logs count 因此跑到 63 秒，统计卡 152 秒。
-// defaultLogTimeWindow 给统计与列表接口补默认时间窗：start 缺省取「今天 00:00」，
-// end 缺省取「现在」（容器时区即业务时区 Asia/Shanghai）。
 //
 // 第三个返回值 realtimeWindow 表示这是不是「实时窗口」：end 没传、或者落在现在及以后
 // 都算——前端日志页的默认参数会显式带 end = now + 1h，只看 end == 0 会永远判不成实时窗口，
@@ -26,13 +24,51 @@ import (
 func defaultLogTimeWindow(startTimestamp, endTimestamp int64) (int64, int64, bool) {
 	now := time.Now()
 	if startTimestamp == 0 {
-		startTimestamp = time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, now.Location()).Unix()
+		// 统一按业务时区 Asia/Shanghai 取「今天 00:00」，不依赖服务器本地时区。
+		startTimestamp = model.LogDayStartUnix(now.Unix())
 	}
 	realtimeWindow := endTimestamp == 0 || endTimestamp >= now.Unix()
 	if endTimestamp == 0 {
 		endTimestamp = now.Unix()
 	}
 	return startTimestamp, endTimestamp, realtimeWindow
+}
+
+// logListCursorResponse 是日志列表游标分页的响应 data。
+// 保留 PageInfo 的 page/page_size/total/items 字段（旧前端兼容），并追加
+// has_more / next_cursor / prev_cursor（方案 §9）。
+type logListCursorResponse struct {
+	*common.PageInfo
+	HasMore    bool             `json:"has_more"`
+	NextCursor *model.LogCursor `json:"next_cursor"`
+	PrevCursor *model.LogCursor `json:"prev_cursor,omitempty"`
+}
+
+// parseLogCursorQuery 解析游标分页参数：cursor_created_at + cursor_id + direction。
+// 任一游标字段缺失（或非法）都视为第一页（返回 nil）。
+func parseLogCursorQuery(c *gin.Context) (*model.LogCursor, string) {
+	createdAt, _ := strconv.ParseInt(c.Query("cursor_created_at"), 10, 64)
+	cursorID, _ := strconv.Atoi(c.Query("cursor_id"))
+	if createdAt <= 0 || cursorID <= 0 {
+		return nil, ""
+	}
+	return &model.LogCursor{CreatedAt: createdAt, ID: cursorID}, c.Query("direction")
+}
+
+// respondUserLogsCursor 输出游标分页结果（结算汇率换算与 respondUserLogs 一致）。
+func respondUserLogsCursor(c *gin.Context, page *model.LogListPage, pageInfo *common.PageInfo) {
+	pageInfo.SetTotal(int(page.Total))
+	if active, rate := settlementUSDRate(c); active {
+		pageInfo.SetItems(convertLogsForSettlement(page.Items, rate))
+	} else {
+		pageInfo.SetItems(page.Items)
+	}
+	common.ApiSuccess(c, &logListCursorResponse{
+		PageInfo:   pageInfo,
+		HasMore:    page.HasMore,
+		NextCursor: page.NextCursor,
+		PrevCursor: page.PrevCursor,
+	})
 }
 
 func GetAllLogs(c *gin.Context) {
@@ -48,6 +84,17 @@ func GetAllLogs(c *gin.Context) {
 	group := c.Query("group")
 	requestId := c.Query("request_id")
 	upstreamRequestId := c.Query("upstream_request_id")
+	cursor, direction := parseLogCursorQuery(c)
+	// 新游标参数（或第一页）走游标分页；旧 page/page_size 深页仍走原 OFFSET 逻辑。
+	if cursor != nil || pageInfo.GetPage() <= 1 {
+		page, err := model.GetAllLogsByCursor(logType, startTimestamp, endTimestamp, modelName, username, tokenName, channel, group, requestId, upstreamRequestId, cursor, direction, pageInfo.GetPageSize())
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		respondUserLogsCursor(c, page, pageInfo)
+		return
+	}
 	logs, total, err := model.GetAllLogs(logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), channel, group, requestId, upstreamRequestId)
 	if err != nil {
 		common.ApiError(c, err)
@@ -89,6 +136,17 @@ func GetUserLogs(c *gin.Context) {
 	group := c.Query("group")
 	requestId := c.Query("request_id")
 	upstreamRequestId := c.Query("upstream_request_id")
+	cursor, direction := parseLogCursorQuery(c)
+	// 新游标参数（或第一页）走游标分页；旧 page/page_size 深页仍走原 OFFSET 逻辑。
+	if cursor != nil || pageInfo.GetPage() <= 1 {
+		page, err := model.GetUserLogsByCursor(userIds, logType, startTimestamp, endTimestamp, modelName, username, tokenName, group, requestId, upstreamRequestId, !isAdmin, cursor, direction, pageInfo.GetPageSize())
+		if err != nil {
+			common.ApiError(c, err)
+			return
+		}
+		respondUserLogsCursor(c, page, pageInfo)
+		return
+	}
 	logs, total, err := model.GetUserLogs(userIds, logType, startTimestamp, endTimestamp, modelName, username, tokenName, pageInfo.GetStartIdx(), pageInfo.GetPageSize(), group, requestId, upstreamRequestId, !isAdmin)
 	if err != nil {
 		common.ApiError(c, err)

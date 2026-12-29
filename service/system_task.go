@@ -85,6 +85,8 @@ func (logCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runner
 
 func init() {
 	RegisterSystemTaskHandler(logCleanupHandler{})
+	RegisterSystemTaskHandler(logStatsDailyRefreshHandler{})
+	RegisterSystemTaskHandler(logHotCleanupHandler{})
 }
 
 type LogCleanupPayload struct {
@@ -162,7 +164,107 @@ func StartSystemTaskRunner() {
 				runPass()
 			}
 		})
+		startSystemTaskDailyTrigger()
 	})
+}
+
+// 每日任务轻量触发器（方案 §12）：不改 ScheduledSystemTaskHandler 语义，
+// 在允许时间窗内创建当天的一次性任务，实际执行仍由 system_task 抢占与租约锁保障。
+// 窗口错过也会补建：refresh 任意时间（当天未建过即可）、cleanup 在 02:00–06:00 内。
+const (
+	systemTaskDailyTriggerInterval = 30 * time.Second
+
+	logHotCleanupTriggerStartHour = 2 // 02:00–06:00 允许创建/补建 log_hot_cleanup（冷表开关开启时）
+	logHotCleanupTriggerEndHour   = 6
+)
+
+// startSystemTaskDailyTrigger 启动轻量每日触发器 goroutine（在 StartSystemTaskRunner 启动流程中调用）。
+func startSystemTaskDailyTrigger() {
+	gopool.Go(func() {
+		ticker := time.NewTicker(systemTaskDailyTriggerInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			runSystemTaskDailyTriggerPass(time.Now())
+		}
+	})
+}
+
+// runSystemTaskDailyTriggerPass 按上海时间判定是否创建当天的一次性任务（窗口错过可补建）：
+//   - log_stats_daily_refresh：当天还没建过（无 pending/running 且当天未创建）时任意时间都可补建；
+//   - log_hot_cleanup：允许窗口 02:00–06:00 内未建过时补建（冷表开关关闭不建）。
+func runSystemTaskDailyTriggerPass(now time.Time) {
+	shanghaiNow := now.In(model.LogShanghaiLocation())
+	todayStart := model.LogDayStartUnix(shanghaiNow.Unix())
+	if model.LogStatsRoutingAvailable() {
+		// 汇总表 log_stats_daily 仅 PG 日志库使用：非 PG 不创建刷新任务（保持原单表逻辑）。
+		payload := LogStatsDailyRefreshPayload{}
+		if logStatsDailyFirstRunBackfillNeeded() {
+			// 首次运行同时回填最近 30 个完整自然日（方案 §16 步骤 1 初始回填）。
+			payload.BackfillDays = logStatsDailyBackfillDays
+		}
+		ensureDailySystemTask(model.SystemTaskTypeLogStatsDailyRefresh, todayStart, payload)
+	}
+	if inLogHotCleanupTriggerWindow(shanghaiNow) && model.LogArchiveRoutingAvailable() {
+		ensureDailySystemTask(model.SystemTaskTypeLogHotCleanup, todayStart, LogHotCleanupPayload{})
+	}
+}
+
+// inLogHotCleanupTriggerWindow 清理任务允许创建/补建的时间窗：[02:00, 06:00) 上海时间。
+func inLogHotCleanupTriggerWindow(now time.Time) bool {
+	elapsed := time.Duration(now.Hour())*time.Hour + time.Duration(now.Minute())*time.Minute + time.Duration(now.Second())*time.Second
+	return elapsed >= time.Duration(logHotCleanupTriggerStartHour)*time.Hour &&
+		elapsed < time.Duration(logHotCleanupTriggerEndHour)*time.Hour
+}
+
+// logStatsDailyFirstRunBackfillNeeded 首次运行判定：库里还没有过汇总刷新任务时返回 true，
+// 由首次触发器任务顺带完成最近 30 个完整自然日回填（方案 §16 步骤 1）。
+func logStatsDailyFirstRunBackfillNeeded() bool {
+	latest, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	if err != nil {
+		return false
+	}
+	return latest == nil
+}
+
+// EnqueueLogStatsDailyBackfill 手动创建一次「回填最近 days 个完整自然日汇总」任务
+// （默认 30 天，可重跑，幂等 upsert）。供运维在方案 §16 步骤 1 初始化汇总表时触发；
+// 已有同类型 pending/running 任务时返回该任务、不重复创建。
+func EnqueueLogStatsDailyBackfill(days int) (*model.SystemTask, bool, error) {
+	if days <= 0 {
+		days = logStatsDailyBackfillDays
+	}
+	if days > logStatsDailyMaxBackfillDays {
+		days = logStatsDailyMaxBackfillDays
+	}
+	return EnqueueSystemTask(model.SystemTaskTypeLogStatsDailyRefresh, LogStatsDailyRefreshPayload{BackfillDays: days})
+}
+
+// ensureDailySystemTask 创建当天的一次性任务：
+//   - 已有同类型 pending/running 任务时不建；
+//   - 当天已经建过同类型任务（含已结束）时不重复建；
+//   - CreateSystemTask 的 active_key 唯一索引保证多实例并发只成功一个，重复创建错误忽略。
+func ensureDailySystemTask(taskType string, todayStart int64, payload any) {
+	active, err := model.GetActiveSystemTask(taskType)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger active lookup failed: type=%s err=%v", taskType, err))
+		return
+	}
+	if active != nil {
+		return
+	}
+	latest, err := model.GetLatestSystemTask(taskType)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger latest lookup failed: type=%s err=%v", taskType, err))
+		return
+	}
+	if latest != nil && latest.CreatedAt >= todayStart {
+		return
+	}
+	if _, err := model.CreateSystemTask(taskType, payload, nil); err != nil {
+		// active_key 唯一索引冲突（其它实例已创建）等错误直接忽略。
+		return
+	}
+	notifySystemTaskRunner()
 }
 
 func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {

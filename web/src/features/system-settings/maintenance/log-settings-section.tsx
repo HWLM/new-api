@@ -86,7 +86,11 @@ type LogSettingsFormValues = z.infer<typeof logSettingsSchema>
 
 type LogSettingsSectionProps = {
   defaultEnabled: boolean
+  defaultArchiveReadEnabled?: boolean
 }
+
+// options 表里的冷表路由开关 key（后端 model.OptionKeyLogArchiveReadEnabled）。
+const LOG_ARCHIVE_READ_OPTION_KEY = 'log_archive_read_enabled'
 
 type ServerLogInfo = {
   enabled: boolean
@@ -141,9 +145,14 @@ function isActiveLogCleanupTask(task: LogCleanupTask | null) {
 
 export function LogSettingsSection({
   defaultEnabled,
+  defaultArchiveReadEnabled = false,
 }: LogSettingsSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  const [archiveReadPendingValue, setArchiveReadPendingValue] = useState<
+    boolean | null
+  >(null)
+  const [isSavingArchiveRead, setIsSavingArchiveRead] = useState(false)
   const form = useForm<LogSettingsFormValues>({
     resolver: zodResolver(logSettingsSchema),
     defaultValues: {
@@ -271,6 +280,22 @@ export function LogSettingsSection({
     }
 
     setShowConfirmDialog(true)
+  }
+
+  const handleConfirmArchiveReadToggle = async () => {
+    if (archiveReadPendingValue === null) return
+    setIsSavingArchiveRead(true)
+    try {
+      await updateOption.mutateAsync({
+        key: LOG_ARCHIVE_READ_OPTION_KEY,
+        value: archiveReadPendingValue,
+      })
+      setArchiveReadPendingValue(null)
+    } catch {
+      /* 错误提示由 useUpdateOption 统一处理 */
+    } finally {
+      setIsSavingArchiveRead(false)
+    }
   }
 
   const handleCleanLogs = async () => {
@@ -426,6 +451,78 @@ export function LogSettingsSection({
           </SettingsControlGroup>
         </SettingsForm>
       </Form>
+
+      <SettingsControlGroup className='space-y-3'>
+        <div className='flex items-start justify-between gap-4'>
+          <div className='space-y-1'>
+            <h4 className='text-sm font-medium'>
+              {t('Enable cold log archive reading (logs_archive)')}
+            </h4>
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'When enabled, historical log queries read the logs_archive table and the daily hot-table cleanup task runs after verifying the archive data. Only enable this after the business side has completed the archive data migration and verification.'
+              )}
+            </p>
+            {defaultArchiveReadEnabled && (
+              <p className='text-amber-600 text-xs dark:text-amber-500'>
+                {t(
+                  'Cold archive reading is enabled. Historical queries older than 30 days read logs_archive; the daily cleanup task deletes verified logs from the hot table.'
+                )}
+              </p>
+            )}
+          </div>
+          <Switch
+            checked={defaultArchiveReadEnabled}
+            disabled={isSavingArchiveRead}
+            onCheckedChange={(checked) => setArchiveReadPendingValue(checked)}
+            aria-label={t(
+              'Enable cold log archive reading (logs_archive)'
+            )}
+          />
+        </div>
+      </SettingsControlGroup>
+
+      <AlertDialog
+        open={archiveReadPendingValue !== null}
+        onOpenChange={(open) => {
+          if (!open && !isSavingArchiveRead) setArchiveReadPendingValue(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {archiveReadPendingValue
+                ? t('Enable cold log archive reading?')
+                : t('Disable cold log archive reading?')}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {archiveReadPendingValue
+                ? t(
+                    'Only enable this after the business side has completed the cold archive data migration and verification. Once enabled, queries older than 30 days read logs_archive, and the daily cleanup task will remove verified logs from the hot table.'
+                  )
+                : t(
+                    'Once disabled, historical queries fall back to the logs table and the daily hot-table cleanup task is skipped. Data already moved out of the logs table will no longer be visible in history queries.'
+                  )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isSavingArchiveRead}>
+              {t('Cancel')}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant={
+                archiveReadPendingValue ? 'default' : 'destructive'
+              }
+              onClick={handleConfirmArchiveReadToggle}
+              disabled={isSavingArchiveRead}
+            >
+              {archiveReadPendingValue
+                ? t('Enable')
+                : t('Disable')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
 
       <Separator />
 

@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import { useQuery } from '@tanstack/react-query'
 import { getRouteApi } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
+import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
@@ -40,9 +41,15 @@ import { useUsageLogAccess } from '../hooks/use-usage-log-access'
 import { useColumnsByCategory } from '../lib/columns'
 import { parseLogOther } from '../lib/format'
 import { fetchLogsByCategory } from '../lib/utils'
-import type { LogCategory, UsageLogAccessScope } from '../types'
+import type {
+  LogCategory,
+  LogCursor,
+  LogCursorDirection,
+  UsageLogAccessScope,
+} from '../types'
 import { CommonLogsFilterBar } from './common-logs-filter-bar'
 import { TaskLogsFilterBar } from './task-logs-filter-bar'
+import { UsageLogsCursorPagination } from './usage-logs-cursor-pagination'
 import { UsageLogsMobileList } from './usage-logs-mobile-card'
 
 const route = getRouteApi('/_authenticated/usage-logs/$section')
@@ -135,13 +142,48 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ],
   })
 
+  const isCommon = logCategory === 'common'
+
+  // 用量日志（common）走游标分页：cursorPages[i] 是第 i 页的游标配置，
+  // 第一页为 { cursor: null, direction: 'next' }；「下一页/加载更多」用 next_cursor + next，
+  // 「上一页」用 prev_cursor + prev。其他日志类别（绘图/任务）仍沿用旧 page 分页。
+  type LogCursorPage = {
+    cursor: LogCursor | null
+    direction: LogCursorDirection
+  }
+  const [cursorPages, setCursorPages] = useState<LogCursorPage[]>([
+    { cursor: null, direction: 'next' },
+  ])
+  const [cursorPageIndex, setCursorPageIndex] = useState(0)
+  const [showAccumulated, setShowAccumulated] = useState(false)
+  const pageCacheRef = useRef<Record<number, unknown[]>>({})
+  const currentPage = cursorPages[cursorPageIndex] ?? {
+    cursor: null,
+    direction: 'next' as const,
+  }
+  const currentAnchor = currentPage.cursor
+  const filterResetKey = useMemo(
+    () => JSON.stringify([searchParams, columnFilters, pagination.pageSize]),
+    [searchParams, columnFilters, pagination.pageSize]
+  )
+
+  useEffect(() => {
+    if (!isCommon) return
+    setCursorPages([{ cursor: null, direction: 'next' }])
+    setCursorPageIndex(0)
+    setShowAccumulated(false)
+    pageCacheRef.current = {}
+  }, [filterResetKey, isCommon])
+
   const { data, isLoading, isFetching } = useQuery({
     queryKey: [
       'logs',
       logCategory,
       tableAccessScope,
       userId,
-      pagination.pageIndex + 1,
+      isCommon ? (currentAnchor?.created_at ?? null) : pagination.pageIndex + 1,
+      isCommon ? (currentAnchor?.id ?? null) : null,
+      isCommon ? currentPage.direction : null,
       pagination.pageSize,
       columnFilters,
       searchParams,
@@ -151,10 +193,12 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       const result = await fetchLogsByCategory({
         logCategory,
         accessScope: tableAccessScope,
-        page: pagination.pageIndex + 1,
+        page: isCommon ? 1 : pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
         columnFilters,
+        cursor: isCommon ? currentAnchor : undefined,
+        direction: isCommon ? currentPage.direction : undefined,
       })
 
       if (!result?.success) {
@@ -176,7 +220,63 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     },
   })
 
-  const logs = data?.items || []
+  useEffect(() => {
+    if (!isCommon || !data?.items) return
+    pageCacheRef.current[cursorPageIndex] = data.items
+  }, [data, cursorPageIndex, isCommon])
+
+  const logs = useMemo(() => {
+    if (!isCommon || !showAccumulated) return data?.items || []
+    const items: unknown[] = []
+    for (let i = 0; i <= cursorPageIndex; i++) {
+      const pageItems =
+        i === cursorPageIndex
+          ? data?.items
+          : pageCacheRef.current[i]
+      if (pageItems) items.push(...pageItems)
+    }
+    return items
+  }, [isCommon, showAccumulated, data, cursorPageIndex])
+  const hasMore = Boolean(data?.has_more && data?.next_cursor)
+
+  const goToNextPage = () => {
+    if (!hasMore || !data?.next_cursor) return
+    setCursorPages((prev) => [
+      ...prev.slice(0, cursorPageIndex + 1),
+      { cursor: data.next_cursor ?? null, direction: 'next' },
+    ])
+    setCursorPageIndex(cursorPageIndex + 1)
+    setShowAccumulated(false)
+  }
+
+  const goToPreviousPage = () => {
+    if (cursorPageIndex <= 0) return
+    const prevCursor = data?.prev_cursor
+    if (prevCursor) {
+      // 上一页走 prev 游标契约：cursor=当前页首条 prev_cursor，direction=prev 取更新的那一页。
+      setCursorPages((prev) => {
+        const next = [...prev]
+        next[cursorPageIndex - 1] = {
+          cursor: prevCursor,
+          direction: 'prev',
+        }
+        return next
+      })
+    }
+    setCursorPageIndex(cursorPageIndex - 1)
+    setShowAccumulated(false)
+  }
+
+  const loadMore = () => {
+    if (!hasMore || !data?.next_cursor) return
+    setCursorPages((prev) => [
+      ...prev.slice(0, cursorPageIndex + 1),
+      { cursor: data.next_cursor ?? null, direction: 'next' },
+    ])
+    setCursorPageIndex(cursorPageIndex + 1)
+    setShowAccumulated(true)
+  }
+
   const columns = useColumnsByCategory(logCategory, tableAccessScope)
   const isLoadingData = isLoading || (isFetching && !data)
 
@@ -198,12 +298,28 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     ensurePageInRange,
   })
 
-  const isCommon = logCategory === 'common'
-
   return (
     <DataTablePage
       table={table}
       columns={columns as ColumnDef<Record<string, unknown>>[]}
+      showPagination={!isCommon}
+      afterTable={
+        isCommon ? (
+          <UsageLogsCursorPagination
+            total={data?.total || 0}
+            pageSize={pagination.pageSize}
+            hasMore={hasMore}
+            canGoPrevious={cursorPageIndex > 0}
+            isLoading={isFetching}
+            onPrevious={goToPreviousPage}
+            onNext={goToNextPage}
+            onLoadMore={loadMore}
+            onPageSizeChange={(size) => {
+              onPaginationChange({ pageIndex: 0, pageSize: size })
+            }}
+          />
+        ) : undefined
+      }
       isLoading={isLoadingData}
       isFetching={isFetching}
       emptyTitle={t('No Logs Found')}
