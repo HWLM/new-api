@@ -3,6 +3,7 @@ package controller
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -1002,6 +1003,14 @@ func EditTagChannels(c *gin.Context) {
 	}
 	err = model.EditChannelByTag(channelTag.Tag, channelTag.NewTag, channelTag.ModelMapping, channelTag.Models, channelTag.Groups, channelTag.Priority, channelTag.Weight, channelTag.ParamOverride, channelTag.HeaderOverride)
 	if err != nil {
+		var notFound *model.PricingGroupNotFoundError
+		if errors.As(err, &notFound) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": i18n.T(c, i18n.MsgPricingGroupChangedRefresh),
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -1087,6 +1096,11 @@ func UpdateChannel(c *gin.Context) {
 		return
 	}
 	clearChannelReadOnlyFields(&channel, requestData)
+	_, groupProvided := requestData["group"]
+	var groupBaseline *string
+	if baseline, ok := requestData["group_baseline"].(string); ok {
+		groupBaseline = &baseline
+	}
 
 	// 使用统一的校验函数
 	if err := validateChannel(&channel.Channel, false); err != nil {
@@ -1207,8 +1221,16 @@ func UpdateChannel(c *gin.Context) {
 			// 覆盖模式：直接使用新密钥（默认行为，不需要特殊处理）
 		}
 	}
-	err = channel.Update()
+	err = channel.UpdateWithGroupBaseline(groupProvided, groupBaseline)
 	if err != nil {
+		var notFound *model.PricingGroupNotFoundError
+		if errors.Is(err, model.ErrChannelGroupConflict) || errors.As(err, &notFound) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": i18n.T(c, i18n.MsgPricingGroupChangedRefresh),
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}

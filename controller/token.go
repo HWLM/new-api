@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"fmt"
 	"net/http"
 	"strconv"
@@ -339,6 +340,14 @@ func AddToken(c *gin.Context) {
 	}
 	err = cleanToken.Insert()
 	if err != nil {
+		var notFound *model.PricingGroupNotFoundError
+		if errors.As(err, &notFound) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": i18n.T(c, i18n.MsgPricingGroupChangedRefresh),
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}
@@ -405,6 +414,7 @@ func UpdateToken(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	baselineGroup := cleanToken.Group
 	// 代理身份 apikey 只允许启停状态修改，其他字段（额度/有效期/分组/名称/IP 白名单/模型限制/跨分组重试）
 	// 均由代理身份逻辑维护，禁止在 token 页面直接改动。
 	if cleanToken.IsAgentToken && statusOnly == "" {
@@ -444,8 +454,16 @@ func UpdateToken(c *gin.Context) {
 		cleanToken.Group = token.Group
 		cleanToken.CrossGroupRetry = token.CrossGroupRetry
 	}
-	err = cleanToken.Update(groupChanged)
+	err = cleanToken.UpdateWithGroupBaseline(groupChanged, baselineGroup)
 	if err != nil {
+		var notFound *model.PricingGroupNotFoundError
+		if errors.Is(err, model.ErrTokenGroupConflict) || errors.As(err, &notFound) {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": i18n.T(c, i18n.MsgPricingGroupChangedRefresh),
+			})
+			return
+		}
 		common.ApiError(c, err)
 		return
 	}

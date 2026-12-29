@@ -194,6 +194,8 @@ pricing_group.topup_orphan_in_use: "User group \"{{.Group}}\" is in use again (i
 pricing_group.auto_not_enabled: "Auto groups are not enabled; cannot authorize auto"
 pricing_group.name_required: "Pricing group name must not be empty"
 pricing_group.name_invalid: "Group name must be at most 64 characters, contain no commas, and must not be auto"
+pricing_group.changed_refresh: "The pricing group was renamed or another administrator changed its bindings. Refresh the page and try again."
+pricing_group.rename_channel_too_long: 'Cannot rename: channel #{{.Id}} ({{.Channel}}) would have a group list longer than {{.Max}} characters. Remove a binding from that channel first.'
 pricing_group.status_invalid: "Status must be either enabled or disabled"
 pricing_group.ratio_not_finite: "Ratio must be a finite number"
 pricing_group.ratio_negative: "Ratio must not be negative"
