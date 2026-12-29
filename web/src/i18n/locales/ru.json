@@ -2392,6 +2392,7 @@
     "Failed to load Jev call records": "Failed to load Jev call records",
     "Failed to load key status": "Не удалось загрузить статус ключей",
     "Failed to load login sessions": "Не удалось загрузить сеансы входа",
+    "Showing results from the last successful query.": "Показаны результаты последнего успешного запроса.",
     "Failed to load logs": "Не удалось загрузить логи",
     "Failed to load Passkey status": "Не удалось загрузить статус Passkey",
     "Failed to load playground groups": "Не удалось загрузить группы площадки",

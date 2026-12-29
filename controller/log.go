@@ -39,9 +39,16 @@ func defaultLogTimeWindow(startTimestamp, endTimestamp int64) (int64, int64, boo
 // has_more / next_cursor / prev_cursor（方案 §9）。
 type logListCursorResponse struct {
 	*common.PageInfo
-	HasMore    bool             `json:"has_more"`
-	NextCursor *model.LogCursor `json:"next_cursor"`
-	PrevCursor *model.LogCursor `json:"prev_cursor,omitempty"`
+	HasMore               bool             `json:"has_more"`
+	NextCursor            *model.LogCursor `json:"next_cursor"`
+	PrevCursor            *model.LogCursor `json:"prev_cursor,omitempty"`
+	CursorPagingSupported bool             `json:"cursor_paging_supported"`
+}
+
+// logListPageResponse 是旧 page/page_size 分页的响应结构，保留 PageInfo 原字段并附带能力标识。
+type logListPageResponse struct {
+	*common.PageInfo
+	CursorPagingSupported bool `json:"cursor_paging_supported"`
 }
 
 // parseLogCursorQuery 解析游标分页参数：cursor_created_at + cursor_id + direction。
@@ -64,10 +71,11 @@ func respondUserLogsCursor(c *gin.Context, page *model.LogListPage, pageInfo *co
 		pageInfo.SetItems(page.Items)
 	}
 	common.ApiSuccess(c, &logListCursorResponse{
-		PageInfo:   pageInfo,
-		HasMore:    page.HasMore,
-		NextCursor: page.NextCursor,
-		PrevCursor: page.PrevCursor,
+		PageInfo:              pageInfo,
+		HasMore:               page.HasMore,
+		NextCursor:            page.NextCursor,
+		PrevCursor:            page.PrevCursor,
+		CursorPagingSupported: model.LogCursorPagingSupported(),
 	})
 }
 

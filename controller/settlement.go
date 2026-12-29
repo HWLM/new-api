@@ -206,7 +206,10 @@ func respondUserLogs(c *gin.Context, pageInfo *common.PageInfo, logs []*model.Lo
 	} else {
 		pageInfo.SetItems(logs)
 	}
-	common.ApiSuccess(c, pageInfo)
+	common.ApiSuccess(c, &logListPageResponse{
+		PageInfo:              pageInfo,
+		CursorPagingSupported: model.LogCursorPagingSupported(),
+	})
 }
 
 // convertStructsForSettlement returns JSON maps of each item with the named

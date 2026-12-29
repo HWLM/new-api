@@ -161,6 +161,19 @@ func TestRouteLogTimeWindow(t *testing.T) {
 	})
 }
 
+// ClickHouse 仍走旧 OFFSET 分页，其他日志库支持游标分页；接口据此下发能力标识。
+func TestLogCursorPagingSupportedByLogDatabase(t *testing.T) {
+	prev := common.LogDatabaseType()
+	t.Cleanup(func() { common.SetLogDatabaseType(prev) })
+
+	common.SetLogDatabaseType(common.DatabaseTypeSQLite)
+	assert.True(t, LogCursorPagingSupported())
+	common.SetLogDatabaseType(common.DatabaseTypePostgreSQL)
+	assert.True(t, LogCursorPagingSupported())
+	common.SetLogDatabaseType(common.DatabaseTypeClickHouse)
+	assert.False(t, LogCursorPagingSupported())
+}
+
 func collectAggregateSegments(route LogAggregateRoute) []LogTimeRange {
 	segments := make([]LogTimeRange, 0, len(route.Stats)+len(route.Hot)+len(route.Cold))
 	segments = append(segments, route.Stats...)
@@ -335,9 +348,8 @@ func TestSumUsedQuotaReadsSignedStatsQuota(t *testing.T) {
 	assert.Equal(t, 20, emptyToday.Quota)
 }
 
-// 冷表段的 sub 统计只读预存 token 列，不解析 other JSON（方案 §8 第 5 条）：
-// 冷表行带非法 JSON other 时仍必须能算出 sub_quota / sub_tokens。
-func TestSumUsedQuotaSubStatsOnColdTableUsesPrecomputedColumns(t *testing.T) {
+// 冷表段与热表共用 other JSON 的 cache token 口径；非法 JSON 行按 0 处理，不影响 sub_quota。
+func TestSumUsedQuotaSubStatsOnColdTableToleratesInvalidOtherJSON(t *testing.T) {
 	truncateTables(t)
 	resetModelJSONCacheForTest(t)
 	createColdLayerTablesForSQLiteTest(t)
@@ -353,8 +365,7 @@ func TestSumUsedQuotaSubStatsOnColdTableUsesPrecomputedColumns(t *testing.T) {
 
 	now := common.GetTimestamp()
 	todayStart := LogTodayStartUnix(now)
-	// 早于汇总覆盖（>30 天）的冷表行：other 是非法 JSON，解析即报错。
-	// 冷表不解析 other JSON、也没有预存 cache 列，只计 prompt+completion：
+	// 早于汇总覆盖（>30 天）的冷表行：other 是非法 JSON，必须按 0 cache 处理，不能报错。
 	//   OpenAI 系渠道 701：10+5 = 15；其他渠道 702：7+3 = 10
 	// claude_cache_tokens 是独立指标，不计入 sub_tokens。
 	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&[]Log{
@@ -368,7 +379,7 @@ func TestSumUsedQuotaSubStatsOnColdTableUsesPrecomputedColumns(t *testing.T) {
 	stat, err := SumUsedQuota(nil, LogTypeUnknown, todayStart-60*LogSecondsPerDay, todayStart-31*LogSecondsPerDay, "", "", "", 0, "")
 	require.NoError(t, err)
 	assert.Equal(t, 150, stat.SubQuota)
-	assert.Equal(t, int64(15+10), stat.SubTokens, "冷表段不解析 other JSON、不计 claude_cache_tokens，只计 prompt+completion")
+	assert.Equal(t, int64(15+10), stat.SubTokens, "非法 JSON 按 0 cache 计，claude_cache_tokens 仍不计入 sub_tokens")
 }
 
 // ---------------------------------------------------------------------------
@@ -718,7 +729,7 @@ func TestLogListCountCacheKeyBucketedByMinute(t *testing.T) {
 // sub_tokens 口径（按技术负责人裁决）：
 //   - 热表 logs：原口径——非 OpenAI 渠道 prompt+completion+other JSON 的 cache_tokens+cache_creation_tokens；
 //   - 汇总表 log_stats_daily：同口径的预存列（prompt+completion+cache_tokens+cache_creation_tokens，不解析 JSON）；
-//   - 冷表 logs_archive：不解析 other JSON（方案 §8 第 5 条）、也没有预存 cache 列 → 只计 prompt+completion；
+//   - 冷表 logs_archive：与热表共用 other JSON 的 cache_tokens/cache_creation_tokens 口径；
 //   - claude_cache_tokens 是独立指标，三来源都不计入 sub_tokens。
 func TestSumUsedQuotaSubTokensUnifiedAcrossSources(t *testing.T) {
 	truncateTables(t)
@@ -767,7 +778,7 @@ func TestSumUsedQuotaSubTokensUnifiedAcrossSources(t *testing.T) {
 		 VALUES (?, 101, 'u', 712, '', '', '', 2, 0, 1, 1, 10, 5, 2, 7, 100, 100)`,
 		LogStatsDateLowerBound(yesterday),
 	).Error)
-	// 冷表（>30 天）：不解析 other JSON，只计 prompt+completion = 5+2 = 7
+	// 冷表（>30 天）：与热表共用 other JSON 口径
 	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&Log{
 		Id: 2, UserId: 101, Type: LogTypeConsume, ChannelId: 712, Quota: 20, PromptTokens: 5, CompletionTokens: 2,
 		ClaudeCacheTokens: 7, CreatedAt: todayStart - 49*LogSecondsPerDay, Other: cacheJSON,
@@ -778,10 +789,10 @@ func TestSumUsedQuotaSubTokensUnifiedAcrossSources(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(5+2+100+100), statsStat.SubTokens)
 
-	// 冷表来源：不解析 other JSON，只计 prompt+completion
+	// 冷表来源：与热表同口径（prompt 5 + completion 2 + cache 100 + cache_creation 100）
 	coldStat, err := SumUsedQuota([]int{101}, LogTypeUnknown, todayStart-60*LogSecondsPerDay, todayStart-31*LogSecondsPerDay, "", "", "", 0, "")
 	require.NoError(t, err)
-	assert.Equal(t, int64(5+2), coldStat.SubTokens)
+	assert.Equal(t, int64(5+2+100+100), coldStat.SubTokens)
 }
 
 // 冷表不存在 / 开关关闭时 PatchLogAccountIDs 只更新热表，不因缺表整体失败；开关开启且冷表存在时双表更新。
@@ -1101,8 +1112,8 @@ func TestCountLogListTotalOver30DaysHotFallback(t *testing.T) {
 	assert.Equal(t, int64(2), total, "开关关：>30 天 total 回退 logs COUNT")
 }
 
-// RG-01 · GetLogByTokenId 只查热表 logs：不读 logs_archive、结果只含热表行。
-func TestGetLogByTokenIdDoesNotCrossArchive(t *testing.T) {
+// GetLogByTokenId 在冷表路由可用时合并热表与冷表：按 (created_at,id) 倒序，重复 id 以热表为准。
+func TestGetLogByTokenIdMergesHotAndColdTables(t *testing.T) {
 	truncateTables(t)
 	createColdLayerTablesForSQLiteTest(t)
 	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
@@ -1111,20 +1122,100 @@ func TestGetLogByTokenIdDoesNotCrossArchive(t *testing.T) {
 	require.NoError(t, LOG_DB.Create(&Log{
 		Id: 100, UserId: 1, TokenId: 900, Type: LogTypeConsume, CreatedAt: 1786086000, Content: "hot",
 	}).Error)
-	// 冷表：同 token 的历史一条（不应被读到）
+	// 冷表：同 token 的历史一条，以及一个与热表重复的 id（应去重并保留热表版本）
 	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&Log{
 		Id: 1, UserId: 1, TokenId: 900, Type: LogTypeConsume, CreatedAt: 1000, Content: "cold",
+	}).Error)
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&Log{
+		Id: 100, UserId: 1, TokenId: 900, Type: LogTypeConsume, CreatedAt: 1786086000, Content: "archive-stale",
 	}).Error)
 
 	logs, err := GetLogByTokenId(900)
 	require.NoError(t, err)
-	require.Len(t, logs, 1, "只查热表 logs，不跨冷表")
+	require.Len(t, logs, 2, "应合并冷热表并去掉重复 id")
 	assert.Equal(t, "hot", logs[0].Content)
+	assert.Equal(t, "cold", logs[1].Content)
 
 	sql := captureLogQuerySQL(t, func() {
 		_, _ = GetLogByTokenId(900)
 	})
-	assert.NotContains(t, sql, "logs_archive", "GetLogByTokenId 的 SQL 不得引用冷表")
+	assert.Contains(t, sql, "logs_archive", "冷表路由开启时应查询冷表")
+}
+
+// Cache token 回填覆盖热表与冷表（归档模式下）。
+func TestBackfillClaudeCacheTokensUpdatesHotAndArchiveRows(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
+	other := `{"claude":true,"usage_semantic":"anthropic","cache_tokens":5,"cache_creation_tokens":2}`
+	now := common.GetTimestamp()
+
+	require.NoError(t, LOG_DB.Create(&Log{
+		Id: 1, UserId: 1, Type: LogTypeConsume, CreatedAt: now - 100, Other: other,
+	}).Error)
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&Log{
+		Id: 2, UserId: 1, Type: LogTypeConsume, CreatedAt: now - 40*LogSecondsPerDay, Other: other,
+	}).Error)
+
+	written, err := BackfillClaudeCacheTokens(10, nil)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), written)
+
+	var hotRow, coldRow Log
+	require.NoError(t, LOG_DB.Where("id = ?", 1).First(&hotRow).Error)
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Where("id = ?", 2).First(&coldRow).Error)
+	assert.Equal(t, ClaudeCacheTokensFromOther(other), hotRow.ClaudeCacheTokens)
+	assert.Equal(t, ClaudeCacheTokensFromOther(other), coldRow.ClaudeCacheTokens)
+}
+
+// 覆盖日期探测只取 DISTINCT 日期。
+func TestLogStatsCoveredDatesUsesDistinct(t *testing.T) {
+	truncateTables(t)
+	resetModelJSONCacheForTest(t)
+	createColdLayerTablesForSQLiteTest(t)
+
+	now := common.GetTimestamp()
+	todayStart := LogTodayStartUnix(now)
+	yesterday := todayStart - LogSecondsPerDay
+	yesterdayDate := LogStatsDateLowerBound(yesterday)
+	// 同一天两个维度行：旧实现会取回两条重复 stat_date。
+	require.NoError(t, LOG_DB.Exec(
+		`INSERT INTO log_stats_daily (stat_date, dims_hash, user_id, quota) VALUES (?, 'dim-a', 1, 1), (?, 'dim-b', 2, 2)`,
+		yesterdayDate, yesterdayDate,
+	).Error)
+
+	var sql string
+	var covered map[string]struct{}
+	sql = captureLogQuerySQL(t, func() {
+		covered = logStatsCoveredDates(yesterday, todayStart)
+	})
+	assert.Contains(t, sql, "DISTINCT")
+	assert.Equal(t, map[string]struct{}{yesterdayDate: {}}, covered)
+}
+
+// 覆盖日期结果短时缓存：同范围第二次调用不再查库。
+func TestLogStatsCoveredDatesCachesResult(t *testing.T) {
+	truncateTables(t)
+	resetModelJSONCacheForTest(t)
+	createColdLayerTablesForSQLiteTest(t)
+
+	now := common.GetTimestamp()
+	todayStart := LogTodayStartUnix(now)
+	yesterday := todayStart - LogSecondsPerDay
+	yesterdayDate := LogStatsDateLowerBound(yesterday)
+	require.NoError(t, LOG_DB.Exec(
+		`INSERT INTO log_stats_daily (stat_date, dims_hash, user_id, quota) VALUES (?, 'dim-a', 1, 1)`,
+		yesterdayDate,
+	).Error)
+	covered := logStatsCoveredDates(yesterday, todayStart)
+	assert.Equal(t, map[string]struct{}{yesterdayDate: {}}, covered)
+
+	var sql string
+	sql = captureLogQuerySQL(t, func() {
+		covered = logStatsCoveredDates(yesterday, todayStart)
+	})
+	assert.Empty(t, sql, "覆盖日期结果应命中缓存，不重复查库")
+	assert.Equal(t, map[string]struct{}{yesterdayDate: {}}, covered)
 }
 
 // 汇总一致性触发重算：PatchLogAccountIDs 更新落在汇总保留窗内的行后，
@@ -1138,11 +1229,13 @@ func TestPatchLogAccountIDsTriggersStatsRecompute(t *testing.T) {
 	now := common.GetTimestamp()
 	todayStart := LogTodayStartUnix(now)
 	yesterday := todayStart - LogSecondsPerDay
-	oldDay := todayStart - 40*LogSecondsPerDay
+	coverBoundary := todayStart - 30*LogSecondsPerDay
+	oldDay := todayStart - 31*LogSecondsPerDay
 
 	require.NoError(t, LOG_DB.Create(&[]Log{
 		{Id: 1, UserId: 1, Type: LogTypeConsume, RequestId: "req-recent", CreatedAt: yesterday + 100, Other: `{}`},
-		{Id: 2, UserId: 1, Type: LogTypeConsume, RequestId: "req-old", CreatedAt: oldDay + 100, Other: `{}`},
+		{Id: 2, UserId: 1, Type: LogTypeConsume, RequestId: "req-boundary", CreatedAt: coverBoundary + 100, Other: `{}`},
+		{Id: 3, UserId: 1, Type: LogTypeConsume, RequestId: "req-old", CreatedAt: oldDay + 100, Other: `{}`},
 	}).Error)
 
 	var hookDays []int64
@@ -1157,13 +1250,14 @@ func TestPatchLogAccountIDsTriggersStatsRecompute(t *testing.T) {
 
 	matched, notFound, err := PatchLogAccountIDs(context.Background(), []LogAccountIDPatch{
 		{RequestID: "req-recent", AccountID: 77},
+		{RequestID: "req-boundary", AccountID: 78},
 		{RequestID: "req-old", AccountID: 88},
 	})
 	require.NoError(t, err)
-	assert.Len(t, matched, 2)
+	assert.Len(t, matched, 3)
 	assert.Empty(t, notFound)
 	assert.Equal(t, 1, hookCalls)
-	assert.Equal(t, []int64{yesterday}, hookDays, "只触发汇总保留窗内自然日的重算")
+	assert.Equal(t, []int64{coverBoundary, yesterday}, hookDays, "触发汇总保留窗内全部自然日的重算，含最老一天")
 }
 
 // 汇总一致性触发重算：BackfillClaudeCacheTokens 改写保留窗内行的 claude_cache_tokens 后，
@@ -1202,21 +1296,23 @@ func TestBackfillClaudeCacheTokensTriggersStatsRecompute(t *testing.T) {
 	assert.Equal(t, []int64{yesterday}, hookDays, "只触发汇总保留窗内自然日的重算")
 }
 
-// F4（回归）：触发重算只覆盖 hotStart 起的自然日；早于 hotStart 的日期在热表清理范围内
-// （明细会被迁到冷表、热表读到空），重算只会用空数据覆盖旧汇总，不触发。
-func TestStatsRecomputeDayStartsExcludesDaysBeforeHotStart(t *testing.T) {
+// 触发重算覆盖汇总保留窗 [todayStart-30 天, 今天)；早于保留窗的日期不再有汇总行，不触发。
+// 最老一天（今天 - 30 天）虽然早于热窗起点，但汇总表仍保留它，因此必须触发并读冷表重算。
+func TestStatsRecomputeDayStartsCoversWholeStatsWindow(t *testing.T) {
 	now := common.GetTimestamp()
 	todayStart := LogTodayStartUnix(now)
 	hotStart := LogHotStartUnix(now)
-	dayBeforeHotStart := todayStart - 30*LogSecondsPerDay
-	require.Less(t, dayBeforeHotStart, hotStart)
+	coverBoundary := todayStart - 30*LogSecondsPerDay
+	dayBeforeCover := todayStart - 31*LogSecondsPerDay
+	require.Less(t, coverBoundary, hotStart)
 
 	got := logStatsRecomputeDayStarts(now, []int64{
-		dayBeforeHotStart + 100,
+		dayBeforeCover + 100,
+		coverBoundary + 100,
 		hotStart + 100,
 		todayStart - LogSecondsPerDay + 100,
 	})
-	assert.Equal(t, []int64{hotStart, todayStart - LogSecondsPerDay}, got)
+	assert.Equal(t, []int64{coverBoundary, hotStart, todayStart - LogSecondsPerDay}, got)
 }
 
 // 内部账号/渠道统计：已结束且汇总覆盖完整的自然日读 log_stats_daily（缺失回退明细），

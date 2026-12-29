@@ -1307,9 +1307,10 @@ export function transformFormDataToCreatePayload(formData: ChannelFormValues): {
  */
 export function transformFormDataToUpdatePayload(
   formData: ChannelFormValues,
-  channelId: number
-): Partial<Channel> {
-  const payload: Partial<Channel> = {
+  channelId: number,
+  groupBaseline?: string
+): Partial<Channel> & { group_baseline?: string } {
+  const payload: Partial<Channel> & { group_baseline?: string } = {
     id: channelId,
     name: formData.name,
     type: formData.type,
@@ -1331,6 +1332,9 @@ export function transformFormDataToUpdatePayload(
     header_override: formData.header_override || null,
     settings: buildSettingsJSON(formData),
     other: formData.other || '',
+  }
+  if (groupBaseline !== undefined) {
+    payload.group_baseline = groupBaseline
   }
 
   // Only include key if it was changed (not empty)

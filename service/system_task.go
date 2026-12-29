@@ -25,6 +25,11 @@ const (
 	// pass runs, independent of how often the runner wakes to claim tasks.
 	systemTaskSchedulerInterval = 15 * time.Second
 	systemTaskStaleLockInterval = 30 * time.Second
+
+	// 首次 30 天回填失败后的当天有限重试：避免失败任务被"今天已建过"永久挡住，
+	// 同时防止 30 秒调度周期下对永久故障无限重试。
+	logStatsDailyFirstBackfillMaxAttempts   = 3
+	logStatsDailyFirstBackfillRetryInterval = 5 * time.Minute
 )
 
 // SystemTaskHandler executes a claimed task of a specific type. Run owns the
@@ -202,7 +207,7 @@ func runSystemTaskDailyTriggerPass(now time.Time) {
 			// 首次运行同时回填最近 30 个完整自然日（方案 §16 步骤 1 初始回填）。
 			payload.BackfillDays = logStatsDailyBackfillDays
 		}
-		ensureDailySystemTask(model.SystemTaskTypeLogStatsDailyRefresh, todayStart, payload)
+		ensureLogStatsDailyRefreshTask(todayStart, payload, now.Unix())
 	}
 	if inLogHotCleanupTriggerWindow(shanghaiNow) && model.LogArchiveRoutingAvailable() {
 		ensureDailySystemTask(model.SystemTaskTypeLogHotCleanup, todayStart, LogHotCleanupPayload{})
@@ -216,14 +221,13 @@ func inLogHotCleanupTriggerWindow(now time.Time) bool {
 		elapsed < time.Duration(logHotCleanupTriggerEndHour)*time.Hour
 }
 
-// logStatsDailyFirstRunBackfillNeeded 首次运行判定：库里还没有过汇总刷新任务时返回 true，
-// 由首次触发器任务顺带完成最近 30 个完整自然日回填（方案 §16 步骤 1）。
+// logStatsDailyFirstRunBackfillNeeded 首次运行判定：尚未记录完整回填水位时返回 true，
+// 由触发器任务顺带完成最近 30 个完整自然日回填（方案 §16 步骤 1）。
+// 水位只在 30 天回填/自动补缺成功完成后写入；首次失败不会留下水位，当天会在指数退避后
+// 做有限次重试，仍未成功则由下一个自然日的每日触发继续回填。
 func logStatsDailyFirstRunBackfillNeeded() bool {
-	latest, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
-	if err != nil {
-		return false
-	}
-	return latest == nil
+	_, ok := logStatsDailyWatermarkDay(common.GetTimestamp())
+	return !ok
 }
 
 // EnqueueLogStatsDailyBackfill 手动创建一次「回填最近 days 个完整自然日汇总」任务
@@ -267,7 +271,83 @@ func ensureDailySystemTask(taskType string, todayStart int64, payload any) {
 	notifySystemTaskRunner()
 }
 
+// ensureLogStatsDailyRefreshTask 在普通每日去重基础上，为「首次 30 天回填失败」增加
+// 当天有限重试：失败任务不再因为今天已建过而压到次日；重试需满足指数退避间隔，
+// 且当天失败次数达到上限后停止，交由次日每日触发继续。
+func ensureLogStatsDailyRefreshTask(todayStart int64, payload LogStatsDailyRefreshPayload, nowUnix int64) {
+	active, err := model.GetActiveSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger active lookup failed: type=%s err=%v", model.SystemTaskTypeLogStatsDailyRefresh, err))
+		return
+	}
+	if active != nil {
+		return
+	}
+	latest, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger latest lookup failed: type=%s err=%v", model.SystemTaskTypeLogStatsDailyRefresh, err))
+		return
+	}
+	if payload.BackfillDays > 0 {
+		payload.Attempt = 1
+	}
+	if latest != nil && latest.Status == model.SystemTaskStatusFailed && latest.Result != "" {
+		var failure logStatsBackfillFailure
+		if common.UnmarshalJsonStr(latest.Result, &failure) == nil && failure.Blocked {
+			// 永久错误不在当天重试。跨日后先确认汇总表及写权限已恢复。
+			if latest.CreatedAt >= todayStart {
+				return
+			}
+			var ready bool
+			if err := model.LOG_DB.Raw(`SELECT COALESCE(bool_and(has_table_privilege(to_regclass('log_stats_daily'), p)), false)
+				FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS required(p)`).Scan(&ready).Error; err != nil || !ready {
+				return
+			}
+		}
+	}
+	if latest != nil && latest.CreatedAt >= todayStart {
+		retryFirstBackfill := payload.BackfillDays > 0 && latest.Status == model.SystemTaskStatusFailed
+		if !retryFirstBackfill {
+			return
+		}
+		failedCount, countErr := model.CountSystemTasksSince(
+			model.SystemTaskTypeLogStatsDailyRefresh, model.SystemTaskStatusFailed, todayStart)
+		if countErr != nil {
+			logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger failed-count lookup failed: type=%s err=%v", model.SystemTaskTypeLogStatsDailyRefresh, countErr))
+			return
+		}
+		if failedCount >= logStatsDailyFirstBackfillMaxAttempts {
+			return
+		}
+		lastFinished := latest.UpdatedAt
+		if lastFinished <= 0 {
+			lastFinished = latest.CreatedAt
+		}
+		payload.Attempt = int(failedCount) + 1
+		backoff := logStatsDailyFirstBackfillRetryInterval * (1 << max(0, failedCount-1))
+		if nowUnix < lastFinished+int64(backoff/time.Second) {
+			return
+		}
+	}
+	if _, err := model.CreateSystemTask(model.SystemTaskTypeLogStatsDailyRefresh, payload, nil); err != nil {
+		// active_key 唯一索引冲突（其它实例已创建）等错误直接忽略。
+		return
+	}
+	notifySystemTaskRunner()
+}
+
+// 旧任务按时间排空快照，不能与归档日志共存；已排队任务也必须在执行时检查。
+func checkLegacyLogCleanup() error {
+	if model.LogArchiveRoutingAvailable() || model.LogArchiveHasData() {
+		return errors.New("已启用日志归档或存在冷表数据，禁止旧日志清理，请使用归档清理任务")
+	}
+	return nil
+}
+
 func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
+	if err := checkLegacyLogCleanup(); err != nil {
+		return nil, err
+	}
 	if targetTimestamp <= 0 {
 		return nil, errors.New("target timestamp is required")
 	}
@@ -484,6 +564,10 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		// rows cannot be removed and we fail instead of busy-looping.
 		progressed := false
 		for state.Remaining > 0 {
+			if err := checkLegacyLogCleanup(); err != nil {
+				failSystemTask(task, runnerID, err)
+				return
+			}
 			rowsAffected, logIds, err := model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
 			if err != nil {
 				failSystemTask(task, runnerID, err)
@@ -524,6 +608,10 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 
 	// 日志已清空后，再排空无对应日志的遗留侧行；日志与快照均已过保留窗，不影响保留窗数据。
 	for {
+		if err := checkLegacyLogCleanup(); err != nil {
+			failSystemTask(task, runnerID, err)
+			return
+		}
 		deleted, err := model.DeleteOldCreditSnapshotBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
 		if err != nil {
 			failSystemTask(task, runnerID, err)
@@ -633,11 +721,36 @@ func NewSystemTaskProgressReporter(task *model.SystemTask, runnerID string) func
 	}
 }
 
+type logStatsBackfillFailure struct {
+	Attempt   int  `json:"attempt"`
+	Blocked   bool `json:"blocked"`
+	Exhausted bool `json:"exhausted"`
+}
+
 func failSystemTask(task *model.SystemTask, runnerID string, err error) {
-	logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed: %v", task.TaskID, err))
-	if finishErr := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusFailed, nil, err.Error()); finishErr != nil {
-		logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed to save failure state: %v", task.TaskID, finishErr))
+	var result any
+	message := err.Error()
+	if task.Type == model.SystemTaskTypeLogStatsDailyRefresh {
+		var payload LogStatsDailyRefreshPayload
+		if task.DecodePayload(&payload) == nil && payload.Attempt > 0 {
+			var sqlErr interface{ SQLState() string }
+			blocked := errors.As(err, &sqlErr) && (sqlErr.SQLState() == "42P01" || sqlErr.SQLState() == "42501")
+			exhausted := !blocked && payload.Attempt >= logStatsDailyFirstBackfillMaxAttempts
+			result = logStatsBackfillFailure{Attempt: payload.Attempt, Blocked: blocked, Exhausted: exhausted}
+			reason := "等待重试"
+			if blocked {
+				reason = "blocked：缺表或权限不足，暂停自动重试"
+			} else if exhausted {
+				reason = "当日重试已耗尽"
+			}
+			message = fmt.Sprintf("log_stats_daily 首次回填 %d/%d，%s：%s", payload.Attempt, logStatsDailyFirstBackfillMaxAttempts, reason, message)
+		}
 	}
+	if finishErr := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusFailed, result, message); finishErr != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed to save failure state: %v (cause: %s)", task.TaskID, finishErr, message))
+		return
+	}
+	logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed: %s", task.TaskID, message))
 }
 
 func logSystemTaskLockError(ctx context.Context, task *model.SystemTask, err error) {

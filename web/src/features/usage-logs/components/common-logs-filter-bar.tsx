@@ -22,7 +22,6 @@ import type { Table } from "@tanstack/react-table";
 import { Eye, EyeOff } from "lucide-react";
 import { useState, useCallback, useMemo } from "react";
 import { useTranslation } from "react-i18next";
-import { toast } from "sonner";
 
 import { Button } from "@/components/ui/button";
 import {
@@ -45,10 +44,7 @@ import {
 } from "../constants";
 import { useUsageLogAccess } from "../hooks/use-usage-log-access";
 import { buildSearchParams } from "../lib/filter";
-import {
-  getDefaultTimeRange,
-  isHistoricalDetailRangeTooWide,
-} from "../lib/utils";
+import { getDefaultTimeRange } from "../lib/utils";
 import type { CommonLogFilters } from "../types";
 import { CommonLogsStats } from "./common-logs-stats";
 import { CommonLogsExportButton } from "./common-logs-export-button";
@@ -198,12 +194,6 @@ export function CommonLogsFilterBar<TData>(
   const filters = activeDraft.filters;
   const logType = activeDraft.logType;
 
-  // 历史明细单次最多 31 天：超出时提示缩小范围或改用导出。
-  const rangeTooWide = useMemo(() => {
-    if (!filters.startTime || !filters.endTime) return false;
-    return isHistoricalDetailRangeTooWide(filters.startTime, filters.endTime);
-  }, [filters.startTime, filters.endTime]);
-
   const handleChange = useCallback(
     (field: keyof CommonLogFilters, value: Date | string | undefined) => {
       setDraft((current) => {
@@ -220,14 +210,6 @@ export function CommonLogsFilterBar<TData>(
   );
 
   const handleApply = useCallback(() => {
-    if (rangeTooWide) {
-      toast.error(
-        t(
-          "Historical log details can span at most 31 days. Narrow the time range or use export instead."
-        )
-      );
-      return;
-    }
     const filterParams = buildSearchParams(filters, "common");
     navigate({
       to: "/usage-logs/$section",
@@ -240,7 +222,7 @@ export function CommonLogsFilterBar<TData>(
     });
     queryClient.invalidateQueries({ queryKey: ["logs"] });
     queryClient.invalidateQueries({ queryKey: ["usage-logs-stats"] });
-  }, [filters, logType, navigate, queryClient, rangeTooWide, t]);
+  }, [filters, logType, navigate, queryClient]);
 
   const handleReset = useCallback(() => {
     const { start, end } = getDefaultTimeRange();
@@ -357,13 +339,6 @@ export function CommonLogsFilterBar<TData>(
           handleChange("endTime", end);
         }}
       />
-      {rangeTooWide && (
-        <p className="text-destructive mt-1 text-xs">
-          {t(
-            "Historical log details can span at most 31 days. Narrow the time range or use export instead."
-          )}
-        </p>
-      )}
     </LogsFilterField>
   );
   const modelFilter = (

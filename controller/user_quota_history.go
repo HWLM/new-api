@@ -199,6 +199,15 @@ func GetUserQuotaHistory(c *gin.Context) {
 			common.ApiError(c, err)
 			return
 		}
+		// 显式历史时间窗：上面的查询只覆盖窗内记录，必须再补上“区间结束之后到现在”的
+		// 全部额度变动，才能从当前额度正确倒推历史区间末的余额。
+		afterDelta, afterUnknown, afterErr := model.GetUserQuotaHistoryNewerDeltaAfter(userId, endTimestamp)
+		if afterErr != nil {
+			common.ApiError(c, afterErr)
+			return
+		}
+		newerDelta += afterDelta
+		hasUnknownNewer = hasUnknownNewer || afterUnknown
 	}
 	items := buildUserQuotaHistoryItems(logs, user.Quota, newerDelta, hasUnknownNewer)
 

@@ -9,6 +9,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	"gorm.io/gorm"
 )
 
 // errLogHotCleanupDeadlineReached 拷贝冷表过程中到达 06:00 截止：停止取新批次并保存断点。
@@ -63,14 +64,15 @@ type LogHotCleanupState struct {
 
 // LogHotCleanupResult 是任务结果。
 type LogHotCleanupResult struct {
-	DeletedRows  int64  `json:"deleted_rows"`
-	VerifiedDays int64  `json:"verified_days"`
-	LastDay      string `json:"last_day,omitempty"`
-	Unfinished   bool   `json:"unfinished"`
-	Vacuum       string `json:"vacuum,omitempty"`
-	Skipped      bool   `json:"skipped,omitempty"`
-	Reason       string `json:"reason,omitempty"`
-	FinishedAt   int64  `json:"finished_at"`
+	ExpiredSnapshots int64  `json:"expired_snapshots"`
+	DeletedRows      int64  `json:"deleted_rows"`
+	VerifiedDays     int64  `json:"verified_days"`
+	LastDay          string `json:"last_day,omitempty"`
+	Unfinished       bool   `json:"unfinished"`
+	Vacuum           string `json:"vacuum,omitempty"`
+	Skipped          bool   `json:"skipped,omitempty"`
+	Reason           string `json:"reason,omitempty"`
+	FinishedAt       int64  `json:"finished_at"`
 }
 
 type logHotCleanupHandler struct{}
@@ -84,21 +86,157 @@ func (logHotCleanupHandler) Run(ctx context.Context, task *model.SystemTask, run
 		runLogArchiveVacuum)
 }
 
-// logHotCleanupColumnList 返回热表 / 冷表共有的列清单（与 Log 模型字段一致，含只读列 channel_name）。
-// prefix 非空时给每个列加表别名前缀（如 "l."）。
-func logHotCleanupColumnList(prefix string) string {
-	groupCol := logStatsGroupColumn()
-	columns := []string{
-		"id", "user_id", "created_at", "type", "content", "username", "token_name", "model_name",
-		"quota", "before_quota", "after_quota", "operation_type", "quota_type", "prompt_tokens",
-		"completion_tokens", "claude_cache_tokens", "use_time", "is_stream", "channel_id", "channel_name",
-		"token_id", groupCol, "ip", "request_id", "upstream_request_id", "other", "account_id",
-		"recharge_input_amount", "recharge_after_ratio_amount",
+// logHotCleanupQuoteIdentifier 按当前日志库方言引用列名。
+func logHotCleanupQuoteIdentifier(name string) string {
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		return `"` + strings.ReplaceAll(name, `"`, `""`) + `"`
 	}
+	return "`" + strings.ReplaceAll(name, "`", "``") + "`"
+}
+
+// logHotCleanupTableColumns 从实际表结构读取列清单，避免新增日志列时漏拷且校验无法发现。
+func logHotCleanupTableColumns(ctx context.Context, table string) ([]string, error) {
+	rows, err := model.LOG_DB.WithContext(ctx).Raw("SELECT * FROM " + table + " WHERE 1 = 0").Rows()
+	if err != nil {
+		return nil, fmt.Errorf("read column list of %s: %w", table, err)
+	}
+	defer rows.Close()
+	columns, err := rows.Columns()
+	if err != nil {
+		return nil, fmt.Errorf("read columns of %s: %w", table, err)
+	}
+	if len(columns) == 0 {
+		return nil, fmt.Errorf("%s has no columns", table)
+	}
+	return columns, nil
+}
+
+// logHotCleanupSharedColumns 读取并校验热表/冷表实际列结构一致，返回热表列顺序。
+// 两表新增列不同步时直接失败，避免只复制部分列或静默漏字段。
+func logHotCleanupSharedColumns(ctx context.Context) ([]string, error) {
+	hotColumns, err := logHotCleanupTableColumns(ctx, "logs")
+	if err != nil {
+		return nil, err
+	}
+	coldColumns, err := logHotCleanupTableColumns(ctx, model.LogArchiveTableName)
+	if err != nil {
+		return nil, err
+	}
+	hotSet := make(map[string]struct{}, len(hotColumns))
+	coldSet := make(map[string]struct{}, len(coldColumns))
+	for _, column := range hotColumns {
+		hotSet[column] = struct{}{}
+	}
+	for _, column := range coldColumns {
+		coldSet[column] = struct{}{}
+	}
+	var missingInArchive, missingInLogs []string
+	for _, column := range hotColumns {
+		if _, ok := coldSet[column]; !ok {
+			missingInArchive = append(missingInArchive, column)
+		}
+	}
+	for _, column := range coldColumns {
+		if _, ok := hotSet[column]; !ok {
+			missingInLogs = append(missingInLogs, column)
+		}
+	}
+	if len(missingInArchive) > 0 || len(missingInLogs) > 0 {
+		return nil, fmt.Errorf("logs/%s column schema mismatch: missing_in_archive=%v missing_in_logs=%v",
+			model.LogArchiveTableName, missingInArchive, missingInLogs)
+	}
+	for _, required := range []string{"id", "created_at"} {
+		if _, ok := hotSet[required]; !ok {
+			return nil, fmt.Errorf("logs table missing required column %q", required)
+		}
+	}
+	return hotColumns, nil
+}
+
+// logHotCleanupColumnList 把列清单按当前方言引用，并可给每个列加表别名前缀（如 "l."）。
+func logHotCleanupColumnList(columns []string, prefix string) string {
+	quoted := make([]string, len(columns))
 	for i, column := range columns {
-		columns[i] = prefix + column
+		quoted[i] = prefix + logHotCleanupQuoteIdentifier(column)
 	}
-	return strings.Join(columns, ", ")
+	return strings.Join(quoted, ", ")
+}
+
+// logHotCleanupNullSafeEqualOp 返回对 NULL 安全的等值比较运算符。
+func logHotCleanupNullSafeEqualOp() string {
+	switch {
+	case common.UsingLogDatabase(common.DatabaseTypePostgreSQL):
+		return "IS NOT DISTINCT FROM"
+	case common.UsingLogDatabase(common.DatabaseTypeMySQL):
+		return "<=>"
+	default:
+		return "IS"
+	}
+}
+
+// logHotCleanupRowMismatchQuery 构造“热表行在冷表不存在，或任一字段不同”的查询。
+func logHotCleanupRowMismatchQuery(ctx context.Context, columns []string) *gorm.DB {
+	op := logHotCleanupNullSafeEqualOp()
+	conditions := []string{"a." + logHotCleanupQuoteIdentifier("id") + " = l." + logHotCleanupQuoteIdentifier("id")}
+	for _, column := range columns {
+		if column == "id" {
+			continue
+		}
+		conditions = append(conditions,
+			"a."+logHotCleanupQuoteIdentifier(column)+" "+op+" l."+logHotCleanupQuoteIdentifier(column))
+	}
+	return model.LOG_DB.WithContext(ctx).Table("logs AS l").
+		Where("NOT EXISTS (SELECT 1 FROM " + model.LogArchiveTableName + " a WHERE " + strings.Join(conditions, " AND ") + ")")
+}
+
+// findLogHotCleanupDayMismatchIDs 返回某自然日热表与冷表整行不一致的少量热表 id。
+func findLogHotCleanupDayMismatchIDs(ctx context.Context, columns []string, dayStart, dayEnd int64, limit int) ([]int64, error) {
+	if limit <= 0 {
+		limit = 20
+	}
+	var ids []int64
+	err := logHotCleanupRowMismatchQuery(ctx, columns).
+		Where("l.created_at >= ? AND l.created_at < ?", dayStart, dayEnd).
+		Order("l."+logHotCleanupQuoteIdentifier("id")+" ASC").
+		Limit(limit).
+		Pluck("l."+logHotCleanupQuoteIdentifier("id"), &ids).Error
+	if err != nil {
+		return nil, fmt.Errorf("compare log rows for natural day [%d,%d): %w", dayStart, dayEnd, err)
+	}
+	return ids, nil
+}
+
+// findLogHotCleanupIDMismatchIDs 返回给定 id 集合中与冷表不一致的热表 id。
+func findLogHotCleanupIDMismatchIDs(ctx context.Context, columns []string, ids []int, limit int) ([]int64, error) {
+	if len(ids) == 0 {
+		return nil, nil
+	}
+	if limit <= 0 {
+		limit = 20
+	}
+	var mismatch []int64
+	err := logHotCleanupRowMismatchQuery(ctx, columns).
+		Where("l."+logHotCleanupQuoteIdentifier("id")+" IN ?", ids).
+		Order("l."+logHotCleanupQuoteIdentifier("id")+" ASC").
+		Limit(limit).
+		Pluck("l."+logHotCleanupQuoteIdentifier("id"), &mismatch).Error
+	if err != nil {
+		return nil, fmt.Errorf("compare log rows by ids: %w", err)
+	}
+	return mismatch, nil
+}
+
+// verifyLogHotCleanupIDBatch 在删除每批热表行前再次按 id 做全字段校验：
+// 只删除冷表中确实存在且完全一致的行，避免校验后新增/变更的行被误删。
+func verifyLogHotCleanupIDBatch(ctx context.Context, columns []string, ids []int) error {
+	mismatch, err := findLogHotCleanupIDMismatchIDs(ctx, columns, ids, 20)
+	if err != nil {
+		return err
+	}
+	if len(mismatch) > 0 {
+		return fmt.Errorf("log batch verify mismatch before delete: ids=%v", mismatch)
+	}
+	return nil
 }
 
 // logHotCleanupCastBigInt 让 SUM 的结果在各种日志库下都能稳定扫描进 int64
@@ -120,15 +258,15 @@ func logHotCleanupCastBigInt(expr string) string {
 // 按 id 升序分批拷贝（每批 batchSize 行，批间独立提交），避免整日单条 INSERT ... SELECT
 // 在 ~120 万行/日时造成超长事务 / WAL 峰值。拷贝循环内同样检查 06:00 截止：
 // 到点返回 errLogHotCleanupDeadlineReached，由调用方保存断点后结束（不删、不 VACUUM）。
-func copyLogDayToArchive(ctx context.Context, dayStart, dayEnd int64, batchSize int, nowFn func() int64, deadline int64) error {
-	columns := logHotCleanupColumnList("")
-	selectColumns := logHotCleanupColumnList("l.")
-	prefix := "INSERT INTO " + model.LogArchiveTableName + " (" + columns + ") SELECT " + selectColumns +
+func copyLogDayToArchive(ctx context.Context, dayStart, dayEnd int64, batchSize int, nowFn func() int64, deadline int64, columns []string) error {
+	columnList := logHotCleanupColumnList(columns, "")
+	selectColumns := logHotCleanupColumnList(columns, "l.")
+	prefix := "INSERT INTO " + model.LogArchiveTableName + " (" + columnList + ") SELECT " + selectColumns +
 		" FROM logs l WHERE l.created_at >= ? AND l.created_at < ? AND l.id >= ? AND l.id <= ?" +
 		" AND NOT EXISTS (SELECT 1 FROM " + model.LogArchiveTableName + " a WHERE a.id = l.id)"
 	suffix := " ON CONFLICT (id) DO NOTHING"
 	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
-		prefix = "INSERT IGNORE INTO " + model.LogArchiveTableName + " (" + columns + ") SELECT " + selectColumns +
+		prefix = "INSERT IGNORE INTO " + model.LogArchiveTableName + " (" + columnList + ") SELECT " + selectColumns +
 			" FROM logs l WHERE l.created_at >= ? AND l.created_at < ? AND l.id >= ? AND l.id <= ?" +
 			" AND NOT EXISTS (SELECT 1 FROM " + model.LogArchiveTableName + " a WHERE a.id = l.id)"
 		suffix = ""
@@ -224,8 +362,9 @@ func queryLogDayTypeCounts(ctx context.Context, table string, dayStart, dayEnd i
 // verifyLogDayHotEqualsCold 整日校验：热表与冷表该自然日的指标必须完全一致
 // （COUNT、SUM(quota/prompt_tokens/completion_tokens/claude_cache_tokens)、
 // SUM(id)、MIN(id)、MAX(id)，以及按 type 分组的 COUNT——逐 type 行数相等，
-// type 缺失视为 0）。任一不一致即返回错误，调用方绝不删除。
-func verifyLogDayHotEqualsCold(ctx context.Context, dayStart, dayEnd int64) error {
+// type 缺失视为 0），并且逐 id 比对全部列，任一字段不同也失败。
+// 任一不一致即返回错误，调用方绝不删除。
+func verifyLogDayHotEqualsCold(ctx context.Context, dayStart, dayEnd int64, columns []string) error {
 	hot, err := queryLogDayStats(ctx, "logs", dayStart, dayEnd)
 	if err != nil {
 		return err
@@ -255,6 +394,16 @@ func verifyLogDayHotEqualsCold(ctx context.Context, dayStart, dayEnd int64) erro
 		return fmt.Errorf(
 			"log day verify type count mismatch date=%s hot=%v cold=%v",
 			model.LogStatsDateLowerBound(dayStart), hotTypes, coldTypes,
+		)
+	}
+	diffIDs, err := findLogHotCleanupDayMismatchIDs(ctx, columns, dayStart, dayEnd, 20)
+	if err != nil {
+		return err
+	}
+	if len(diffIDs) > 0 {
+		return fmt.Errorf(
+			"log day full-row verify mismatch date=%s hot_ids=%v (cold missing or field differs)",
+			model.LogStatsDateLowerBound(dayStart), diffIDs,
 		)
 	}
 	return nil
@@ -499,6 +648,11 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 	if state.Phase == "" {
 		state.Phase = logHotCleanupPhaseVerify
 	}
+	columns, err := logHotCleanupSharedColumns(ctx)
+	if err != nil {
+		failSystemTask(task, runnerID, err)
+		return
+	}
 	if logHotCleanupStateError(ctx, task, runnerID, state) {
 		return
 	}
@@ -594,7 +748,7 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 
 		// 4. 幂等写入冷表 + 整日校验（通过后才允许删除）。
 		if !state.VerifyPassed {
-			if err := copyLogDayToArchive(ctx, state.DayStart, state.DayEnd, batchSize, nowFn, deadline); err != nil {
+			if err := copyLogDayToArchive(ctx, state.DayStart, state.DayEnd, batchSize, nowFn, deadline, columns); err != nil {
 				if errors.Is(err, errLogHotCleanupDeadlineReached) {
 					// 拷贝到 06:00 截止：保存断点，以成功（未完成）结束，次日继续（幂等重拷）；
 					// 若本窗口此前已删除过数据，照样执行 VACUUM。
@@ -604,7 +758,7 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				failSystemTask(task, runnerID, err)
 				return
 			}
-			if err := verifyLogDayHotEqualsCold(ctx, state.DayStart, state.DayEnd); err != nil {
+			if err := verifyLogDayHotEqualsCold(ctx, state.DayStart, state.DayEnd, columns); err != nil {
 				// 校验不一致或冷表缺失该日数据：立即停止并标记失败，绝不删除任何数据；
 				// 清掉 unfinished（不自动续跑），等待人工核查冷表。
 				state.Unfinished = false
@@ -657,6 +811,12 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				finishLogHotCleanupUnfinished(ctx, task, runnerID, state, deletedThisRun, true, logHotCleanupLagReasonDeadline, vacuumFn)
 				return
 			}
+			if err := verifyLogHotCleanupIDBatch(ctx, columns, ids); err != nil {
+				state.Unfinished = false
+				_ = model.UpdateSystemTaskState(task.TaskID, runnerID, state)
+				failSystemTask(task, runnerID, err)
+				return
+			}
 			// 删除保护边界：始终带 created_at < hotStart 保护，绝不删除热窗内数据。
 			deleted, err := deleteLogIDsBelowHotStart(ctx, ids, model.LogHotStartUnix(now))
 			if err != nil {
@@ -670,6 +830,25 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				return
 			}
 		}
+	}
+
+	// 快照覆盖 VIP 回填的 90 个完整自然日和当天，不能随 30 天热窗同步删除。
+	// 每天即使没有新归档行也要扫到期快照；超窗后留给次日继续。
+	now := nowFn()
+	cutoff := model.LogTodayStartUnix(now) - 90*model.LogSecondsPerDay
+	deadline := model.LogTodayStartUnix(now) + logHotCleanupDeadlineHour*3600
+	var expiredSnapshots int64
+	for now < deadline && archiveAvailable() {
+		deleted, err := model.DeleteArchivedCreditSnapshotBatch(ctx, cutoff, batchSize)
+		if err != nil {
+			failSystemTask(task, runnerID, fmt.Errorf("清理过期授信快照: %w", err))
+			return
+		}
+		expiredSnapshots += deleted
+		if deleted < int64(batchSize) {
+			break
+		}
+		now = nowFn()
 	}
 
 	// 6. 收尾：清理完成（无论是否早于 06:00）且本次或历史已删除过数据时，
@@ -704,13 +883,14 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 		lagReason = logHotCleanupLagReasonBacklog
 	}
 	result := LogHotCleanupResult{
-		DeletedRows:  deletedThisRun,
-		VerifiedDays: state.VerifiedDays,
-		LastDay:      state.CurrentDate,
-		Unfinished:   false,
-		Vacuum:       vacuumStatus,
-		Reason:       lagReason,
-		FinishedAt:   common.GetTimestamp(),
+		DeletedRows:      deletedThisRun,
+		VerifiedDays:     state.VerifiedDays,
+		LastDay:          state.CurrentDate,
+		Unfinished:       false,
+		ExpiredSnapshots: expiredSnapshots,
+		Vacuum:           vacuumStatus,
+		Reason:           lagReason,
+		FinishedAt:       common.GetTimestamp(),
 	}
 	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, lagReason); err != nil {
 		logSystemTaskLockError(ctx, task, err)

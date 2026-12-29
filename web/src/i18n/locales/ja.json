@@ -2392,6 +2392,7 @@
     "Failed to load Jev call records": "Failed to load Jev call records",
     "Failed to load key status": "キー状態の読み込みに失敗しました",
     "Failed to load login sessions": "ログインセッションの読み込みに失敗しました",
+    "Showing results from the last successful query.": "前回成功した検索の結果を表示しています。",
     "Failed to load logs": "ログの読み込みに失敗しました",
     "Failed to load Passkey status": "Passkeyのステータスの読み込みに失敗しました",
     "Failed to load playground groups": "プレイグラウンドのグループ読み込みに失敗しました",

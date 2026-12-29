@@ -2392,6 +2392,7 @@
     "Failed to load Jev call records": "Failed to load Jev call records",
     "Failed to load key status": "Échec du chargement du statut des clés",
     "Failed to load login sessions": "Impossible de charger les sessions de connexion",
+    "Showing results from the last successful query.": "Les résultats de la dernière requête réussie sont affichés.",
     "Failed to load logs": "Échec du chargement des journaux",
     "Failed to load Passkey status": "Échec du chargement du statut Passkey",
     "Failed to load playground groups": "Échec du chargement des groupes du playground",

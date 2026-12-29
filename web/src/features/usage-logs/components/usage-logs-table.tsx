@@ -21,7 +21,6 @@ import { getRouteApi } from '@tanstack/react-router'
 import type { ColumnDef } from '@tanstack/react-table'
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { useTranslation } from 'react-i18next'
-import { toast } from 'sonner'
 
 import {
   DataTablePage,
@@ -39,15 +38,19 @@ import {
 } from '../constants'
 import { useUsageLogAccess } from '../hooks/use-usage-log-access'
 import { useColumnsByCategory } from '../lib/columns'
+import {
+  advanceCursorPage,
+  canAdvanceCursorPage,
+  createInitialLogCursorPages,
+  isLegacyCursorPagingRequired,
+  retreatCursorPage,
+  type LogCursorPage,
+} from '../lib/cursor-pagination'
 import { parseLogOther } from '../lib/format'
 import { fetchLogsByCategory } from '../lib/utils'
-import type {
-  LogCategory,
-  LogCursor,
-  LogCursorDirection,
-  UsageLogAccessScope,
-} from '../types'
+import type { LogCategory, UsageLogAccessScope } from '../types'
 import { CommonLogsFilterBar } from './common-logs-filter-bar'
+import { LogListError } from './log-list-error'
 import { TaskLogsFilterBar } from './task-logs-filter-bar'
 import { UsageLogsCursorPagination } from './usage-logs-cursor-pagination'
 import { UsageLogsMobileList } from './usage-logs-mobile-card'
@@ -84,14 +87,24 @@ interface UsageLogsTableProps {
   logCategory: LogCategory
 }
 
-export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
+export function UsageLogsTable(props: UsageLogsTableProps) {
+  const access = useUsageLogAccess()
+  // Reset both the displayed snapshot and cursor history at access boundaries.
+  return (
+    <ScopedUsageLogsTable
+      key={`${props.logCategory}:${access.scope}:${access.userId}`}
+      logCategory={props.logCategory}
+      access={access}
+    />
+  )
+}
+
+function ScopedUsageLogsTable(props: UsageLogsTableProps & {
+  access: ReturnType<typeof useUsageLogAccess>
+}) {
   const { t } = useTranslation()
-  const {
-    scope: accessScope,
-    userId,
-    isAdmin,
-    canViewUsername,
-  } = useUsageLogAccess()
+  const { logCategory } = props
+  const { scope: accessScope, userId, isAdmin, canViewUsername } = props.access
   const isMobile = useMediaQuery('(max-width: 640px)')
   const searchParams = route.useSearch()
   let tableAccessScope = accessScope
@@ -144,17 +157,16 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
 
   const isCommon = logCategory === 'common'
 
-  // 用量日志（common）走游标分页：cursorPages[i] 是第 i 页的游标配置，
-  // 第一页为 { cursor: null, direction: 'next' }；「下一页/加载更多」用 next_cursor + next，
-  // 「上一页」用 prev_cursor + prev。其他日志类别（绘图/任务）仍沿用旧 page 分页。
-  type LogCursorPage = {
-    cursor: LogCursor | null
-    direction: LogCursorDirection
-  }
-  const [cursorPages, setCursorPages] = useState<LogCursorPage[]>([
-    { cursor: null, direction: 'next' },
-  ])
+  // 用量日志（common）走游标分页：「下一页/加载更多」优先复用已访问的下一页配置，
+  // 首次向后翻页才用 next_cursor + next 追加；「上一页」用 prev_cursor + prev。
+  // 其他日志类别（绘图/任务）仍沿用旧 page 分页。
+  const [cursorPages, setCursorPages] = useState<LogCursorPage[]>(
+    createInitialLogCursorPages
+  )
   const [cursorPageIndex, setCursorPageIndex] = useState(0)
+  // 默认乐观使用游标分页；首个响应明确返回 cursor_paging_supported=false
+  // （ClickHouse）时永久回退旧的 page/page_size 分页，直到页面刷新。
+  const [cursorPagingSupported, setCursorPagingSupported] = useState(true)
   const [showAccumulated, setShowAccumulated] = useState(false)
   const pageCacheRef = useRef<Record<number, unknown[]>>({})
   const currentPage = cursorPages[cursorPageIndex] ?? {
@@ -162,6 +174,7 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     direction: 'next' as const,
   }
   const currentAnchor = currentPage.cursor
+  const useCursorPaging = isCommon && cursorPagingSupported
   const filterResetKey = useMemo(
     () => JSON.stringify([searchParams, columnFilters, pagination.pageSize]),
     [searchParams, columnFilters, pagination.pageSize]
@@ -169,21 +182,22 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
 
   useEffect(() => {
     if (!isCommon) return
-    setCursorPages([{ cursor: null, direction: 'next' }])
+    setCursorPages(createInitialLogCursorPages())
     setCursorPageIndex(0)
     setShowAccumulated(false)
     pageCacheRef.current = {}
   }, [filterResetKey, isCommon])
 
-  const { data, isLoading, isFetching } = useQuery({
+  const { data, error, isLoading, isFetching, refetch } = useQuery({
+    retry: false,
     queryKey: [
       'logs',
       logCategory,
       tableAccessScope,
       userId,
-      isCommon ? (currentAnchor?.created_at ?? null) : pagination.pageIndex + 1,
-      isCommon ? (currentAnchor?.id ?? null) : null,
-      isCommon ? currentPage.direction : null,
+      useCursorPaging ? (currentAnchor?.created_at ?? null) : pagination.pageIndex + 1,
+      useCursorPaging ? (currentAnchor?.id ?? null) : null,
+      useCursorPaging ? currentPage.direction : null,
       pagination.pageSize,
       columnFilters,
       searchParams,
@@ -193,40 +207,35 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       const result = await fetchLogsByCategory({
         logCategory,
         accessScope: tableAccessScope,
-        page: isCommon ? 1 : pagination.pageIndex + 1,
+        page: useCursorPaging ? 1 : pagination.pageIndex + 1,
         pageSize: pagination.pageSize,
         searchParams,
         columnFilters,
-        cursor: isCommon ? currentAnchor : undefined,
-        direction: isCommon ? currentPage.direction : undefined,
+        cursor: useCursorPaging ? currentAnchor : undefined,
+        direction: useCursorPaging ? currentPage.direction : undefined,
       })
 
       if (!result?.success) {
-        toast.error(result?.message || t('Failed to load logs'))
-        return DEFAULT_LOGS_DATA
+        // The HTTP interceptor already reports business errors via toast.
+        throw new Error(result?.message || t('Failed to load logs'))
       }
 
       return result.data || DEFAULT_LOGS_DATA
     },
-    placeholderData: (previousData, previousQuery) => {
-      if (
-        previousQuery?.queryKey[1] === logCategory &&
-        previousQuery.queryKey[2] === tableAccessScope &&
-        previousQuery.queryKey[3] === userId
-      ) {
-        return previousData
-      }
-      return undefined
-    },
   })
 
   useEffect(() => {
-    if (!isCommon || !data?.items) return
+    if (!useCursorPaging || !data?.items) return
     pageCacheRef.current[cursorPageIndex] = data.items
-  }, [data, cursorPageIndex, isCommon])
+  }, [data, cursorPageIndex, useCursorPaging])
+
+  useEffect(() => {
+    if (!isCommon || !isLegacyCursorPagingRequired(data)) return
+    setCursorPagingSupported(false)
+  }, [data, isCommon])
 
   const logs = useMemo(() => {
-    if (!isCommon || !showAccumulated) return data?.items || []
+    if (!useCursorPaging || !showAccumulated) return data?.items || []
     const items: unknown[] = []
     for (let i = 0; i <= cursorPageIndex; i++) {
       const pageItems =
@@ -236,52 +245,49 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       if (pageItems) items.push(...pageItems)
     }
     return items
-  }, [isCommon, showAccumulated, data, cursorPageIndex])
-  const hasMore = Boolean(data?.has_more && data?.next_cursor)
+  }, [useCursorPaging, showAccumulated, data, cursorPageIndex])
+  const canGoNext = canAdvanceCursorPage(
+    cursorPages,
+    cursorPageIndex,
+    data
+  )
 
   const goToNextPage = () => {
-    if (!hasMore || !data?.next_cursor) return
-    setCursorPages((prev) => [
-      ...prev.slice(0, cursorPageIndex + 1),
-      { cursor: data.next_cursor ?? null, direction: 'next' },
-    ])
-    setCursorPageIndex(cursorPageIndex + 1)
+    const next = advanceCursorPage(cursorPages, cursorPageIndex, data)
+    if (!next) return
+    setCursorPages(next.pages)
+    setCursorPageIndex(next.pageIndex)
     setShowAccumulated(false)
   }
 
   const goToPreviousPage = () => {
-    if (cursorPageIndex <= 0) return
-    const prevCursor = data?.prev_cursor
-    if (prevCursor) {
-      // 上一页走 prev 游标契约：cursor=当前页首条 prev_cursor，direction=prev 取更新的那一页。
-      setCursorPages((prev) => {
-        const next = [...prev]
-        next[cursorPageIndex - 1] = {
-          cursor: prevCursor,
-          direction: 'prev',
-        }
-        return next
-      })
-    }
-    setCursorPageIndex(cursorPageIndex - 1)
+    const previous = retreatCursorPage(cursorPages, cursorPageIndex, data)
+    if (!previous) return
+    setCursorPages(previous.pages)
+    setCursorPageIndex(previous.pageIndex)
     setShowAccumulated(false)
   }
 
   const loadMore = () => {
-    if (!hasMore || !data?.next_cursor) return
-    setCursorPages((prev) => [
-      ...prev.slice(0, cursorPageIndex + 1),
-      { cursor: data.next_cursor ?? null, direction: 'next' },
-    ])
-    setCursorPageIndex(cursorPageIndex + 1)
+    const next = advanceCursorPage(cursorPages, cursorPageIndex, data)
+    if (!next) return
+    setCursorPages(next.pages)
+    setCursorPageIndex(next.pageIndex)
     setShowAccumulated(true)
   }
 
   const columns = useColumnsByCategory(logCategory, tableAccessScope)
-  const isLoadingData = isLoading || (isFetching && !data)
+  // Display only: never publish old rows as a successful query or cursor page.
+  const [lastRows, setLastRows] = useState<unknown[]>([])
+  useEffect(() => {
+    if (data && !error) setLastRows(logs)
+  }, [data, error, logs])
+  const current = Boolean(data && !error)
+  const visibleRows = current ? logs : lastRows
+  const isLoadingData = !visibleRows.length && (isLoading || (isFetching && !data))
 
   const { table } = useDataTable({
-    data: logs as Record<string, unknown>[],
+    data: visibleRows as Record<string, unknown>[],
     columns: columns as ColumnDef<Record<string, unknown>>[],
     columnFilters,
     columnVisibilityStorageKey: getColumnVisibilityStorageKey(
@@ -295,20 +301,35 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
     manualPagination: true,
     manualFiltering: true,
     totalCount: data?.total || 0,
-    ensurePageInRange,
+    ensurePageInRange: current ? ensurePageInRange : undefined,
   })
+
+  const toolbar = isCommon ? (
+    <CommonLogsFilterBar table={table} />
+  ) : (
+    <TaskLogsFilterBar table={table} logCategory={logCategory} />
+  )
+
+  if (error && !visibleRows.length) {
+    return (
+      <div className='flex min-h-0 flex-1 flex-col gap-4 overflow-y-auto'>
+        {toolbar}
+        <LogListError error={error} onRetry={() => void refetch()} />
+      </div>
+    )
+  }
 
   return (
     <DataTablePage
       table={table}
       columns={columns as ColumnDef<Record<string, unknown>>[]}
-      showPagination={!isCommon}
+      showPagination={current && !useCursorPaging}
       afterTable={
-        isCommon ? (
+        current && useCursorPaging ? (
           <UsageLogsCursorPagination
             total={data?.total || 0}
             pageSize={pagination.pageSize}
-            hasMore={hasMore}
+            canGoNext={canGoNext}
             canGoPrevious={cursorPageIndex > 0}
             isLoading={isFetching}
             onPrevious={goToPreviousPage}
@@ -339,11 +360,12 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
         />
       }
       toolbar={
-        isCommon ? (
-          <CommonLogsFilterBar table={table} />
-        ) : (
-          <TaskLogsFilterBar table={table} logCategory={logCategory} />
-        )
+        <>
+          {toolbar}
+          {error && (
+            <LogListError error={error} showingPrevious onRetry={() => void refetch()} />
+          )}
+        </>
       }
       renderRow={(row) => {
         const logType = (row.original as Record<string, unknown>).type as

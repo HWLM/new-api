@@ -49,6 +49,7 @@ export const DEFAULT_LOGS_DATA = {
   has_more: false,
   next_cursor: null,
   prev_cursor: null,
+  cursor_paging_supported: true,
 }
 
 // ============================================================================

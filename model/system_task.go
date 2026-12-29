@@ -208,6 +208,15 @@ func GetLatestSystemTask(taskType string) (*SystemTask, error) {
 	return &task, nil
 }
 
+// CountSystemTasksSince 统计某类型在 since（含）之后创建、指定状态的任务数。
+func CountSystemTasksSince(taskType string, status SystemTaskStatus, since int64) (int64, error) {
+	var count int64
+	err := DB.Model(&SystemTask{}).
+		Where("type = ? AND status = ? AND created_at >= ?", taskType, status, since).
+		Count(&count).Error
+	return count, err
+}
+
 func GetLatestSystemTasks(taskTypes []string) (map[string]*SystemTask, error) {
 	tasksByType := map[string]*SystemTask{}
 	if len(taskTypes) == 0 {

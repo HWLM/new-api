@@ -140,7 +140,7 @@ func evalLogAlertRule(ctx context.Context, rule *model.LogAlertRule, now time.Ti
 	}
 	windowTo := nowUnix
 
-	q, hasScope := buildLogAlertBaseQuery(ctx, rule, windowFrom, windowTo)
+	_, hasScope := buildLogAlertBaseQuery(ctx, rule, windowFrom, windowTo)
 	if !hasScope {
 		// scope 目标为空 / 非法：本窗口没有可扫的记录，仍推进水位避免下次窗口无限扩大
 		_ = model.TouchLogAlertRuleLastScan(ctx, rule.Id, windowTo)
@@ -156,41 +156,52 @@ func evalLogAlertRule(ctx context.Context, rule *model.LogAlertRule, now time.Ti
 		return
 	}
 
+	// 扫描窗口可能跨过热窗/冷表边界（例如服务停机恢复后）。按时间路由拆成冷表段与热表段，
+	// 再从旧到新扫描，保证已迁入 logs_archive 的错误日志不会漏报。
+	parts := buildLogAlertScanParts(nowUnix, windowFrom, windowTo)
+	if len(parts) == 0 {
+		_ = model.TouchLogAlertRuleLastScan(ctx, rule.Id, windowTo)
+		return
+	}
+
 	// 流式聚合：桶只存 O(1) 大小的聚合值，与日志条数无关，天然无内存上限
 	aggs := map[string]*logAlertAgg{}
 	order := make([]string, 0, 16)
 
-	var batch []model.Log
-	err := q.
-		Select("id, user_id, username, token_id, token_name, channel_id, request_id, content").
-		Order("id ASC"). // 升序：批内游标天然递增，SampleId 覆写等于保留最新
-		FindInBatches(&batch, logAlertBatchSize, func(_ *gorm.DB, _ int) error {
-			for i := range batch {
-				lg := &batch[i]
-				// 排除语义：命中任一 filter 行 = 用户想屏蔽的噪音，跳过不告警；
-				// 只有"没命中任何 filter"的日志才计入告警桶。
-				if matchLogAlertFilters(lg.Content, filters) {
-					continue
+	for _, part := range parts {
+		qPart, _ := buildLogAlertBaseQueryOnTable(ctx, rule, part.table, part.rng.Start, part.rng.End)
+		var batch []model.Log
+		err := qPart.
+			Select("id, user_id, username, token_id, token_name, channel_id, request_id, content").
+			Order("id ASC"). // 升序：批内游标天然递增，SampleId 覆写等于保留最新
+			FindInBatches(&batch, logAlertBatchSize, func(_ *gorm.DB, _ int) error {
+				for i := range batch {
+					lg := &batch[i]
+					// 排除语义：命中任一 filter 行 = 用户想屏蔽的噪音，跳过不告警；
+					// 只有"没命中任何 filter"的日志才计入告警桶。
+					if matchLogAlertFilters(lg.Content, filters) {
+						continue
+					}
+					sv, sl := scopeKeyFor(rule, lg)
+					a, ok := aggs[sv]
+					if !ok {
+						a = &logAlertAgg{ScopeValue: sv, ScopeLabel: sl}
+						aggs[sv] = a
+						order = append(order, sv)
+					}
+					a.HitCount++
+					a.SampleId = lg.Id // 升序扫描：最后写入的即窗口内最新一条
+					a.SampleReq = lg.RequestId
+					addRequestID(&a.RequestIDs, lg.RequestId)
 				}
-				sv, sl := scopeKeyFor(rule, lg)
-				a, ok := aggs[sv]
-				if !ok {
-					a = &logAlertAgg{ScopeValue: sv, ScopeLabel: sl}
-					aggs[sv] = a
-					order = append(order, sv)
-				}
-				a.HitCount++
-				a.SampleId = lg.Id // 升序扫描：最后写入的即窗口内最新一条
-				a.SampleReq = lg.RequestId
-				addRequestID(&a.RequestIDs, lg.RequestId)
-			}
-			return ctx.Err() // 超时/取消 → 中止本批循环
-		}).Error
+				return ctx.Err() // 超时/取消 → 中止本批循环
+			}).Error
 
-	if err != nil {
-		common.SysError(fmt.Sprintf("log alert rule=%d scan failed: %s", rule.Id, err.Error()))
-		// 不推水位：下 tick 从同一 windowFrom 重扫；重复告警由冷却机制拦住
-		return
+		if err != nil {
+			common.SysError(fmt.Sprintf("log alert rule=%d scan failed: %s", rule.Id, err.Error()))
+			// 不推水位：下 tick 从同一 windowFrom 重扫；重复告警由冷却机制拦住
+			return
+		}
 	}
 
 	// 逐桶告警
@@ -260,6 +271,27 @@ func addRequestID(ids *[]string, requestID string) {
 	*ids = append(*ids, requestID)
 }
 
+type logAlertScanPart struct {
+	table string
+	rng   model.LogTimeRange
+}
+
+// buildLogAlertScanParts 把告警扫描窗口按冷热路由拆成从旧到新的扫描段。
+func buildLogAlertScanParts(nowUnix, windowFrom, windowTo int64) []logAlertScanPart {
+	if windowTo <= windowFrom {
+		return nil
+	}
+	route := model.RouteLogTimeWindow(nowUnix, windowFrom, windowTo-1)
+	parts := make([]logAlertScanPart, 0, 2)
+	if route.Cold != nil {
+		parts = append(parts, logAlertScanPart{table: model.LogArchiveTableName, rng: *route.Cold})
+	}
+	if route.Hot != nil {
+		parts = append(parts, logAlertScanPart{table: "logs", rng: *route.Hot})
+	}
+	return parts
+}
+
 func containsRequestID(ids []string, requestID string) bool {
 	for _, id := range ids {
 		if id == requestID {
@@ -272,8 +304,14 @@ func containsRequestID(ids []string, requestID string) bool {
 // buildLogAlertBaseQuery 拼装 rule 对应的 WHERE 子句。
 // 第二个返回值 hasScope=false 表示 scope 目标为空/非法，本 rule 本窗口无可扫记录。
 func buildLogAlertBaseQuery(ctx context.Context, rule *model.LogAlertRule, from, to int64) (*gorm.DB, bool) {
+	return buildLogAlertBaseQueryOnTable(ctx, rule, "logs", from, to)
+}
+
+// buildLogAlertBaseQueryOnTable 在指定日志表/时间窗上拼装 rule 对应的查询。
+func buildLogAlertBaseQueryOnTable(ctx context.Context, rule *model.LogAlertRule, table string, from, to int64) (*gorm.DB, bool) {
 	q := model.LOG_DB.WithContext(ctx).
 		Model(&model.Log{}).
+		Table(table).
 		Where("type = ?", model.LogTypeError).
 		Where("created_at >= ? AND created_at < ?", from, to)
 

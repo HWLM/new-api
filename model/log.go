@@ -568,70 +568,159 @@ func BackfillClaudeCacheTokens(batchSize int, progress func(scanned, written int
 		}
 		triggerLogStatsDailyRecomputeDays(days)
 	}()
-	for {
-		var rows []struct {
-			Id        int64
-			Other     string
-			CreatedAt int64
-		}
-		if err := LOG_DB.Model(&Log{}).
-			Where("claude_cache_tokens = 0").
-			Where("id > ?", cursor).
-			Where("other LIKE ? OR other LIKE ?", `%"usage_semantic":"anthropic"%`, `%"claude":true%`).
-			Order("id").
-			Limit(batchSize).
-			Select("id, other, created_at").
-			Scan(&rows).Error; err != nil {
-			return written, err
-		}
-		if len(rows) == 0 {
-			return written, nil
-		}
-		var batchWritten int64
-		err := LOG_DB.Transaction(func(tx *gorm.DB) error {
-			for _, row := range rows {
-				tokens := ClaudeCacheTokensFromOther(row.Other)
-				if tokens == 0 {
-					continue
-				}
-				// 再确认一次零值：批内这一行可能已被其它实例或新写入改过，
-				// 无条件按 id 覆盖会把更新的值写回旧值。
-				result := tx.Model(&Log{}).
-					Where("id = ? AND claude_cache_tokens = 0", row.Id).
-					Update("claude_cache_tokens", tokens)
-				if result.Error != nil {
-					return result.Error
-				}
-				if result.RowsAffected > 0 && row.CreatedAt > 0 {
-					dayStart := LogDayStartUnix(row.CreatedAt)
-					if dayStart >= coverStart && dayStart < coverEnd {
-						affectedDays[dayStart] = struct{}{}
-					}
-				}
-				batchWritten += result.RowsAffected
+	tables := []string{"logs"}
+	if LogArchiveRoutingAvailable() && LOG_DB.Migrator().HasTable(LogArchiveTableName) {
+		tables = append(tables, LogArchiveTableName)
+	}
+	for _, table := range tables {
+		cursor = 0
+		for {
+			var rows []struct {
+				Id        int64
+				Other     string
+				CreatedAt int64
 			}
-			return nil
-		})
-		if err != nil {
-			// 整批回滚，batchWritten 不能计入总数。
-			return written, err
-		}
-		written += batchWritten
-		cursor = rows[len(rows)-1].Id
-		scanned += int64(len(rows))
-		if progress != nil {
-			progress(scanned, written)
+			if err := LOG_DB.Table(table).
+				Where("claude_cache_tokens = 0").
+				Where("id > ?", cursor).
+				Where("other LIKE ? OR other LIKE ?", `%"usage_semantic":"anthropic"%`, `%"claude":true%`).
+				Order("id").
+				Limit(batchSize).
+				Select("id, other, created_at").
+				Scan(&rows).Error; err != nil {
+				return written, err
+			}
+			if len(rows) == 0 {
+				break
+			}
+			var batchWritten int64
+			err := LOG_DB.Transaction(func(tx *gorm.DB) error {
+				for _, row := range rows {
+					tokens := ClaudeCacheTokensFromOther(row.Other)
+					if tokens == 0 {
+						continue
+					}
+					// 再确认一次零值：批内这一行可能已被其它实例或新写入改过，
+					// 无条件按 id 覆盖会把更新的值写回旧值。
+					result := tx.Table(table).
+						Where("id = ? AND claude_cache_tokens = 0", row.Id).
+						Update("claude_cache_tokens", tokens)
+					if result.Error != nil {
+						return result.Error
+					}
+					if result.RowsAffected > 0 && row.CreatedAt > 0 {
+						dayStart := LogDayStartUnix(row.CreatedAt)
+						if dayStart >= coverStart && dayStart < coverEnd {
+							affectedDays[dayStart] = struct{}{}
+						}
+					}
+					batchWritten += result.RowsAffected
+				}
+				return nil
+			})
+			if err != nil {
+				// 整批回滚，batchWritten 不能计入总数。
+				return written, err
+			}
+			written += batchWritten
+			cursor = rows[len(rows)-1].Id
+			scanned += int64(len(rows))
+			if progress != nil {
+				progress(scanned, written)
+			}
 		}
 	}
+	return written, nil
 }
 
 // FillUsersTotalQuota 用户列表展示用：优先使用已落库的 users.total_quota（列表查询已带出）。
 //
-// 冷热分层后不在线聚合历史 logs（也不查冷表/汇总表，方案 §8 第 10 条）。
-// 缺失 total_quota（历史遗留用户）时保持 NULL 不落库近似值（quota+used_quota 与旧 logs 净额口径不同，
-// 落库后不再修正会永久偏差）。
+// 已启用冷热分层（PostgreSQL 且冷表可能已有历史数据）时不在线聚合历史 logs：
+// 热表只剩最近 30 天，按热表净额回填与旧口径不同，落库后不再修正会永久偏差，
+// 因此缺失 total_quota 时保持 NULL（方案 §8 第 10 条）。
+// 非 PostgreSQL 或冷表尚无数据时仍保留旧的在线补齐逻辑，避免全局行为变化。
 func FillUsersTotalQuota(users []*User) error {
-	_ = users
+	hasMissing := false
+	for _, user := range users {
+		if user != nil && user.TotalQuota == nil {
+			hasMissing = true
+			break
+		}
+	}
+	if !hasMissing {
+		return nil
+	}
+	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) &&
+		(LogArchiveRoutingAvailable() || LogArchiveHasData()) {
+		return nil
+	}
+	return fillUsersTotalQuotaFromLogs(users)
+}
+
+// fillUsersTotalQuotaFromLogs 旧的在热表 logs 净额补齐 total_quota 逻辑，
+// 仅在未启用冷热分层的日志库上使用（热表仍是完整历史）。
+func fillUsersTotalQuotaFromLogs(users []*User) error {
+	if len(users) == 0 {
+		return nil
+	}
+
+	userIDs := make([]int, 0, len(users))
+	for _, user := range users {
+		if user != nil && user.TotalQuota == nil {
+			userIDs = append(userIDs, user.Id)
+		}
+	}
+	if len(userIDs) == 0 {
+		return nil
+	}
+
+	netQuotaDeltaByUser := make(map[int]int64, len(userIDs))
+	if common.LogConsumeEnabled && LOG_DB != nil {
+		type netUsedQuotaRow struct {
+			UserId        int
+			NetQuotaDelta int64
+		}
+		var rows []netUsedQuotaRow
+		if err := LOG_DB.Model(&Log{}).
+			Where("user_id IN ?", userIDs).
+			Where("type IN ?", NetQuotaSumTypes()).
+			Select("user_id, " + NetQuotaSumExpr() + " AS net_quota_delta").
+			Group("user_id").
+			Scan(&rows).Error; err != nil {
+			return err
+		}
+		for _, row := range rows {
+			netQuotaDeltaByUser[row.UserId] = max(row.NetQuotaDelta, 0)
+		}
+	} else {
+		for _, user := range users {
+			if user != nil && user.TotalQuota == nil {
+				netQuotaDeltaByUser[user.Id] = int64(max(user.UsedQuota, 0))
+			}
+		}
+	}
+	for _, user := range users {
+		if user == nil || user.TotalQuota != nil {
+			continue
+		}
+		netQuotaDelta := netQuotaDeltaByUser[user.Id]
+		totalQuota := int64(user.Quota) + netQuotaDelta
+		if totalQuota < 0 {
+			totalQuota = 0
+		}
+		result := DB.Model(&User{}).
+			Where("id = ? AND total_quota IS NULL", user.Id).
+			Update("total_quota", totalQuota)
+		if result.Error != nil {
+			return result.Error
+		}
+		if result.RowsAffected == 0 {
+			if err := DB.Model(&User{}).Where("id = ?", user.Id).Select("total_quota").Scan(&totalQuota).Error; err != nil {
+				return err
+			}
+		}
+		user.TotalQuota = &totalQuota
+	}
 	return nil
 }
 
@@ -973,9 +1062,40 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
 		order = clickHouseLogOrder("")
 	}
-	err = LOG_DB.Model(&Log{}).Where("token_id = ?", tokenId).Order(order).Limit(common.MaxRecentItems).Find(&logs).Error
-	formatUserLogs(logs, 0)
-	return logs, err
+	tables := []string{"logs"}
+	if LogArchiveRoutingAvailable() && LOG_DB.Migrator().HasTable(LogArchiveTableName) {
+		tables = append(tables, LogArchiveTableName)
+	}
+	seen := make(map[int]struct{}, common.MaxRecentItems)
+	merged := make([]*Log, 0, common.MaxRecentItems)
+	for _, table := range tables {
+		var part []*Log
+		if err = LOG_DB.Table(table).
+			Where("token_id = ?", tokenId).
+			Order(order).
+			Limit(common.MaxRecentItems).
+			Find(&part).Error; err != nil {
+			return nil, err
+		}
+		for _, log := range part {
+			if _, ok := seen[log.Id]; ok {
+				continue
+			}
+			seen[log.Id] = struct{}{}
+			merged = append(merged, log)
+		}
+	}
+	sort.SliceStable(merged, func(i, j int) bool {
+		if merged[i].CreatedAt != merged[j].CreatedAt {
+			return merged[i].CreatedAt > merged[j].CreatedAt
+		}
+		return merged[i].Id > merged[j].Id
+	})
+	if len(merged) > common.MaxRecentItems {
+		merged = merged[:common.MaxRecentItems]
+	}
+	formatUserLogs(merged, 0)
+	return merged, nil
 }
 
 func RecordLog(userId int, logType int, content string) {
@@ -1643,15 +1763,25 @@ func logStatsCoveredDates(start, end int64) map[string]struct{} {
 	if LOG_DB == nil {
 		return covered
 	}
+	startDate := LogStatsDateLowerBound(start)
+	endDate := LogStatsDateLowerBound(end)
 	var dates []string
+	cacheKey := fmt.Sprintf("log:stats:covered:%s:%s", startDate, endDate)
+	if cacheGetJSON(cacheKey, &dates) {
+		for _, date := range dates {
+			covered[date] = struct{}{}
+		}
+		return covered
+	}
 	err := LOG_DB.Table(LogStatsDailyTableName).
-		Where(LogStatsDailyTableName+".stat_date >= ?", LogStatsDateLowerBound(start)).
-		Where(LogStatsDailyTableName+".stat_date < ?", LogStatsDateLowerBound(end)).
-		Pluck("CAST("+LogStatsDailyTableName+".stat_date AS TEXT)", &dates).Error
+		Where(LogStatsDailyTableName+".stat_date >= ?", startDate).
+		Where(LogStatsDailyTableName+".stat_date < ?", endDate).
+		Pluck("DISTINCT CAST("+LogStatsDailyTableName+".stat_date AS TEXT)", &dates).Error
 	if err != nil {
 		common.SysError("failed to query log_stats_daily covered dates: " + err.Error())
 		return covered
 	}
+	cacheSetJSON(cacheKey, dates)
 	for _, date := range dates {
 		covered[date] = struct{}{}
 	}
@@ -1716,15 +1846,14 @@ func resolveLogAggregateRoute(now, startTimestamp, endTimestamp int64) LogAggreg
 var LogStatsDailyRecomputeHook func(dayStarts []int64) error
 
 // logStatsRecomputeDayStarts 把受影响行的 created_at 换算为落在汇总保留窗
-// [hotStart, 今天) 内的自然日起点（去重、升序）。
-// 早于 hotStart 的日期属于热表清理范围（明细会被迁到冷表、热表读到空），重算只会用空数据
-// 覆盖旧汇总，因此不触发重算；只重算 [hotStart, 今天) 内仍有完整热表明细的自然日。
+// [todayStart - 30 天, 今天) 内的自然日起点（去重、升序）。
+// 汇总覆盖窗比热窗多出最老的一天（今天 - 30 天），这一天同样需要重算；
+// 重算时由 service 层按日路由选择热表/冷表数据源，不再假设明细一定还在热表。
 func logStatsRecomputeDayStarts(now int64, timestamps []int64) []int64 {
 	if len(timestamps) == 0 {
 		return nil
 	}
-	hotStart := LogHotStartUnix(now)
-	_, coverEnd := LogStatsCoverRange(now)
+	coverStart, coverEnd := LogStatsCoverRange(now)
 	seen := make(map[int64]struct{})
 	out := make([]int64, 0)
 	for _, ts := range timestamps {
@@ -1732,7 +1861,7 @@ func logStatsRecomputeDayStarts(now int64, timestamps []int64) []int64 {
 			continue
 		}
 		dayStart := LogDayStartUnix(ts)
-		if dayStart < hotStart || dayStart >= coverEnd {
+		if dayStart < coverStart || dayStart >= coverEnd {
 			continue
 		}
 		if _, ok := seen[dayStart]; ok {
@@ -2238,9 +2367,28 @@ func GetUserQuotaHistoryNewerDelta(userId int, beforeId int) (delta int64, hasUn
 	return GetUserQuotaHistoryNewerDeltaRange(userId, beforeId, 0, 0)
 }
 
-// GetUserQuotaHistoryNewerDeltaRange 与 GetUserQuotaHistoryNewerDelta 相同，
-// 但显式带 created_at 时间窗（0 表示默认最近 30 个自然日，起点 hotStart），并按时间窗路由热 / 冷表。
+// GetUserQuotaHistoryNewerDeltaRange 计算查询时间窗内、比 beforeId 更新的额度变动。
+// 只用于计算“当前页最新一行在其所属查询窗内”的变动；
+// 若查询窗结束时间早于当前时刻，调用方还必须叠加 GetUserQuotaHistoryNewerDeltaAfter 的结果。
 func GetUserQuotaHistoryNewerDeltaRange(userId int, beforeId int, startTimestamp, endTimestamp int64) (delta int64, hasUnknown bool, err error) {
+	return getUserQuotaHistoryDeltaInWindow(userId, beforeId, startTimestamp, endTimestamp)
+}
+
+// GetUserQuotaHistoryNewerDeltaAfter 计算查询窗结束之后到当前时刻的全部额度变动。
+// 历史日期筛选时，仅统计查询窗内的 newerDelta 会漏掉区间结束后的流水，导致从当前余额
+// 倒推历史余额整体偏移；本函数按时间窗路由热 / 冷表补齐这一段。
+func GetUserQuotaHistoryNewerDeltaAfter(userId int, afterTimestamp int64) (delta int64, hasUnknown bool, err error) {
+	if afterTimestamp <= 0 {
+		return 0, false, nil
+	}
+	now := common.GetTimestamp()
+	if afterTimestamp >= now {
+		return 0, false, nil
+	}
+	return getUserQuotaHistoryDeltaInWindow(userId, 0, afterTimestamp+1, now)
+}
+
+func getUserQuotaHistoryDeltaInWindow(userId int, beforeId int, startTimestamp, endTimestamp int64) (delta int64, hasUnknown bool, err error) {
 	if LOG_DB == nil {
 		return 0, false, errors.New("log database is not initialized")
 	}
@@ -2269,8 +2417,10 @@ func GetUserQuotaHistoryNewerDeltaRange(userId int, beforeId int, startTimestamp
 		var row quotaHistoryDeltaRow
 		tx := userQuotaHistoryQueryOn(part.table, userId)
 		tx = applyLogTimeRange(tx, part.table+".created_at", part.rng)
+		if beforeId > 0 {
+			tx = tx.Where(part.table+".id > ?", beforeId)
+		}
 		if err = tx.
-			Where(part.table+".id > ?", beforeId).
 			Select(
 				"COALESCE(SUM(" + signedDeltaExpr + "), 0) AS delta, COALESCE(SUM(" + unknownExpr + "), 0) AS unknown_count",
 			).
@@ -2420,12 +2570,16 @@ type Stat struct {
 // cacheTokensInnerExpr 返回 other.cache_tokens + other.cache_creation_tokens
 // 在三种数据库下的等价 SQL 片段（不含外层 SUM/COALESCE）。
 func cacheTokensInnerExpr() string {
-	if common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+	dialect := ""
+	if LOG_DB != nil && LOG_DB.Dialector != nil {
+		dialect = strings.ToLower(LOG_DB.Dialector.Name())
+	}
+	if dialect == "postgres" || (dialect == "" && common.UsingLogDatabase(common.DatabaseTypePostgreSQL)) {
 		// PostgreSQL：other 是 text，先用正则确认形如 JSON 对象再 cast，避免对非 JSON 行直接 cast 报错。
 		return `CASE WHEN other ~ '^\s*\{' THEN COALESCE(NULLIF(other::jsonb->>'cache_tokens','')::bigint, 0) ELSE 0 END` +
 			` + CASE WHEN other ~ '^\s*\{' THEN COALESCE(NULLIF(other::jsonb->>'cache_creation_tokens','')::bigint, 0) ELSE 0 END`
 	}
-	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+	if dialect == "mysql" || (dialect == "" && common.UsingLogDatabase(common.DatabaseTypeMySQL)) {
 		// MySQL 5.7.8+：用 JSON_VALID 保护，JSON_EXTRACT 通过 + 0 隐式转 number。
 		return `CASE WHEN JSON_VALID(other) THEN COALESCE(JSON_EXTRACT(other, '$.cache_tokens') + 0, 0) ELSE 0 END` +
 			` + CASE WHEN JSON_VALID(other) THEN COALESCE(JSON_EXTRACT(other, '$.cache_creation_tokens') + 0, 0) ELSE 0 END`
@@ -2475,15 +2629,6 @@ func subTokensStatsExpr(openaiIds, otherIds []int) string {
 	}
 	return "COALESCE(SUM(CASE WHEN channel_id IN (" + intsToCSV(openaiIds) +
 		") THEN " + base + " ELSE " + withCache + " END), 0) AS sub_tokens"
-}
-
-// subTokensColdExpr 返回冷表 logs_archive 上 sub_tokens 的表达式：
-// 按方案 §8 第 5 条不解析冷表 other JSON，且冷表没有预存的 cache_tokens / cache_creation_tokens 列，
-// 因此冷表段只计 prompt_tokens + completion_tokens（只统计 type=2）；
-// claude_cache_tokens 是独立指标，不计入 sub_tokens。
-func subTokensColdExpr() string {
-	consumeType := strconv.Itoa(LogTypeConsume)
-	return "COALESCE(SUM(CASE WHEN type = " + consumeType + " THEN prompt_tokens + completion_tokens ELSE 0 END), 0) AS sub_tokens"
 }
 
 // intsToCSV 把 int 切片拼成逗号分隔字符串，用于直接嵌入 SQL 的 IN 列表。
@@ -2678,7 +2823,8 @@ func sumNetQuotaInLogTable(table string, scope logStatScope, rng LogTimeRange) (
 // sumSubStatOverWindow 按时间窗路由汇总 sub 渠道的 sub_quota / sub_tokens：
 // 已结束且落在汇总覆盖内的整日读 log_stats_daily（预存 cache_tokens/cache_creation_tokens 列），
 // 热表段用 logs 原口径（other JSON 的 cache_tokens/cache_creation_tokens），
-// 冷表段不解析 other JSON 只计 prompt+completion（方案 §8 第 5 条）。
+// 冷表段与热表使用同一口径（other JSON 的 cache_tokens/cache_creation_tokens），
+// 保证日志迁移后 sub_tokens 不因冷热表不同而少算。
 // now 由调用方传入，保证与 quota 计算使用同一时间基准。
 func sumSubStatOverWindow(now int64, scope logStatScope, subIds, openaiIds, otherIds []int, startTimestamp, endTimestamp int64) (statSubResult, error) {
 	var result statSubResult
@@ -2713,10 +2859,6 @@ func sumSubStatOverWindow(now int64, scope logStatScope, subIds, openaiIds, othe
 			return result, err
 		}
 		tokensExpr := subTokensExpr(openaiIds, otherIds)
-		if part.table == LogArchiveTableName {
-			// 冷表不解析 other JSON，也不含预存 cache 列：只计 prompt+completion。
-			tokensExpr = subTokensColdExpr()
-		}
 		tx = applyLogTimeRange(tx, part.table+".created_at", part.rng).
 			Where(part.table+".channel_id IN ?", subIds).
 			Where(part.table+".type IN ?", NetQuotaSumTypes()).
@@ -3084,6 +3226,21 @@ func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
 		return 0, err
 	}
 	return total, nil
+}
+
+// DeleteArchivedCreditSnapshotBatch 仅过期已迁入冷表且热表不再持有的授信快照。
+func DeleteArchivedCreditSnapshotBatch(ctx context.Context, cutoff int64, limit int) (int64, error) {
+	db := LOG_DB.WithContext(ctx)
+	const eligible = `credit_log_snapshot.created_at < ?
+		AND EXISTS (SELECT 1 FROM logs_archive a WHERE a.id = credit_log_snapshot.log_id AND a.created_at = credit_log_snapshot.created_at)
+		AND NOT EXISTS (SELECT 1 FROM logs h WHERE h.id = credit_log_snapshot.log_id)`
+	var ids []int
+	if err := db.Model(&CreditLogSnapshot{}).Where(eligible, cutoff).
+		Order("created_at, id").Limit(limit).Pluck("id", &ids).Error; err != nil || len(ids) == 0 {
+		return 0, err
+	}
+	result := db.Where("id IN ?", ids).Where(eligible, cutoff).Delete(&CreditLogSnapshot{})
+	return result.RowsAffected, result.Error
 }
 
 // DeleteOldCreditSnapshotBatch 与日志保留窗一致；按主键批删以兼容三种数据库的 LIMIT 行为。

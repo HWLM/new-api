@@ -33,6 +33,9 @@ const (
 	logStatsDailyRecomputeDayTimeout = 20 * time.Second
 	// logStatsDailyRecomputeTotalTimeout 一次触发重算（可能涉及多个自然日）的总时间预算。
 	logStatsDailyRecomputeTotalTimeout = 30 * time.Second
+	// logStatsDailyWatermarkKey 记录「已完整覆盖到哪一天」的 options key（值 YYYY-MM-DD，上海时间）。
+	// 缺失水位时首次任务自动携带 30 天回填；失败不写水位，下一个自然日的每日触发会再次携带完整回填。
+	logStatsDailyWatermarkKey = "log_stats_daily_watermark"
 )
 
 // logStatsDailyRecomputeGroup 按自然日去重并发重算（同一自然日同时只跑一个聚合）。
@@ -85,6 +88,7 @@ func recomputeLogStatsDailyDay(dayStart int64) error {
 // 默认每次重算最近 logStatsDailyRefreshDays 个已完成自然日（补偿迟到写入/前一日失败）；
 // BackfillDays > 0 表示回填最近 N 个完整自然日（可重跑）。
 type LogStatsDailyRefreshPayload struct {
+	Attempt      int `json:"attempt,omitempty"` // 仅自动首次回填设置，从 1 开始
 	BackfillDays int `json:"backfill_days,omitempty"`
 }
 
@@ -269,6 +273,150 @@ func logStatsDailyRowUpsertArgs(statDate string, row *logStatsDailyAggregateRow)
 	}
 }
 
+// logStatsDailyWatermarkDay 读取已完整覆盖的汇总水位（最后一个已结束自然日）。
+// 缺失、非法或晚于昨天的水位按无效处理。
+func logStatsDailyWatermarkDay(now int64) (int64, bool) {
+	raw := strings.TrimSpace(model.GetOptionString(logStatsDailyWatermarkKey))
+	if raw == "" {
+		return 0, false
+	}
+	parsed, err := time.ParseInLocation("2006-01-02", raw, model.LogShanghaiLocation())
+	if err != nil {
+		return 0, false
+	}
+	dayStart := parsed.Unix()
+	_, coverEnd := model.LogStatsCoverRange(now)
+	if dayStart > coverEnd-model.LogSecondsPerDay {
+		return 0, false
+	}
+	return dayStart, true
+}
+
+// CompletedLogStatsRange 返回保留窗口内、已通过完整回填水位确认的上海自然日闭区间。
+func CompletedLogStatsRange(now int64) (string, string, bool) {
+	if !model.LogStatsRoutingAvailable() {
+		return "", "", false
+	}
+	last, ok := logStatsDailyWatermarkDay(now)
+	first, _ := model.LogStatsCoverRange(now)
+	if !ok || last < first || !model.LOG_DB.Migrator().HasTable(model.LogStatsDailyTableName) {
+		return "", "", false
+	}
+	return model.LogStatsDateLowerBound(first), model.LogStatsDateLowerBound(last), true
+}
+
+// logStatsDailyDaysToProcess 返回本次任务需要重算的自然日（升序）。
+//   - BackfillDays > 0：最近 N 个完整自然日；
+//   - 否则：最近 logStatsDailyRefreshDays 天，加上水位之后到昨天的缺口（限制在汇总保留窗内）。
+func logStatsDailyDaysToProcess(now int64, payload LogStatsDailyRefreshPayload, watermarkDay int64, hasWatermark bool) []int64 {
+	todayStart := model.LogTodayStartUnix(now)
+	coverStart, _ := model.LogStatsCoverRange(now)
+	yesterday := todayStart - model.LogSecondsPerDay
+	selected := make(map[int64]struct{})
+	if payload.BackfillDays > 0 {
+		days := payload.BackfillDays
+		if days > logStatsDailyMaxBackfillDays {
+			days = logStatsDailyMaxBackfillDays
+		}
+		for i := 0; i < days; i++ {
+			selected[todayStart-int64(i+1)*model.LogSecondsPerDay] = struct{}{}
+		}
+	} else {
+		for i := 0; i < logStatsDailyRefreshDays; i++ {
+			selected[todayStart-int64(i+1)*model.LogSecondsPerDay] = struct{}{}
+		}
+		if hasWatermark {
+			gapStart := watermarkDay + model.LogSecondsPerDay
+			if gapStart < coverStart {
+				gapStart = coverStart
+			}
+			for dayStart := gapStart; dayStart <= yesterday; dayStart += model.LogSecondsPerDay {
+				selected[dayStart] = struct{}{}
+			}
+		}
+	}
+	out := make([]int64, 0, len(selected))
+	for dayStart := coverStart; dayStart <= yesterday; dayStart += model.LogSecondsPerDay {
+		if _, ok := selected[dayStart]; ok {
+			out = append(out, dayStart)
+		}
+	}
+	return out
+}
+
+// logStatsDailyShouldAdvanceWatermark 判断本次成功处理的日期是否补上了必须覆盖的缺口：
+// 无水位时要求覆盖整个汇总保留窗；有水位时要求覆盖 max(水位次日, 保留窗起点) 起的所有日期。
+func logStatsDailyShouldAdvanceWatermark(now int64, watermarkDay int64, hasWatermark bool, daysToProcess []int64) bool {
+	if len(daysToProcess) == 0 {
+		return false
+	}
+	coverStart, _ := model.LogStatsCoverRange(now)
+	requiredStart := coverStart
+	if hasWatermark {
+		requiredStart = watermarkDay + model.LogSecondsPerDay
+		if requiredStart < coverStart {
+			requiredStart = coverStart
+		}
+	}
+	return daysToProcess[0] <= requiredStart
+}
+
+// logStatsDailySource 描述日汇总聚合需要扫描的一路数据源。
+// excludeHot 为 true 时表示只读取热表中不存在的冷表行（用于两表同时存在时的去重并集）。
+type logStatsDailySource struct {
+	table      string
+	excludeHot bool
+}
+
+// logStatsDailySources 返回日汇总聚合的数据源列表：
+//   - 热窗内日期、未开冷表路由、或冷表不存在：只读热表；
+//   - 早于热窗且冷表存在：同时读热表和冷表，冷表只取热表没有的 id。
+//
+// 两表可能同时存在数据（复制完成但尚未删除、删除进行中、清理后又有补录行），
+// 因此不能按行数猜测“哪张表完整”；以热表为最新版本，再用 id 去重合并两表。
+func logStatsDailySources(ctx context.Context, now, dayStart int64) ([]logStatsDailySource, error) {
+	const hotTable = "logs"
+	sources := []logStatsDailySource{{table: hotTable}}
+	if dayStart >= model.LogHotStartUnix(now) || !model.LogArchiveRoutingAvailable() {
+		return sources, nil
+	}
+	if !model.LOG_DB.WithContext(ctx).Migrator().HasTable(model.LogArchiveTableName) {
+		return sources, nil
+	}
+	return append(sources, logStatsDailySource{table: model.LogArchiveTableName, excludeHot: true}), nil
+}
+
+// combineLogStatsDailyAggregateRows 按维度摘要合并多路聚合结果（相同维度累加指标）。
+func combineLogStatsDailyAggregateRows(groups ...[]logStatsDailyAggregateRow) []logStatsDailyAggregateRow {
+	index := make(map[string]int)
+	out := make([]logStatsDailyAggregateRow, 0)
+	for _, group := range groups {
+		for i := range group {
+			row := &group[i]
+			row.DimsHash = logStatsDailyDimsHash(row)
+			if pos, ok := index[row.DimsHash]; ok {
+				dst := &out[pos]
+				dst.LogCount += row.LogCount
+				dst.RequestCount += row.RequestCount
+				dst.Quota += row.Quota
+				dst.PromptTokens += row.PromptTokens
+				dst.CompletionTokens += row.CompletionTokens
+				dst.ClaudeCacheTokens += row.ClaudeCacheTokens
+				dst.CacheTokens += row.CacheTokens
+				dst.CacheCreationTokens += row.CacheCreationTokens
+				dst.RechargeAmount += row.RechargeAmount
+				dst.CreditAmount += row.CreditAmount
+				dst.GiftAmount += row.GiftAmount
+				dst.RepaymentAmount += row.RepaymentAmount
+				continue
+			}
+			index[row.DimsHash] = len(out)
+			out = append(out, *row)
+		}
+	}
+	return out
+}
+
 // refreshLogStatsDailyForDay 聚合 [dayStart, dayEnd) 这一天并写入汇总表（整天替换）：
 // 先按维度聚合到内存并计算 dims_hash，再在同一事务内先删除该 stat_date 的旧汇总行、
 // 分批 upsert 新聚合结果（冲突键 (stat_date, dims_hash)）。重算 = 替换整天，
@@ -277,16 +425,30 @@ func logStatsDailyRowUpsertArgs(statDate string, row *logStatsDailyAggregateRow)
 func refreshLogStatsDailyForDay(ctx context.Context, dayStart int64) error {
 	dayEnd := dayStart + model.LogSecondsPerDay
 	statDate := model.LogStatsDateLowerBound(dayStart)
-	var rows []logStatsDailyAggregateRow
-	if err := model.LOG_DB.WithContext(ctx).Table("logs").
-		Select(logStatsDailyAggregateSelectSQL()).
-		Where("created_at >= ? AND created_at < ?", dayStart, dayEnd).
-		Group(logStatsDailyAggregateGroupSQL()).
-		Scan(&rows).Error; err != nil {
-		return fmt.Errorf("aggregate logs for %s: %w", statDate, err)
+	now := common.GetTimestamp()
+	sources, err := logStatsDailySources(ctx, now, dayStart)
+	if err != nil {
+		return err
 	}
-	for i := range rows {
-		rows[i].DimsHash = logStatsDailyDimsHash(&rows[i])
+	var rows []logStatsDailyAggregateRow
+	for _, source := range sources {
+		tableExpr := source.table
+		if source.excludeHot {
+			// 冷表只补热表中不存在的 id，保证两表并存时每行只计一次，且以热表（可能包含最新回填）为准。
+			tableExpr = model.LogArchiveTableName + " AS arc"
+		}
+		var partRows []logStatsDailyAggregateRow
+		tx := model.LOG_DB.WithContext(ctx).Table(tableExpr).
+			Select(logStatsDailyAggregateSelectSQL()).
+			Where("created_at >= ? AND created_at < ?", dayStart, dayEnd).
+			Group(logStatsDailyAggregateGroupSQL())
+		if source.excludeHot {
+			tx = tx.Where("NOT EXISTS (SELECT 1 FROM logs hot WHERE hot.id = arc.id)")
+		}
+		if err := tx.Scan(&partRows).Error; err != nil {
+			return fmt.Errorf("aggregate %s for %s: %w", source.table, statDate, err)
+		}
+		rows = combineLogStatsDailyAggregateRows(rows, partRows)
 	}
 	return model.LOG_DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
 		if err := tx.Exec("DELETE FROM "+model.LogStatsDailyTableName+" WHERE stat_date = ?", statDate).Error; err != nil {
@@ -337,16 +499,11 @@ func backfillLogStatsDailyWithAvailability(ctx context.Context, days int, progre
 	}
 	now := common.GetTimestamp()
 	todayStart := model.LogTodayStartUnix(now)
-	hotStart := model.LogHotStartUnix(now)
-	// 跳过早于热窗起点（hotStart）的日期：这些日期属于热表清理范围（可能正在被清理/已删），
-	// 读到部分热数据会覆盖该日已有汇总。初始回填应在清理前完成（方案 §16 步骤 1）。
+	// 覆盖整个汇总保留窗（30 天）。最老一天早于热窗起点，由 refreshLogStatsDailyForDay
+	// 按日路由选择热表/冷表数据源，不再直接跳过。
 	daysToProcess := make([]int64, 0, days)
 	for i := days - 1; i >= 0; i-- {
-		dayStart := todayStart - int64(i+1)*model.LogSecondsPerDay
-		if dayStart < hotStart {
-			continue
-		}
-		daysToProcess = append(daysToProcess, dayStart)
+		daysToProcess = append(daysToProcess, todayStart-int64(i+1)*model.LogSecondsPerDay)
 	}
 	total := len(daysToProcess)
 	processed := 0
@@ -400,15 +557,11 @@ func runLogStatsDailyRefreshTaskWithAvailability(ctx context.Context, task *mode
 
 	now := common.GetTimestamp()
 	todayStart := model.LogTodayStartUnix(now)
-	hotStart := model.LogHotStartUnix(now)
-	// 默认重算最近 logStatsDailyRefreshDays 个已完成自然日（不只昨天，补偿迟到写入/前一日失败）。
-	days := logStatsDailyRefreshDays
-	if payload.BackfillDays > 0 {
-		days = payload.BackfillDays
-		if days > logStatsDailyMaxBackfillDays {
-			days = logStatsDailyMaxBackfillDays
-		}
-	}
+	watermarkDay, hasWatermark := logStatsDailyWatermarkDay(now)
+	// 默认重算最近 logStatsDailyRefreshDays 个已完成自然日，并自动补齐水位之后的缺口；
+	// BackfillDays > 0 时按最近 N 个完整自然日回填。
+	daysToProcess := logStatsDailyDaysToProcess(now, payload, watermarkDay, hasWatermark)
+	days := len(daysToProcess)
 
 	state.Backfill = payload.BackfillDays > 0
 	state.TotalDays = days
@@ -421,12 +574,7 @@ func runLogStatsDailyRefreshTaskWithAvailability(ctx context.Context, task *mode
 			logSystemTaskLockError(ctx, task, err)
 			return
 		}
-		dayStart := todayStart - int64(i+1)*model.LogSecondsPerDay
-		// 跳过早于热窗起点的日期（在清理范围内，读到部分热数据会覆盖正确汇总）。
-		if dayStart < hotStart {
-			state.ProcessedDays = i + 1
-			continue
-		}
+		dayStart := daysToProcess[i]
 		state.CurrentDay = model.LogStatsDateLowerBound(dayStart)
 		state.CurrentDayStart = dayStart
 		state.Progress = state.ProcessedDays * 100 / days
@@ -439,6 +587,14 @@ func runLogStatsDailyRefreshTaskWithAvailability(ctx context.Context, task *mode
 			return
 		}
 		state.ProcessedDays = i + 1
+	}
+
+	if logStatsDailyShouldAdvanceWatermark(now, watermarkDay, hasWatermark, daysToProcess) {
+		yesterday := model.LogStatsDateLowerBound(todayStart - model.LogSecondsPerDay)
+		if err := model.UpdateOption(logStatsDailyWatermarkKey, yesterday); err != nil {
+			failSystemTask(task, runnerID, fmt.Errorf("update %s: %w", logStatsDailyWatermarkKey, err))
+			return
+		}
 	}
 
 	state.Phase = "cleanup"

@@ -195,6 +195,8 @@ pricing_group.topup_orphan_in_use: "使用者分組「{{.Group}}」又被使用�
 pricing_group.auto_not_enabled: "自動分組未啟用，不能授權 auto"
 pricing_group.name_required: "分組名不能為空"
 pricing_group.name_invalid: "分組名最多 64 個字元，不能包含英文逗號，也不能使用 auto"
+pricing_group.changed_refresh: "定價分組或其綁定已被其他管理員修改，請重新整理頁面後重試"
+pricing_group.rename_channel_too_long: '無法改名：渠道 #{{.Id}}（{{.Channel}}）的分組列表將超過 {{.Max}} 個字元，請先在該渠道中移除一個分組綁定'
 pricing_group.status_invalid: "分組狀態只能是啟用或停用"
 pricing_group.ratio_not_finite: "倍率必須是有限數值"
 pricing_group.ratio_negative: "倍率不能為負數"

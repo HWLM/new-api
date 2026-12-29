@@ -34,7 +34,7 @@ const (
 	// OptionKeyVipHourlyStatLastBucket 形如 "2026-06-17#14"，表示已成功统计的最近一个完整小时桶
 	OptionKeyVipHourlyStatLastBucket = "vip_hourly_stat_last_bucket"
 
-	vipHourlyStatTickInterval = 1 * time.Minute
+	vipHourlyStatTickInterval  = 1 * time.Minute
 	vipHourlyStatTriggerMinute = 5 // 每小时第 5 分钟跑「上一小时」
 )
 
@@ -112,6 +112,9 @@ func BackfillVipHourlyStats(startDate, endDate string) (map[string]int, error) {
 	}
 	if end.Sub(start) > 90*24*time.Hour {
 		return nil, fmt.Errorf("回填区间不能超过 90 天")
+	}
+	if err := validateVipBackfillArchiveWindow(startDate); err != nil {
+		return nil, err
 	}
 	result := make(map[string]int)
 	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {

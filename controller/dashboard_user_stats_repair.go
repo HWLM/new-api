@@ -61,12 +61,15 @@ func RepairUserStatsTokens(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "end_date earlier than start_date"})
 		return
 	}
-	// 该修复从热表 logs 重算落盘；早于热窗（今天 00:00 - 29 天）的日志已被每日清理任务
-	// 迁出热表，重算会把历史日表覆盖成 0，因此只允许热窗内的日期。
-	hotStart := time.Unix(model.LogHotStartUnix(time.Now().Unix()), 0).In(loc)
-	if start.Before(hotStart) {
-		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "only dates within the last 30 days can be repaired"})
-		return
+	// 该修复从热表 logs 重算落盘；启用冷热分层后，早于热窗（今天 00:00 - 29 天）的
+	// 日志可能已被每日清理任务迁出热表，重算会把历史日表覆盖成 0，因此只允许热窗内的日期。
+	// 非 PostgreSQL 或冷表没有数据时热表仍保留完整历史，保留旧的任意日期修复能力。
+	if model.LogArchiveRoutingAvailable() || model.LogArchiveHasData() {
+		hotStart := time.Unix(model.LogHotStartUnix(time.Now().Unix()), 0).In(loc)
+		if start.Before(hotStart) {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "only dates within the last 30 days can be repaired"})
+			return
+		}
 	}
 
 	var results []repairTokensResult

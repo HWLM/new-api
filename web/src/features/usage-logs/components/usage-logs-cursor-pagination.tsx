@@ -34,7 +34,7 @@ const PAGE_SIZE_OPTIONS = [10, 20, 30, 40, 50, 100] as const
 export type UsageLogsCursorPaginationProps = {
   total: number
   pageSize: number
-  hasMore: boolean
+  canGoNext: boolean
   canGoPrevious: boolean
   isLoading: boolean
   onPrevious: () => void
@@ -104,7 +104,7 @@ export function UsageLogsCursorPagination(
           variant='outline'
           size='sm'
           onClick={props.onNext}
-          disabled={!props.hasMore || props.isLoading}
+          disabled={!props.canGoNext || props.isLoading}
         >
           {t('Next page')}
           <ChevronRight className='h-4 w-4' />
@@ -113,7 +113,7 @@ export function UsageLogsCursorPagination(
           variant='ghost'
           size='sm'
           onClick={props.onLoadMore}
-          disabled={!props.hasMore || props.isLoading}
+          disabled={!props.canGoNext || props.isLoading}
         >
           {t('Load more')}
         </Button>

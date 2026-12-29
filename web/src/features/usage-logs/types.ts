@@ -431,6 +431,7 @@ export interface GetLogsResponse {
     has_more?: boolean
     next_cursor?: LogCursor | null
     prev_cursor?: LogCursor | null
+    cursor_paging_supported?: boolean
   }
 }
 

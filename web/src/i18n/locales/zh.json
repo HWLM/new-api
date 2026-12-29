@@ -2392,6 +2392,7 @@
     "Failed to load Jev call records": "加载 Jev 调用记录失败",
     "Failed to load key status": "加载密钥状态失败",
     "Failed to load login sessions": "加载登录会话失败",
+    "Showing results from the last successful query.": "当前显示的是上次查询成功的结果。",
     "Failed to load logs": "加载日志失败",
     "Failed to load Passkey status": "加载 Passkey 状态失败",
     "Failed to load playground groups": "加载 playground 分组失败",

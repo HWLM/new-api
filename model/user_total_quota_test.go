@@ -3,11 +3,13 @@ package model
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
 
-func TestFillUsersTotalQuotaDoesNotPersistApproximation(t *testing.T) {
+// 非 PostgreSQL（默认 SQLite）：热表仍保留完整历史，恢复旧的在线净额补齐逻辑。
+func TestFillUsersTotalQuotaRestoresLegacyBackfillOnSQLite(t *testing.T) {
 	truncateTables(t)
 
 	users := []*User{
@@ -15,21 +17,43 @@ func TestFillUsersTotalQuotaDoesNotPersistApproximation(t *testing.T) {
 		{Id: 102, Username: "unused-user", AffCode: "unused-102", Quota: 4000},
 	}
 	require.NoError(t, DB.Create(users).Error)
-	// 历史 logs 行不应再被在线聚合（冷热分层后不查冷表、不聚合历史 logs，方案 §8 第 10 条）
 	require.NoError(t, LOG_DB.Create([]Log{
 		{UserId: 101, Type: LogTypeConsume, Quota: 5000},
 		{UserId: 101, Type: LogTypeRefund, Quota: 2000},
 	}).Error)
 
 	require.NoError(t, FillUsersTotalQuota(users))
-	// 缺失 total_quota 时保持 NULL、不落库 quota+used_quota 近似值（口径与旧 logs 净额不同，
-	// 落库后不再修正会永久偏差）。
-	assert.Nil(t, users[0].TotalQuota)
-	assert.Nil(t, users[1].TotalQuota)
+	require.NotNil(t, users[0].TotalQuota)
+	assert.EqualValues(t, 10000, *users[0].TotalQuota, "quota 7000 + max(consume 5000 - refund 2000, 0)")
+	require.NotNil(t, users[1].TotalQuota)
+	assert.EqualValues(t, 4000, *users[1].TotalQuota)
 
 	var persistedTotal *int64
 	require.NoError(t, DB.Model(&User{}).Where("id = ?", 101).Select("total_quota").Scan(&persistedTotal).Error)
-	assert.Nil(t, persistedTotal, "缺失 total_quota 不应被写入近似值")
+	require.NotNil(t, persistedTotal)
+	assert.EqualValues(t, 10000, *persistedTotal)
+}
+
+// PostgreSQL 且冷表已有历史数据：热表不再完整，禁止用热表净额回填 users.total_quota。
+func TestFillUsersTotalQuotaSkipsBackfillWhenArchiveHasColdData(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	// 冷表开关关闭也视为已启用冷热分层：历史可能已被迁出热表，不能再用热表近似。
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, false)
+
+	users := []*User{
+		{Id: 111, Username: "cold-user", AffCode: "cold-111", Quota: 7000, UsedQuota: 5000},
+	}
+	require.NoError(t, DB.Create(users).Error)
+	require.NoError(t, LOG_DB.Create(&Log{UserId: 111, Type: LogTypeConsume, Quota: 5000, Other: `{}`}).Error)
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&Log{UserId: 111, Type: LogTypeConsume, Quota: 5000, Other: `{}`}).Error)
+
+	require.NoError(t, FillUsersTotalQuota(users))
+	assert.Nil(t, users[0].TotalQuota, "已有冷表历史时缺失 total_quota 应保持 NULL")
+
+	var persistedTotal *int64
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", 111).Select("total_quota").Scan(&persistedTotal).Error)
+	assert.Nil(t, persistedTotal)
 }
 
 func TestQuotaConsumptionAndRefundDoNotChangePersistedTotal(t *testing.T) {

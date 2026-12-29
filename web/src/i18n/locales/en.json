@@ -2392,6 +2392,7 @@
     "Failed to load Jev call records": "Failed to load Jev call records",
     "Failed to load key status": "Failed to load key status",
     "Failed to load login sessions": "Failed to load login sessions",
+    "Showing results from the last successful query.": "Showing results from the last successful query.",
     "Failed to load logs": "Failed to load logs",
     "Failed to load Passkey status": "Failed to load Passkey status",
     "Failed to load playground groups": "Failed to load playground groups",

@@ -339,8 +339,8 @@ func GetPricingGroupById(id int) (*PricingGroup, error) {
 }
 
 func CreatePricingGroup(group *PricingGroup) error {
-	if group.Name == "" {
-		return errors.New("pricing group name must not be empty")
+	if err := validatePricingGroupName(group.Name); err != nil {
+		return err
 	}
 	if err := DB.Create(group).Error; err != nil {
 		return err
@@ -350,14 +350,30 @@ func CreatePricingGroup(group *PricingGroup) error {
 }
 
 func UpdatePricingGroup(group *PricingGroup) error {
-	// 切读后改名会顺手改写仍在被读取的旧配置引用：值要在事务提交后才能派发到运行时。
-	var renamedOptions map[string]string
+	_, err := UpdatePricingGroupWithReport(group)
+	return err
+}
+
+// UpdatePricingGroupWithReport 修改定价分组；改名时在同一事务内迁移渠道、abilities、
+// 令牌、用户授权、用户分组模板、分组限流和仍生效的旧配置。
+//
+// 事务内锁序固定为 pricing_groups(name 升序，改名第一步锁当前行) → channels(id 升序) →
+// tokens(id 升序) → users(id 升序) → 授权行 / options。任何一步失败都整体回滚。
+func UpdatePricingGroupWithReport(group *PricingGroup) (*PricingGroupRenameReport, error) {
+	report := &PricingGroupRenameReport{}
+	// 事务提交后再派发运行时配置和缓存失效；提交前广播会让其他节点读回旧数据。
+	var changedOptions map[string]string
+	var tokenCacheKeys []string
+	var userCacheIDs []int
 	err := DB.Transaction(func(tx *gorm.DB) error {
 		var current PricingGroup
 		if err := lockForUpdate(tx).First(&current, group.Id).Error; err != nil {
 			return err
 		}
 		if err := validatePricingGroupBaseDecrease(tx, current, group.DefaultRatio); err != nil {
+			return err
+		}
+		if err := validatePricingGroupName(group.Name); err != nil {
 			return err
 		}
 		if current.Name != group.Name {
@@ -377,55 +393,14 @@ func UpdatePricingGroup(group *PricingGroup) error {
 					return fmt.Errorf("定价分组 %q 仍被%s引用", current.Name, where)
 				}
 			}
-			// 切读后旧配置冻结（不再允许管理员编辑），但其中三项仍在被读取：
-			//   - AutoGroups：auto 路由的候选与顺序；
-			//   - 用户分组可见集 / 特殊可用分组：无快照的旧占位令牌按它们现算候选。
-			// 改名必须同步改写这三处，否则 auto 静默少候选、旧占位令牌展开为空而 403。
-			// 未冻结时仍按上面的引用检查拒绝，让管理员显式保持两套配置一致。
-			if frozen {
-				changed, err := renameLegacyGroupReferences(tx, current.Name, group.Name)
-				if err != nil {
-					return err
-				}
-				renamedOptions = changed
-			}
-			templates, err := loadUserGroupPricingTemplates(lockForUpdate(tx))
+
+			channels, err := lockChannelsForPricingGroupRename(tx, current.Name, group.Name)
 			if err != nil {
 				return err
 			}
-			for _, names := range templates {
-				if slices.Contains(names, current.Name) {
-					return fmt.Errorf("定价分组 %q 仍被用户分组模板引用", current.Name)
-				}
-			}
-			channels, err := findPricingGroupChannels(tx.Select("id", "group"), current.Name)
+			tokens, err := lockTokensForPricingGroupRename(tx, current.Name)
 			if err != nil {
 				return err
-			}
-			if len(channels) > 0 {
-				return fmt.Errorf("定价分组 %q 仍被渠道引用", current.Name)
-			}
-			var tokens []Token
-			// 先用 LIKE 粗筛，避免改名时把全表令牌（含旧快照）读进内存；
-			// 精确判定仍由 GetGroups 的逗号切分完成，不受大小写折叠影响。
-			// 转义符用 '!' 而不是反斜杠：MySQL 默认把字符串里的反斜杠当转义符，
-			// ESCAPE '\\' 在 MySQL 上解析异常，改名直接报 SQL 错误（与渠道分组过滤同口径）。
-			tokenPattern := "%" + strings.NewReplacer("!", "!!", "%", "!%", "_", "!_").Replace(current.Name) + "%"
-			if err := tx.Select([]string{"group", "legacy_group_candidates"}).
-				Where(commonGroupCol+" LIKE ? ESCAPE '!' OR legacy_group_candidates LIKE ? ESCAPE '!'", tokenPattern, tokenPattern).
-				Find(&tokens).Error; err != nil {
-				return err
-			}
-			for _, token := range tokens {
-				if slices.Contains(token.GetGroups(), current.Name) {
-					return fmt.Errorf("定价分组 %q 仍被令牌引用", current.Name)
-				}
-				if token.LegacyGroupCandidates != nil {
-					snapshot := Token{Group: *token.LegacyGroupCandidates}
-					if slices.Contains(snapshot.GetGroups(), current.Name) {
-						return fmt.Errorf("定价分组 %q 仍被旧令牌快照引用", current.Name)
-					}
-				}
 			}
 			// 新名可能已被部分用户持有（历史改名或同步残留），直接 UPDATE 会撞
 			// (user_id, group_name) 唯一索引并抛数据库原文。这些残留行与即将改名的
@@ -435,84 +410,91 @@ func UpdatePricingGroup(group *PricingGroup) error {
 				Order("user_id ASC").Pluck("user_id", &oldUserIds).Error; err != nil {
 				return err
 			}
-			// 全局锁序固定为 pricing_groups → users → user_pricing_groups：
-			// 改名已经持有分组行锁，必须在改写授权行之前按 id 升序锁住受影响用户。
-			// 否则会与「保存授权」形成 user→pricing_group / pricing_group→user 的死锁。
-			if err := lockUsersForUpdate(tx, oldUserIds); err != nil {
+			groupRateLimitUserIds, err := findUsersWithGroupRateLimitReference(tx, current.Name)
+			if err != nil {
 				return err
 			}
-			var conflicting []UserPricingGroup
-			if len(oldUserIds) > 0 {
-				if err := tx.Where("group_name = ? AND user_id IN ?", group.Name, oldUserIds).
-					Find(&conflicting).Error; err != nil {
-					return err
-				}
-				if len(conflicting) > 0 {
-					conflictUserIds := make([]int, 0, len(conflicting))
-					for _, row := range conflicting {
-						conflictUserIds = append(conflictUserIds, row.UserId)
-					}
-					if err := tx.Where("group_name = ? AND user_id IN ?", group.Name, conflictUserIds).
-						Delete(&UserPricingGroup{}).Error; err != nil {
-						return err
-					}
-				}
-				if err := tx.Model(&UserPricingGroup{}).Where("group_name = ?", current.Name).
-					Update("group_name", group.Name).Error; err != nil {
-					return err
-				}
-				for _, row := range conflicting {
-					var kept UserPricingGroup
-					if err := tx.Where("user_id = ? AND group_name = ?", row.UserId, group.Name).
-						First(&kept).Error; err != nil {
-						return err
-					}
-					// 只补合并行缺失的部分，不覆盖管理员在保留行上手改的值。
-					updates := map[string]any{}
-					if row.IsDefault && !kept.IsDefault {
-						updates["is_default"] = true
-					}
-					// 可见性取并集：被删掉的那一行原本是可见授权时，不能因为
-					// 保留行的 visible=false 就把这次改名变成静默撤权。
-					if row.Visible && !kept.Visible {
-						updates["visible"] = true
-					}
-					if kept.RatioOverride == nil && row.RatioOverride != nil {
-						updates["ratio_override"] = row.RatioOverride
-					}
-					if kept.RatioSpread == nil && row.RatioSpread != nil {
-						updates["ratio_spread"] = row.RatioSpread
-					}
-					if kept.PricingMode == "" && row.PricingMode != "" {
-						updates["pricing_mode"] = row.PricingMode
-					}
-					if len(updates) == 0 {
-						continue
-					}
-					if err := tx.Model(&UserPricingGroup{}).
-						Where("user_id = ? AND group_name = ?", row.UserId, group.Name).
-						Updates(updates).Error; err != nil {
-						return err
-					}
-				}
-				// 合并后可能出现「两个默认」或「一个默认都没有」，按单默认规则重整一次。
-				for _, userId := range oldUserIds {
-					var user User
-					if err := tx.Select("id", commonGroupCol).First(&user, userId).Error; err != nil {
-						if errors.Is(err, gorm.ErrRecordNotFound) {
-							continue
-						}
-						return err
-					}
-					if _, err := NormalizeUserPricingGroupDefaultsTx(tx, userId, user.Group); err != nil {
-						return err
-					}
-				}
-				// 授权行被改写：递增版本，避免打开中的编辑器用旧快照覆盖这次改名。
-				if err := bumpUserPricingGroupVersions(tx, oldUserIds); err != nil {
-					return err
+			userIdsForLock := append([]int(nil), oldUserIds...)
+			userIdsForLock = append(userIdsForLock, groupRateLimitUserIds...)
+			for _, token := range tokens {
+				userIdsForLock = append(userIdsForLock, token.UserId)
+			}
+			// 全局锁序固定为 pricing_groups → channels → tokens → users → 授权行：
+			// 改名已经持有分组/渠道/令牌锁，必须在改写授权行之前按 id 升序锁住用户。
+			if err := lockUsersForUpdate(tx, userIdsForLock); err != nil {
+				return err
+			}
+			users, err := loadUsersForPricingGroupRename(tx, userIdsForLock)
+			if err != nil {
+				return err
+			}
+			tokenPlans := planTokenPricingGroupRenames(tokens, users, current.Name, group.Name)
+			groupRateLimitPlans := planUserGroupRateLimitRenames(users, current.Name, group.Name)
+			userCacheIDs = make([]int, 0, len(groupRateLimitPlans))
+			for _, plan := range groupRateLimitPlans {
+				userCacheIDs = append(userCacheIDs, plan.UserId)
+			}
+			tokenCacheKeys = make([]string, 0, len(tokenPlans))
+			for _, plan := range tokenPlans {
+				if plan.Key != "" {
+					tokenCacheKeys = append(tokenCacheKeys, plan.Key)
 				}
 			}
+			if err := applyChannelPricingGroupRenames(tx, channels); err != nil {
+				return err
+			}
+			if err := renamePricingGroupAbilities(tx, current.Name, group.Name); err != nil {
+				return err
+			}
+			if err := applyTokenPricingGroupRenames(tx, tokenPlans); err != nil {
+				return err
+			}
+			if err := applyUserGroupRateLimitRenames(tx, groupRateLimitPlans); err != nil {
+				return err
+			}
+			if err := migrateUserPricingGroupGrantsForRename(tx, current.Name, group.Name, oldUserIds); err != nil {
+				return err
+			}
+
+			templateChanged, err := renamePricingGroupTemplates(tx, current.Name, group.Name)
+			if err != nil {
+				return err
+			}
+			rateLimitJSON, rateLimitChanged, err := renamePricingGroupRateLimitOption(tx, current.Name, group.Name)
+			if err != nil {
+				return err
+			}
+			if rateLimitChanged {
+				if changedOptions == nil {
+					changedOptions = make(map[string]string)
+				}
+				changedOptions[modelRequestRateLimitGroupOptionKey] = rateLimitJSON
+			}
+			// 切读后旧配置已冻结，但 AutoGroups、可见集、特殊可用分组、GroupRatio、
+			// UserUsableGroups 仍会被旧占位令牌读取，改名必须同步改写并落库。
+			if frozen {
+				legacyChanged, err := renameLegacyGroupReferences(tx, current.Name, group.Name)
+				if err != nil {
+					return err
+				}
+				if len(legacyChanged) > 0 {
+					if changedOptions == nil {
+						changedOptions = make(map[string]string)
+					}
+					for key, value := range legacyChanged {
+						changedOptions[key] = value
+					}
+				}
+			}
+			report.Renamed = true
+			report.OldName = current.Name
+			report.NewName = group.Name
+			report.ChannelCount = len(channels)
+			report.TokenCount = len(tokenPlans)
+			report.UserGrantCount = len(oldUserIds)
+			report.GroupRateLimitUserCount = len(groupRateLimitPlans)
+			report.TemplateChanged = templateChanged
+			report.RateLimitOptionChanged = rateLimitChanged
 		}
 		return tx.Model(&current).Updates(map[string]interface{}{
 			"name":            group.Name,
@@ -525,21 +507,31 @@ func UpdatePricingGroup(group *PricingGroup) error {
 		}).Error
 	})
 	if err != nil {
-		return err
+		return nil, err
 	}
-	if len(renamedOptions) > 0 {
+	if len(changedOptions) > 0 {
 		// 事务已提交：先更新本节点运行时，再随缓存失效广播让其他节点重载。
 		// 运行时派发失败只能告警，重启会从库里加载正确值。
-		for key, value := range renamedOptions {
+		for key, value := range changedOptions {
 			if err := updateOptionMap(key, value); err != nil {
-				common.SysError(fmt.Sprintf("apply renamed legacy option %s failed: %v", key, err))
+				common.SysError(fmt.Sprintf("apply renamed option %s failed: %v", key, err))
 			}
 		}
-		publishLegacyOptionReload(renamedOptions)
+		publishLegacyOptionReload(changedOptions)
 	}
-	// 改倍率 / 停用分组必须立刻对所有节点生效，不能等 TTL 过期。
+	if len(tokenCacheKeys) > 0 {
+		if err := InvalidateTokenCachesByKeys(tokenCacheKeys); err != nil {
+			common.SysError(fmt.Sprintf("invalidate renamed pricing group token caches failed: %v", err))
+		}
+	}
+	if len(userCacheIDs) > 0 {
+		if err := InvalidateUserCachesByIDs(userCacheIDs); err != nil {
+			common.SysError(fmt.Sprintf("invalidate renamed pricing group user caches failed: %v", err))
+		}
+	}
+	// 改倍率 / 停用分组 / 改名必须立刻对所有节点生效，不能等 TTL 过期。
 	InvalidatePricingGroupCaches()
-	return nil
+	return report, nil
 }
 
 type PricingGroupBaseDecreaseError struct {
@@ -1421,12 +1413,11 @@ func reloadLegacyOptionsFromDB(keys []string) {
 
 func findPricingGroupChannels(query *gorm.DB, groupName string) ([]Channel, error) {
 	var channels []Channel
-	if err := query.Where(channelGroupFilterCondition(), channelGroupFilterPattern(groupName)).Find(&channels).Error; err != nil {
+	// 不能只匹配 ",name,"：历史数据可能写成 "a, name"，逗号两侧带空格。
+	// LIKE 只做粗筛（各数据库大小写折叠规则也不同），最终仍由 GetGroups 精确判定。
+	if err := query.Where(commonGroupCol+" LIKE ? ESCAPE '!'", pricingGroupLikePattern(groupName)).Find(&channels).Error; err != nil {
 		return nil, err
 	}
-	// Keep exact names on databases whose default LIKE comparison folds case.
-	// 用 GetGroups 切分：它会 TrimSpace，与路由侧对渠道分组的解析保持一致；
-	// 直接 Split 会让 "a, b" 这类带空格的配置漏检，改名时放过仍被引用的分组。
 	return slices.DeleteFunc(channels, func(channel Channel) bool {
 		return !slices.Contains(channel.GetGroups(), groupName)
 	}), nil

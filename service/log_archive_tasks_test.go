@@ -4,12 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -53,10 +55,51 @@ func seedLogStatsDailyTableForTest(t *testing.T) {
 
 func seedLogStatsDailyArchiveTableForTest(t *testing.T) {
 	t.Helper()
-	require.NoError(t, model.LOG_DB.Exec(`CREATE TABLE IF NOT EXISTS logs_archive AS SELECT * FROM logs WHERE 1 = 0`).Error)
+	require.NoError(t, model.LOG_DB.AutoMigrate(&model.CreditLogSnapshot{}))
+	// 复刻 logs 的完整建表 SQL（含列默认值），与生产 DDL 的 LIKE logs INCLUDING DEFAULTS 对齐；
+	// 若只有列名/类型而没有默认值，raw INSERT 省略列时冷表会出现 NULL、热表却是默认值，
+	// 全字段校验会把这个测试夹具差异误判为数据不一致。
+	var createSQL string
+	require.NoError(t, model.LOG_DB.Raw(
+		"SELECT sql FROM sqlite_master WHERE type = 'table' AND name = 'logs'",
+	).Scan(&createSQL).Error)
+	require.NotEmpty(t, createSQL)
+	index := strings.Index(createSQL, "logs")
+	require.GreaterOrEqual(t, index, 0)
+	createSQL = createSQL[:index] + model.LogArchiveTableName + createSQL[index+len("logs"):]
+	require.NoError(t, model.LOG_DB.Exec("DROP TABLE IF EXISTS "+model.LogArchiveTableName).Error)
+	require.NoError(t, model.LOG_DB.Exec(createSQL).Error)
 	require.NoError(t, model.LOG_DB.Exec(`CREATE UNIQUE INDEX IF NOT EXISTS uq_test_logs_archive_id ON logs_archive(id)`).Error)
 	t.Cleanup(func() {
 		model.LOG_DB.Exec("DROP TABLE IF EXISTS logs_archive")
+	})
+}
+
+// setPostgresArchiveRoutingForServiceTest 临时把测试库标记为 PostgreSQL 并切换冷表开关，测试结束恢复。
+func setPostgresArchiveRoutingForServiceTest(t *testing.T, enabled bool) {
+	t.Helper()
+	prevMain, prevLog := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SetDatabaseTypes(prevMain, common.DatabaseTypePostgreSQL)
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = map[string]string{}
+	}
+	prevValue, had := common.OptionMap[model.OptionKeyLogArchiveReadEnabled]
+	if enabled {
+		common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = "true"
+	} else {
+		common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = "false"
+	}
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.SetDatabaseTypes(prevMain, prevLog)
+		common.OptionMapRWMutex.Lock()
+		if had {
+			common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = prevValue
+		} else {
+			delete(common.OptionMap, model.OptionKeyLogArchiveReadEnabled)
+		}
+		common.OptionMapRWMutex.Unlock()
 	})
 }
 
@@ -342,6 +385,10 @@ func TestDailyTriggerCreatesTasksOncePerDay(t *testing.T) {
 	require.NoError(t, err)
 	require.True(t, claimed)
 	require.NoError(t, model.FinishSystemTask(refreshTask.TaskID, "runner-trigger", model.SystemTaskStatusSucceeded, nil, ""))
+	// 完整回填成功后 handler 会写入水位；触发器测试直接模拟任务成功，因此手工补上，
+	// 否则“是否首次回填”仍会按缺水位判定为 true。
+	require.NoError(t, model.UpdateOption(logStatsDailyWatermarkKey,
+		model.LogStatsDateLowerBound(model.LogTodayStartUnix(common.GetTimestamp())-model.LogSecondsPerDay)))
 	runSystemTaskDailyTriggerPass(buildTime(0, 5).Add(24 * time.Hour))
 	assert.Equal(t, int64(2), countSystemTasks(t, model.SystemTaskTypeLogStatsDailyRefresh))
 	nextTask, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
@@ -454,6 +501,49 @@ func listLogIDsForTest(t *testing.T, table string) []int {
 
 // 热表清理主流程：幂等写冷表（已存在不重复）→ 整日校验 → 分批删热表 → 收尾 VACUUM。
 // 只处理 created_at < hotStart 的数据，热窗内一行不动。
+func TestQueuedLegacyLogCleanupProtectsArchivedSnapshots(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+	db := model.LOG_DB
+	require.NoError(t, db.Create(&model.CreditLogSnapshot{LogId: 704, CreatedAt: 1}).Error)
+	t.Cleanup(func() { db.Where("log_id = ?", 704).Delete(&model.CreditLogSnapshot{}) })
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogCleanup, LogCleanupPayload{TargetTimestamp: 100}, "queued")
+	setPostgresArchiveRoutingForServiceTest(t, true)
+	runLogCleanupTask(context.Background(), task, "queued")
+	failed := reloadTaskForTest(t, task.TaskID)
+	require.Equal(t, model.SystemTaskStatusFailed, failed.Status)
+	assert.Contains(t, failed.Error, "禁止旧日志清理")
+	var count int64
+	require.NoError(t, db.Model(&model.CreditLogSnapshot{}).Where("log_id = ?", 704).Count(&count).Error)
+	assert.Equal(t, int64(1), count)
+}
+
+func TestLogHotCleanupSnapshotRetention(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+	now := model.LogTodayStartUnix(common.GetTimestamp()) + 3*3600
+	cutoff := model.LogTodayStartUnix(now) - 90*model.LogSecondsPerDay
+	db := model.LOG_DB
+	require.NoError(t, db.Table(model.LogArchiveTableName).Create(&[]model.Log{
+		{Id: 701, CreatedAt: cutoff - 1}, {Id: 702, CreatedAt: cutoff},
+	}).Error)
+	t.Cleanup(func() { db.Where("log_id IN ?", []int{701, 702, 703}).Delete(&model.CreditLogSnapshot{}) })
+	require.NoError(t, db.Create(&[]model.CreditLogSnapshot{
+		{LogId: 701, CreatedAt: cutoff - 1}, {LogId: 702, CreatedAt: cutoff}, {LogId: 703, CreatedAt: cutoff - 1},
+	}).Error)
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogHotCleanup, LogHotCleanupPayload{}, "expire")
+	runLogHotCleanupWithClock(context.Background(), task, "expire", func() int64 { return now }, func() bool { return true }, nil)
+	finished := reloadTaskForTest(t, task.TaskID)
+	require.Equal(t, model.SystemTaskStatusSucceeded, finished.Status, finished.Error)
+	var ids []int
+	require.NoError(t, db.Model(&model.CreditLogSnapshot{}).Where("log_id IN ?", []int{701, 702, 703}).Order("log_id").Pluck("log_id", &ids).Error)
+	assert.Equal(t, []int{702, 703}, ids)
+	assert.Equal(t, []int{701, 702}, listLogIDsForTest(t, model.LogArchiveTableName))
+	setPostgresArchiveRoutingForServiceTest(t, false)
+	_, err := StartLogCleanupTask(now)
+	require.ErrorContains(t, err, "禁止旧日志清理")
+}
+
 func TestLogHotCleanupCopiesVerifiesDeletesAndKeepsHotWindow(t *testing.T) {
 	truncate(t)
 	seedLogStatsDailyArchiveTableForTest(t)
@@ -992,9 +1082,8 @@ func TestLogStatsDailyToleratesMalformedOtherJSON(t *testing.T) {
 	assert.Equal(t, int64(0), rows[0].CacheCreationTokens)
 }
 
-// 汇总回填跳过 stat_date < hotStart 的日期（在热表清理范围内，读到部分热数据会覆盖正确汇总），
-// 只回填 hotStart 起的已结束自然日。
-func TestLogStatsDailyBackfillSkipsDaysBeforeHotStart(t *testing.T) {
+// 汇总回填覆盖整个 30 天汇总保留窗，包含早于热窗起点的最老一天（今天 - 30 天）。
+func TestLogStatsDailyBackfillCoversColdBoundaryDay(t *testing.T) {
 	truncate(t)
 	seedLogStatsDailyTableForTest(t)
 
@@ -1011,8 +1100,10 @@ func TestLogStatsDailyBackfillSkipsDaysBeforeHotStart(t *testing.T) {
 
 	processed, err := backfillLogStatsDailyWithAvailability(context.Background(), 30, nil, func() bool { return true })
 	require.NoError(t, err)
-	assert.Equal(t, 29, processed, "30 天回填跳过 hotStart 前一天")
-	assert.Empty(t, loadTestLogStatsRows(t, model.LogStatsDateLowerBound(beforeHot)), "早于 hotStart 的日期不写汇总")
+	assert.Equal(t, 30, processed, "30 天回填包含 todayStart-30 天")
+	boundaryRows := loadTestLogStatsRows(t, model.LogStatsDateLowerBound(beforeHot))
+	require.Len(t, boundaryRows, 1)
+	assert.Equal(t, int64(50), boundaryRows[0].Quota, "最老一天在热表仍存在时必须回填，不能跳过")
 	rows := loadTestLogStatsRows(t, model.LogStatsDateLowerBound(hotStart))
 	require.Len(t, rows, 1)
 	assert.Equal(t, int64(70), rows[0].Quota)
@@ -1729,4 +1820,280 @@ func TestLogHotCleanupFinalDeleteBatchBeforeDeadlineNoFalseLagAlert(t *testing.T
 	require.NoError(t, reloaded.DecodeState(&state))
 	assert.Equal(t, logHotCleanupPhaseDone, state.Phase)
 	assert.False(t, state.Unfinished)
+}
+
+// 首次回填判定不再看“历史上有没有任务”：已有成功任务但缺水位仍应回填；
+// 首次任务失败不会写水位，后续触发仍会携带 30 天回填重试。
+func TestLogStatsDailyWatermarkRetriesFirstBackfillAfterFailure(t *testing.T) {
+	truncate(t)
+
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogStatsDailyRefresh,
+		LogStatsDailyRefreshPayload{BackfillDays: 30}, "runner-watermark-history")
+	require.NoError(t, model.FinishSystemTask(task.TaskID, "runner-watermark-history",
+		model.SystemTaskStatusSucceeded, nil, ""))
+	assert.True(t, logStatsDailyFirstRunBackfillNeeded(), "没有水位时，即使存在历史任务也应触发首次回填")
+
+	// 不创建 log_stats_daily：首次任务聚合成功但写入失败，任务失败且水位保持缺失。
+	failingTask := createAndClaimTaskForTest(t, model.SystemTaskTypeLogStatsDailyRefresh,
+		LogStatsDailyRefreshPayload{BackfillDays: 30}, "runner-watermark-fail")
+	runLogStatsDailyRefreshTaskWithAvailability(context.Background(), failingTask,
+		"runner-watermark-fail", func() bool { return true })
+	reloaded := reloadTaskForTest(t, failingTask.TaskID)
+	assert.Equal(t, model.SystemTaskStatusFailed, reloaded.Status)
+	_, ok := logStatsDailyWatermarkDay(common.GetTimestamp())
+	assert.False(t, ok, "首次回填失败不应写水位")
+	assert.True(t, logStatsDailyFirstRunBackfillNeeded(), "失败后次日触发仍应自动回填")
+}
+
+// 完整回填成功写水位；每日刷新会补齐水位之后的缺口，而不是只重算最近 3 天。
+func TestLogStatsDailyWatermarkAdvancesAndFillsGap(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyTableForTest(t)
+
+	now := common.GetTimestamp()
+	todayStart := model.LogTodayStartUnix(now)
+	yesterday := todayStart - model.LogSecondsPerDay
+
+	firstTask := createAndClaimTaskForTest(t, model.SystemTaskTypeLogStatsDailyRefresh,
+		LogStatsDailyRefreshPayload{BackfillDays: 30}, "runner-watermark-backfill")
+	runLogStatsDailyRefreshTaskWithAvailability(context.Background(), firstTask,
+		"runner-watermark-backfill", func() bool { return true })
+	firstReloaded := reloadTaskForTest(t, firstTask.TaskID)
+	require.Equal(t, model.SystemTaskStatusSucceeded, firstReloaded.Status, "error=%s", firstReloaded.Error)
+	firstResult := LogStatsDailyResult{}
+	require.NoError(t, common.UnmarshalJsonStr(firstReloaded.Result, &firstResult))
+	assert.Equal(t, 30, firstResult.Days, "首次回填覆盖全部 30 个汇总日")
+	watermarkDay, ok := logStatsDailyWatermarkDay(now)
+	require.True(t, ok, "完整回填成功后应写水位")
+	assert.Equal(t, yesterday, watermarkDay)
+
+	// 模拟水位落后 5 天：默认刷新除最近 3 天外，还应补上 today-4..today-1 的缺口。
+	require.NoError(t, model.UpdateOption(logStatsDailyWatermarkKey,
+		model.LogStatsDateLowerBound(todayStart-5*model.LogSecondsPerDay)))
+	refreshTask := createAndClaimTaskForTest(t, model.SystemTaskTypeLogStatsDailyRefresh,
+		LogStatsDailyRefreshPayload{}, "runner-watermark-gap")
+	runLogStatsDailyRefreshTaskWithAvailability(context.Background(), refreshTask,
+		"runner-watermark-gap", func() bool { return true })
+	refreshReloaded := reloadTaskForTest(t, refreshTask.TaskID)
+	require.Equal(t, model.SystemTaskStatusSucceeded, refreshReloaded.Status, "error=%s", refreshReloaded.Error)
+	refreshResult := LogStatsDailyResult{}
+	require.NoError(t, common.UnmarshalJsonStr(refreshReloaded.Result, &refreshResult))
+	assert.Equal(t, 4, refreshResult.Days, "缺口 today-4..today-1 共 4 天")
+	watermarkDay, ok = logStatsDailyWatermarkDay(now)
+	require.True(t, ok)
+	assert.Equal(t, yesterday, watermarkDay)
+}
+
+// 早于热窗的日期：同时读取热表和冷表，冷表只补热表没有的 id（按 id 去重并集）。
+func TestLogStatsDailySourcesIncludeHotAndArchiveForColdDays(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+	setPostgresArchiveRoutingForServiceTest(t, true)
+
+	now := common.GetTimestamp()
+	coldDay := model.LogHotStartUnix(now) - model.LogSecondsPerDay
+	sources, err := logStatsDailySources(context.Background(), now, coldDay)
+	require.NoError(t, err)
+	require.Len(t, sources, 2, "冷日必须同时扫描热表与冷表，不能按行数猜哪张表完整")
+	assert.Equal(t, "logs", sources[0].table)
+	assert.False(t, sources[0].excludeHot)
+	assert.Equal(t, model.LogArchiveTableName, sources[1].table)
+	assert.True(t, sources[1].excludeHot, "冷表只补热表没有的 id")
+
+	hotSources, err := logStatsDailySources(context.Background(), now, now)
+	require.NoError(t, err)
+	require.Len(t, hotSources, 1)
+	assert.Equal(t, "logs", hotSources[0].table, "热窗内日期始终只读热表")
+}
+
+// 两路聚合结果按维度合并：相同维度累加所有指标，不同维度保留。
+func TestCombineLogStatsDailyAggregateRowsMergesSameDimensions(t *testing.T) {
+	base := logStatsDailyAggregateRow{
+		UserId: 1, Type: model.LogTypeConsume, LogCount: 1, Quota: 10,
+		PromptTokens: 2, CompletionTokens: 3, CacheTokens: 4,
+	}
+	extraSame := logStatsDailyAggregateRow{
+		UserId: 1, Type: model.LogTypeConsume, LogCount: 2, Quota: 20,
+		PromptTokens: 4, CompletionTokens: 6, CacheTokens: 8,
+	}
+	extraOther := logStatsDailyAggregateRow{
+		UserId: 2, Type: model.LogTypeConsume, LogCount: 1, Quota: 30,
+	}
+	rows := combineLogStatsDailyAggregateRows([]logStatsDailyAggregateRow{base},
+		[]logStatsDailyAggregateRow{extraSame, extraOther})
+	require.Len(t, rows, 2)
+	byUser := map[int]logStatsDailyAggregateRow{}
+	for _, row := range rows {
+		byUser[row.UserId] = row
+	}
+	assert.Equal(t, int64(3), byUser[1].LogCount)
+	assert.Equal(t, int64(30), byUser[1].Quota)
+	assert.Equal(t, int64(6), byUser[1].PromptTokens)
+	assert.Equal(t, int64(9), byUser[1].CompletionTokens)
+	assert.Equal(t, int64(12), byUser[1].CacheTokens)
+	assert.Equal(t, int64(30), byUser[2].Quota)
+	assert.NotEmpty(t, byUser[1].DimsHash)
+}
+
+// 缺表和权限错误不消耗剩余重试次数。
+func TestLogStatsDailyBlockedBackfill(t *testing.T) {
+	for _, code := range []string{"42P01", "42501"} {
+		t.Run(code, func(t *testing.T) {
+			truncate(t)
+			payload := LogStatsDailyRefreshPayload{BackfillDays: 30, Attempt: 1}
+			task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogStatsDailyRefresh, payload, "blocked")
+			failSystemTask(task, "blocked", fmt.Errorf("汇总失败: %w", &pgconn.PgError{Code: code}))
+			failed := reloadTaskForTest(t, task.TaskID)
+			assert.JSONEq(t, `{"attempt":1,"blocked":true,"exhausted":false}`, failed.Result)
+			assert.Contains(t, failed.Error, "blocked")
+			ensureLogStatsDailyRefreshTask(model.LogTodayStartUnix(task.CreatedAt), payload, task.CreatedAt+3600)
+			assert.Equal(t, int64(1), countSystemTasks(t, task.Type))
+		})
+	}
+}
+
+func TestLogStatsDailyFirstBackfillRetriesSameDayWithBackoff(t *testing.T) {
+	truncate(t)
+	setPostgresArchiveRoutingForServiceTest(t, false)
+	now := time.Now()
+
+	runSystemTaskDailyTriggerPass(now)
+	require.Equal(t, int64(1), countSystemTasks(t, model.SystemTaskTypeLogStatsDailyRefresh))
+	first, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	require.NoError(t, err)
+	require.NotNil(t, first)
+	firstPayload := LogStatsDailyRefreshPayload{}
+	require.NoError(t, first.DecodePayload(&firstPayload))
+	assert.Equal(t, logStatsDailyBackfillDays, firstPayload.BackfillDays)
+
+	claimAndFail := func(task *model.SystemTask, runnerID string) {
+		t.Helper()
+		claimed, ok, err := model.ClaimSystemTask(task.ID, model.SystemTaskTypeLogStatsDailyRefresh, runnerID, common.GetTimestamp()+3600)
+		require.NoError(t, err)
+		require.True(t, ok)
+		failSystemTask(claimed, runnerID, errors.New("simulated backfill failure"))
+	}
+	claimAndFail(first, "runner-retry-1")
+
+	// 固定调度日，避免测试执行时间接近上海午夜时误触发次日任务。
+	todayStart := model.LogTodayStartUnix(first.CreatedAt)
+	ensureLogStatsDailyRefreshTask(todayStart, firstPayload, now.Add(time.Minute).Unix())
+	assert.Equal(t, int64(1), countSystemTasks(t, model.SystemTaskTypeLogStatsDailyRefresh))
+
+	// 退避到期后当天重试，仍带 30 天回填。
+	ensureLogStatsDailyRefreshTask(todayStart, firstPayload, now.Add(6*time.Minute).Unix())
+	require.Equal(t, int64(2), countSystemTasks(t, model.SystemTaskTypeLogStatsDailyRefresh))
+	second, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	require.NoError(t, err)
+	require.NotNil(t, second)
+	secondPayload := LogStatsDailyRefreshPayload{}
+	require.NoError(t, second.DecodePayload(&secondPayload))
+	assert.Equal(t, logStatsDailyBackfillDays, secondPayload.BackfillDays)
+	claimAndFail(second, "runner-retry-2")
+
+	ensureLogStatsDailyRefreshTask(todayStart, firstPayload, now.Add(7*time.Minute).Unix())
+	require.Equal(t, int64(2), countSystemTasks(t, model.SystemTaskTypeLogStatsDailyRefresh))
+	ensureLogStatsDailyRefreshTask(todayStart, firstPayload, now.Add(12*time.Minute).Unix())
+	require.Equal(t, int64(3), countSystemTasks(t, model.SystemTaskTypeLogStatsDailyRefresh))
+	third, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	require.NoError(t, err)
+	require.NotNil(t, third)
+	claimAndFail(third, "runner-retry-3")
+	failed := reloadTaskForTest(t, third.TaskID)
+	assert.Contains(t, failed.Error, "当日重试已耗尽")
+	assert.JSONEq(t, `{"attempt":3,"blocked":false,"exhausted":true}`, failed.Result)
+
+	// 当天失败达到上限后不再创建，交给下一个自然日的触发器。
+	ensureLogStatsDailyRefreshTask(todayStart, firstPayload, now.Add(20*time.Minute).Unix())
+	assert.Equal(t, int64(3), countSystemTasks(t, model.SystemTaskTypeLogStatsDailyRefresh))
+}
+
+// 归档模式下 VIP 日/小时手动回填拒绝早于热窗的日期，避免用空热表覆盖历史日表。
+func TestVipBackfillRejectsDatesBeforeHotWindowWhenArchiveMode(t *testing.T) {
+	truncate(t)
+	setPostgresArchiveRoutingForServiceTest(t, true)
+
+	_, err := BackfillVipDailyStats(31)
+	require.Error(t, err)
+
+	today := time.Now().Format("2006-01-02")
+	old := time.Now().AddDate(0, 0, -31).Format("2006-01-02")
+	_, err = BackfillVipHourlyStats(old, today)
+	require.Error(t, err)
+}
+
+// 聚合指标完全一致、但 content/request_id 等字段不同时，全字段校验必须失败且不删热表。
+func TestLogHotCleanupFullRowMismatchFailsWithoutDeleting(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+
+	realNow := common.GetTimestamp()
+	todayStart := model.LogTodayStartUnix(realNow)
+	hotStart := model.LogHotStartUnix(realNow)
+	now := todayStart + 3*3600
+	dayA := hotStart - 3*model.LogSecondsPerDay
+
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		Id: 901, UserId: 1, Type: model.LogTypeConsume, Quota: 10, PromptTokens: 2, CompletionTokens: 3,
+		Content: "hot-content", RequestId: "req-hot", CreatedAt: dayA + 100, Other: `{}`,
+	}).Error)
+	require.NoError(t, model.LOG_DB.Table(model.LogArchiveTableName).Create(&model.Log{
+		Id: 901, UserId: 1, Type: model.LogTypeConsume, Quota: 10, PromptTokens: 2, CompletionTokens: 3,
+		Content: "cold-stale", RequestId: "req-cold", CreatedAt: dayA + 100, Other: `{}`,
+	}).Error)
+
+	runnerID := "runner-full-row-mismatch"
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogHotCleanup, LogHotCleanupPayload{}, runnerID)
+	runLogHotCleanupWithClock(context.Background(), task, runnerID,
+		func() int64 { return now }, func() bool { return true }, func(context.Context) (string, error) {
+			return "ok", nil
+		})
+
+	reloaded := reloadTaskForTest(t, task.TaskID)
+	require.Equal(t, model.SystemTaskStatusFailed, reloaded.Status)
+	assert.Contains(t, reloaded.Error, "full-row verify mismatch")
+	assert.Equal(t, []int{901}, listLogIDsForTest(t, "logs"), "全字段校验失败绝不删除热表数据")
+}
+
+// 热表新增列但冷表未同步：清理任务应在复制前因列结构不一致失败，不能静默漏列。
+func TestLogHotCleanupRejectsSchemaMismatch(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+	require.NoError(t, model.LOG_DB.Exec("ALTER TABLE logs_archive ADD COLUMN extra_archive_column TEXT").Error)
+
+	realNow := common.GetTimestamp()
+	todayStart := model.LogTodayStartUnix(realNow)
+	hotStart := model.LogHotStartUnix(realNow)
+	now := todayStart + 3*3600
+	dayA := hotStart - 3*model.LogSecondsPerDay
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		Id: 902, UserId: 1, Type: model.LogTypeConsume, Quota: 10, CreatedAt: dayA + 100, Other: `{}`,
+	}).Error)
+
+	runnerID := "runner-schema-mismatch"
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogHotCleanup, LogHotCleanupPayload{}, runnerID)
+	runLogHotCleanupWithClock(context.Background(), task, runnerID,
+		func() int64 { return now }, func() bool { return true }, func(context.Context) (string, error) {
+			return "ok", nil
+		})
+
+	reloaded := reloadTaskForTest(t, task.TaskID)
+	require.Equal(t, model.SystemTaskStatusFailed, reloaded.Status)
+	assert.Contains(t, reloaded.Error, "column schema mismatch")
+	assert.Equal(t, []int{902}, listLogIDsForTest(t, "logs"))
+}
+
+// 删除前按 id 批校验：热表出现冷表没有的行时必须拒绝删除该批。
+func TestVerifyLogHotCleanupIDBatchRejectsUnarchivedRow(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+	columns, err := logHotCleanupSharedColumns(context.Background())
+	require.NoError(t, err)
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		Id: 903, UserId: 1, Type: model.LogTypeConsume, Quota: 10, CreatedAt: 100, Other: `{}`,
+	}).Error)
+
+	err = verifyLogHotCleanupIDBatch(context.Background(), columns, []int{903})
+	require.Error(t, err)
+	assert.Contains(t, err.Error(), "batch verify mismatch")
 }

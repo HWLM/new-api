@@ -108,6 +108,9 @@ func BackfillVipDailyStats(days int) (map[string]int, error) {
 		return nil, fmt.Errorf("days 必须在 1..90 之间，传入：%d", days)
 	}
 	now := time.Now()
+	if err := validateVipBackfillArchiveWindow(now.AddDate(0, 0, -days).Format("2006-01-02")); err != nil {
+		return nil, err
+	}
 	result := make(map[string]int)
 	// 从 days 天前开始正序往前推到昨天
 	for i := days; i >= 1; i-- {
@@ -119,4 +122,23 @@ func BackfillVipDailyStats(days int) (map[string]int, error) {
 		result[date] = n
 	}
 	return result, nil
+}
+
+// validateVipBackfillArchiveWindow 是冷热分层的止血校验：VIP 回填底层仍只读热表，
+// 启用冷表路由或冷表已有历史数据时，早于热窗起点的日期可能已被清出热表，
+// 继续回填会用空数据覆盖历史日表，因此拒绝该日期。非 PG / 尚未产生冷表数据时保持原能力。
+func validateVipBackfillArchiveWindow(date string) error {
+	if !model.LogArchiveRoutingAvailable() && !model.LogArchiveHasData() {
+		return nil
+	}
+	loc := model.LogShanghaiLocation()
+	dayStart, err := time.ParseInLocation("2006-01-02", date, loc)
+	if err != nil {
+		return err
+	}
+	hotStart := time.Unix(model.LogHotStartUnix(time.Now().Unix()), 0).In(loc)
+	if dayStart.Before(hotStart) {
+		return fmt.Errorf("backfill date %s is earlier than the hot window start %s", date, hotStart.Format("2006-01-02"))
+	}
+	return nil
 }

@@ -109,6 +109,31 @@ func LogStatsRoutingAvailable() bool {
 	return common.UsingLogDatabase(common.DatabaseTypePostgreSQL)
 }
 
+// LogCursorPagingSupported 当前日志库是否支持新的 (created_at,id) 游标分页。
+// ClickHouse 仍使用旧 OFFSET 分页；前端需据此回退旧分页控件。
+func LogCursorPagingSupported() bool {
+	return !common.UsingLogDatabase(common.DatabaseTypeClickHouse)
+}
+
+// LogArchiveHasData 判断日志库是否可能存在已迁移的历史冷表数据：
+// 仅 PostgreSQL 且 logs_archive 表存在且非空时返回 true。
+// 用于区分「已启用冷热分层、历史可能只在冷表」与「仍保持旧单表语义」；
+// 探测失败时保守返回 true，避免把不可见的历史数据重新按热表近似回填。
+func LogArchiveHasData() bool {
+	if LOG_DB == nil || !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		return false
+	}
+	if !LOG_DB.Migrator().HasTable(LogArchiveTableName) {
+		return false
+	}
+	var exists bool
+	if err := LOG_DB.Raw("SELECT EXISTS (SELECT 1 FROM " + LogArchiveTableName + ")").Scan(&exists).Error; err != nil {
+		common.SysError("failed to probe " + LogArchiveTableName + ": " + err.Error())
+		return true
+	}
+	return exists
+}
+
 // LogHistoryReadTable 返回历史（超过热窗）数据该读的表名：
 // 冷热路由可用时是 logs_archive，否则回退 logs。
 func LogHistoryReadTable() string {

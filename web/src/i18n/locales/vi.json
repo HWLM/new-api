@@ -2392,6 +2392,7 @@
     "Failed to load Jev call records": "Failed to load Jev call records",
     "Failed to load key status": "Không thể tải trạng thái khóa",
     "Failed to load login sessions": "Không thể tải các phiên đăng nhập",
+    "Showing results from the last successful query.": "Đang hiển thị kết quả của lần truy vấn thành công gần nhất.",
     "Failed to load logs": "Không tải được nhật ký",
     "Failed to load Passkey status": "Không thể tải trạng thái Passkey",
     "Failed to load playground groups": "Tải nhóm playground thất bại",

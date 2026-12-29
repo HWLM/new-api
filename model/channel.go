@@ -14,6 +14,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/setting/pricing_group_setting"
 
 	"github.com/samber/lo"
 	"gorm.io/gorm"
@@ -545,12 +546,17 @@ func (channel *Channel) GetStatusCodeMapping() string {
 }
 
 func (channel *Channel) Insert() error {
-	var err error
-	err = DB.Create(channel).Error
-	if err != nil {
-		return err
-	}
-	err = channel.AddAbilities(nil)
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		// v4 下渠道只能绑定存在的定价分组。锁住这些分组行后，并发改名要么在
+		// 本次创建前完成（旧名查不到而被拒绝），要么等到本次创建后一起迁移。
+		if _, err := lockPricingGroupsForV4Write(tx, channel.GetGroups(), true); err != nil {
+			return err
+		}
+		if err := tx.Create(channel).Error; err != nil {
+			return err
+		}
+		return channel.AddAbilities(tx)
+	})
 	if err == nil {
 		InvalidateV4RoutingCaches()
 	}
@@ -558,6 +564,13 @@ func (channel *Channel) Insert() error {
 }
 
 func (channel *Channel) Update() error {
+	return channel.UpdateWithGroupBaseline(true, nil)
+}
+
+// UpdateWithGroupBaseline 在事务内保存渠道；groupBaseline 是编辑页打开时看到的分组快照。
+// 分组未变时不写 group 列，避免旧页面把并发改名结果覆盖回旧名称；分组确实被编辑时，
+// 如果数据库里的分组已经不是编辑时的基线，返回 ErrChannelGroupConflict 让管理员刷新。
+func (channel *Channel) UpdateWithGroupBaseline(groupProvided bool, groupBaseline *string) error {
 	// If this is a multi-key channel, recalculate MultiKeySize based on the current key list to avoid inconsistency after editing keys
 	if channel.ChannelInfo.IsMultiKey {
 		var keyStr string
@@ -596,18 +609,83 @@ func (channel *Channel) Update() error {
 			}
 		}
 	}
-	var err error
-	err = DB.Model(channel).Updates(channel).Error
+	submittedGroups := channel.GetGroups()
+	if groupProvided {
+		submittedGroups = compactGroupNames(submittedGroups)
+	}
+	groupMayChange := groupProvided
+	if groupMayChange && groupBaseline != nil &&
+		sameGroupNameSet(submittedGroups, splitGroupNames(*groupBaseline)) {
+		// 表单没有改分组：即使改名事务已经把库里的名称换掉，也不能用旧值覆盖。
+		groupMayChange = false
+	}
+
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		var lockedGroups map[string]PricingGroup
+		var err error
+		if groupMayChange {
+			lockedGroups, err = lockPricingGroupsForV4Write(tx, submittedGroups, false)
+			if err != nil {
+				return err
+			}
+		}
+		var current Channel
+		if err := lockForUpdate(tx).Select("id", commonGroupCol).First(&current, channel.Id).Error; err != nil {
+			return err
+		}
+		applyGroup := groupMayChange
+		if groupProvided && groupBaseline != nil {
+			baselineGroups := splitGroupNames(*groupBaseline)
+			if sameGroupNameSet(submittedGroups, baselineGroups) {
+				applyGroup = false
+			} else if !sameGroupNameSet(current.GetGroups(), baselineGroups) {
+				return ErrChannelGroupConflict
+			}
+		}
+		if applyGroup && pricing_group_setting.IsPricingGroupV2ReadEnabled() {
+			currentGroups := make(map[string]struct{}, len(current.GetGroups()))
+			for _, name := range current.GetGroups() {
+				currentGroups[name] = struct{}{}
+			}
+			for _, name := range submittedGroups {
+				if name == "auto" {
+					continue
+				}
+				if _, existed := currentGroups[name]; existed {
+					// 保住历史残留分组，只要求本次新增的名称真实存在；改名后
+					// 新增的旧名称会在这里被拒绝，不能把旧绑定重新带回来。
+					continue
+				}
+				if _, exists := lockedGroups[name]; !exists {
+					return &PricingGroupNotFoundError{GroupName: name}
+				}
+			}
+		}
+		if applyGroup {
+			channel.Group = strings.Join(submittedGroups, ",")
+		}
+		query := tx.Model(&Channel{}).Where("id = ?", channel.Id)
+		if !applyGroup {
+			query = query.Omit("group")
+		}
+		if err := query.Updates(channel).Error; err != nil {
+			return err
+		}
+		// fallback_channel_id 是 int 零值欄位，GORM 的 Updates(struct) 會忽略零值，
+		// 導致管理員把兜底渠道從非零改回 0（即「無」）時無法持久化。顯式再寫一次。
+		if err := tx.Model(&Channel{}).Where("id = ?", channel.Id).
+			UpdateColumn("fallback_channel_id", channel.FallbackChannelId).Error; err != nil {
+			return err
+		}
+		if err := tx.Model(channel).First(channel, "id = ?", channel.Id).Error; err != nil {
+			return err
+		}
+		return channel.UpdateAbilities(tx)
+	})
 	if err != nil {
 		return err
 	}
-	// fallback_channel_id 是 int 零值欄位，GORM 的 Updates(struct) 會忽略零值，
-	// 導致管理員把兜底渠道從非零改回 0（即「無」）時無法持久化。顯式再寫一次。
-	if err = DB.Model(channel).UpdateColumn("fallback_channel_id", channel.FallbackChannelId).Error; err != nil {
-		return err
-	}
-	DB.Model(channel).First(channel, "id = ?", channel.Id)
-	err = channel.UpdateAbilities(nil)
+	InvalidateV4RoutingCaches()
 	return err
 }
 
@@ -839,6 +917,7 @@ func DisableChannelByTag(tag string) error {
 func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *string, group *string, priority *int64, weight *uint, paramOverride *string, headerOverride *string) error {
 	updateData := Channel{}
 	shouldReCreateAbilities := false
+	groupChanged := false
 	updatedTag := tag
 	// 如果 newTag 不为空且不等于 tag，则更新 tag
 	if newTag != nil && *newTag != tag {
@@ -854,6 +933,7 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	}
 	if group != nil && *group != "" {
 		shouldReCreateAbilities = true
+		groupChanged = true
 		updateData.Group = *group
 	}
 	if priority != nil {
@@ -867,6 +947,44 @@ func EditChannelByTag(tag string, newTag *string, modelMapping *string, models *
 	}
 	if headerOverride != nil {
 		updateData.HeaderOverride = headerOverride
+	}
+
+	if groupChanged {
+		// 这个入口同样会写 channels.group。先按全局锁序锁定价分组，再锁渠道行，
+		// 避免批量编辑把并发改名已经迁走的旧名称重新写回来。
+		err := DB.Transaction(func(tx *gorm.DB) error {
+			if _, err := lockPricingGroupsForV4Write(tx, splitGroupNames(updateData.Group), true); err != nil {
+				return err
+			}
+			var ids []int
+			if err := tx.Model(&Channel{}).Where("tag = ?", tag).Order("id ASC").Pluck("id", &ids).Error; err != nil {
+				return err
+			}
+			if err := lockChannelIDsForUpdate(tx, ids); err != nil {
+				return err
+			}
+			if len(ids) == 0 {
+				return nil
+			}
+			if err := tx.Model(&Channel{}).Where("id IN ?", ids).Updates(updateData).Error; err != nil {
+				return err
+			}
+			for _, id := range compactInts(ids) {
+				var channel Channel
+				if err := tx.First(&channel, id).Error; err != nil {
+					return err
+				}
+				if err := channel.UpdateAbilities(tx); err != nil {
+					return err
+				}
+			}
+			return nil
+		})
+		if err != nil {
+			return err
+		}
+		InvalidateV4RoutingCaches()
+		return nil
 	}
 
 	err := DB.Model(&Channel{}).Where("tag = ?", tag).Updates(updateData).Error

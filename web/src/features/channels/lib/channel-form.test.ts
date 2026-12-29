@@ -23,7 +23,24 @@ import {
   CHANNEL_FORM_DEFAULT_VALUES,
   transformChannelToFormDefaults,
   transformFormDataToCreatePayload,
+  transformFormDataToUpdatePayload,
 } from './channel-form'
+
+describe('Channel update payload', () => {
+  it('includes the opened group baseline so a concurrent rename cannot be overwritten', () => {
+    const payload = transformFormDataToUpdatePayload(
+      {
+        ...CHANNEL_FORM_DEFAULT_VALUES,
+        group: ['renamed', 'other'],
+      },
+      42,
+      'old-name,other'
+    )
+
+    expect(payload.group).toBe('renamed,other')
+    expect(payload.group_baseline).toBe('old-name,other')
+  })
+})
 
 describe('Seedance channel routes', () => {
   it('stores and restores per-model video request formats', () => {

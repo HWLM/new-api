@@ -227,7 +227,9 @@ export async function getSelfQuotaHistory(
   page: number,
   pageSize: number,
   type: number,
-  quotaType?: string
+  quotaType?: string,
+  startTimestamp?: number,
+  endTimestamp?: number
 ): Promise<SelfQuotaHistoryResponse> {
   const params: Record<string, number | string> = {
     p: page,
@@ -235,6 +237,12 @@ export async function getSelfQuotaHistory(
     type,
   }
   if (quotaType) params.quota_type = quotaType
+  if (startTimestamp && startTimestamp > 0) {
+    params.start_timestamp = startTimestamp
+  }
+  if (endTimestamp && endTimestamp > 0) {
+    params.end_timestamp = endTimestamp
+  }
   const res = await api.get('/api/user/self/quota-history', { params })
   return res.data
 }
