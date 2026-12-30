@@ -259,6 +259,16 @@ export const ERROR_MESSAGES = {
     'Judge threshold must be greater than 0 and at most 1',
   INVALID_TEST_ROUTE_JUDGE_PROMPT:
     'Judge prompt must be at most 8000 characters',
+  INVALID_TEST_ROUTE_JUDGE_QUESTIONS_COUNT:
+    'Judge questions must contain between 1 and 20 items',
+  INVALID_TEST_ROUTE_JUDGE_QUESTION_PROMPT_REQUIRED:
+    'Each judge question must have a non-empty prompt',
+  INVALID_TEST_ROUTE_JUDGE_QUESTION_PROMPT_LEN:
+    'Each judge question prompt must be at most 2000 characters',
+  INVALID_TEST_ROUTE_JUDGE_QUESTION_NAME_LEN:
+    'Each judge question name must be at most 64 characters',
+  INVALID_TEST_ROUTE_JUDGE_QUESTIONS_TOTAL_LEN:
+    'Total judge question prompts must be at most 16000 characters',
   CREATE_FAILED: 'Failed to create channel',
   UPDATE_FAILED: 'Failed to update channel',
   DELETE_FAILED: 'Failed to delete channel',

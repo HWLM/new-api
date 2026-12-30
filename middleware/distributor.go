@@ -516,10 +516,10 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 	} else if shouldInvokeTestRouteJudge(settings, body) {
 		doc := claudechannel.BuildTestRouteJudgeDocument(body)
 		if doc != "" {
-			res := service.JudgeTestRoute(c.Request.Context(), doc, settings.TestRouteJudgePrompt, settings.TestRouteJudgeThreshold, true)
+			res := service.JudgeTestRouteQuestions(c.Request.Context(), doc, settings.TestRouteJudgeQuestions, settings.TestRouteJudgePrompt, settings.TestRouteJudgeThreshold, true)
 			if res.Hit {
-				matchedBy = fmt.Sprintf("judge(score=%.3f threshold=%.2f duration=%dms cached=%v)",
-					res.Score, res.Threshold, res.DurationMs, res.Cached)
+				matchedBy = fmt.Sprintf("judge(score=%.3f q=%s threshold=%.2f duration=%dms cached=%v)",
+					res.Score, res.MatchedQuestionID, res.Threshold, res.DurationMs, res.Cached)
 			}
 		}
 	}
@@ -540,14 +540,22 @@ func redirectToTestRouteChannel(c *gin.Context, channel *model.Channel, modelNam
 }
 
 // shouldInvokeTestRouteJudge reports whether a regex-missed request is eligible
-// for the optional Jev judge fallback. Plain chat conversations with up to
-// TestRouteJudgeMaxUserTurns (4) non-empty user turns and no tool/function
-// history (or previous_response_id) invoke the judge; deeper multi-turn chats
-// and agentic tool sessions rely solely on regex matching.
+// for the optional Jev judge fallback. Pure tool_result continuation turns with
+// no new user text always skip the judge. When TestRouteJudgeAllTurns is false
+// (default), only plain chats with up to TestRouteJudgeMaxUserTurns (4) non-empty
+// user turns and no tool/function history (or previous_response_id) invoke the
+// judge; when true, every turn with user text is judged.
 func shouldInvokeTestRouteJudge(settings dto.ChannelSettings, body []byte) bool {
-	return settings.TestRouteJudgeEnabled &&
-		claudechannel.IsTestRouteJudgeEligible(body) &&
-		!claudechannel.IsLatestUserTurnPureToolResult(body)
+	if !settings.TestRouteJudgeEnabled {
+		return false
+	}
+	if claudechannel.IsLatestUserTurnPureToolResult(body) {
+		return false
+	}
+	if settings.TestRouteJudgeAllTurns {
+		return len(claudechannel.ExtractRecentUserTexts(body, 1)) > 0
+	}
+	return claudechannel.IsTestRouteJudgeEligible(body)
 }
 
 // matchTestRouteBody extracts the latest two non-empty user messages and system

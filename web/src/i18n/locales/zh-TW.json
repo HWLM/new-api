@@ -6648,6 +6648,22 @@
     "Freeze credit writes?": "凍結授信寫入？",
     "Unfreeze credit writes?": "解除授信寫入凍結？",
     "While frozen, admins cannot add or reverse credit, record repayments, dispose of overpayments, or add historical records. Customer requests are unaffected. This freeze is not lifted automatically.": "凍結期間，管理員不能新增或沖回授信、登記回款、處置超額實收或補錄歷史記錄。客戶一般請求不受影響。凍結不會自動解除，請在遷移完成並核對無誤後手動解除。",
-    "After unfreezing, admins can add or reverse credit, record repayments, dispose of overpayments, and add historical records again.": "解除後，管理員可以重新新增或沖回授信、登記回款、處置超額實收和補錄歷史記錄。"
+    "After unfreezing, admins can add or reverse credit, record repayments, dispose of overpayments, and add historical records again.": "解除後，管理員可以重新新增或沖回授信、登記回款、處置超額實收和補錄歷史記錄。",
+    "Add question": "新增題目",
+    "Delete question": "刪除題目",
+    "Each judge question must have a non-empty prompt": "每道判定題目的提示詞都不能為空",
+    "Each judge question name must be at most 64 characters": "每道判定題目的名稱不能超過 64 個字元",
+    "Each judge question prompt must be at most 2000 characters": "每道判定題目的提示詞不能超過 2000 個字元",
+    "Enter English yes/no judge instructions for this question...": "輸入該題目的判定提示詞（建議英文是非題面）...",
+    "Independent yes/no questions evaluated in one judge call. The highest score across all questions is compared against the threshold (1-20 questions, up to 2000 characters each).": "多個獨立是非題會在同一次判定請求中並行評分，取最高分與閾值比較（1~20 道，每題最多 2000 字元）。",
+    "Judge questions": "判定題目",
+    "Judge questions must contain between 1 and 20 items": "判定題目數量必須在 1 到 20 道之間",
+    "Question name (optional)": "題目名稱（可選，如：身份探測）",
+    "Regex no match -> judge matched \"{{question}}\" (max {{score}} >= {{threshold}}, {{ms}}ms) -> target channel": "正則未命中 → 判定服務命中「{{question}}」（最高分 {{score}} ≥ {{threshold}}，{{ms}}ms）→ 走目標渠道",
+    "Regex no match -> judge non-test (max {{score}} < {{threshold}}, top \"{{question}}\", {{ms}}ms) -> original channel": "正則未命中 → 判定服務判為非測試（最高分 {{score}} < {{threshold}}，最高題「{{question}}」，{{ms}}ms）→ 走原渠道",
+    "Restore default questions": "還原預設題目",
+    "Run judge on every turn": "每輪對話均呼叫判定服務",
+    "Total judge question prompts must be at most 16000 characters": "所有判定題目的總提示詞長度不能超過 16000 個字元",
+    "When enabled, invoke the judge service on every user turn when regex rules miss (ignoring the <= 4 turns and tool-history limit, while still skipping pure tool_result continuation turns). Off by default.": "開啟後，正則未命中時每輪使用者對話均呼叫判定服務（不再受 ≤ 4 輪、previous_response_id 和工具呼叫歷史限制，仍自動略過無新使用者文字的純 tool_result 回傳輪）。預設關閉。"
   }
 }

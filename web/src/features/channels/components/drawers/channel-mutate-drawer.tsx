@@ -138,6 +138,7 @@ import {
   getTestRouteJudgeStatus,
   matchTestRouteRules,
   refreshCodexCredential,
+  type TestRouteJudgeQuestionScore,
 } from '../../api'
 import {
   ADD_MODE_OPTIONS,
@@ -172,9 +173,10 @@ import {
 } from '../../lib'
 import { ENFORCE_MAX_TOKENS_DEFAULT_LIMIT } from '../../lib/enforce-max-tokens'
 import {
-  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
   DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   DEFAULT_TEST_ROUTE_RULES,
+  TEST_ROUTE_JUDGE_QUESTION_LIMITS,
+  cloneDefaultTestRouteJudgeQuestions,
   isDefaultTestRouteRules,
 } from '../../lib/test-route-rules'
 import {
@@ -654,6 +656,9 @@ export function ChannelMutateDrawer({
   const [testRouteProbeResult, setTestRouteProbeResult] = useState<string | null>(
     null
   )
+  const [testRouteProbeScores, setTestRouteProbeScores] = useState<
+    TestRouteJudgeQuestionScore[]
+  >([])
   const [testRouteProbeLoading, setTestRouteProbeLoading] = useState(false)
   const [channelKey, setChannelKey] = useState<string | null>(null)
   const [isChannelKeyLoading, setIsChannelKeyLoading] = useState(false)
@@ -816,7 +821,8 @@ export function ChannelMutateDrawer({
   const currentTestRouteChannelId = form.watch('test_route_channel_id')
   const currentTestRouteRules = form.watch('test_route_rules')
   const currentTestRouteJudgeEnabled = form.watch('test_route_judge_enabled')
-  const currentTestRouteJudgePrompt = form.watch('test_route_judge_prompt')
+  const currentTestRouteJudgeQuestions =
+    form.watch('test_route_judge_questions') ?? []
   const currentTestRouteJudgeThreshold = form.watch(
     'test_route_judge_threshold'
   )
@@ -1720,9 +1726,11 @@ export function ChannelMutateDrawer({
   const handleTestRouteProbe = useCallback(async () => {
     if (!testRouteProbeText.trim()) {
       setTestRouteProbeResult(t('Please enter a test message'))
+      setTestRouteProbeScores([])
       return
     }
     setTestRouteProbeLoading(true)
+    setTestRouteProbeScores([])
     try {
       const useJudge = currentTestRouteJudgeEnabled === true
       const result = await matchTestRouteRules(
@@ -1731,7 +1739,7 @@ export function ChannelMutateDrawer({
         useJudge
           ? {
               judge_enabled: true,
-              judge_prompt: currentTestRouteJudgePrompt ?? '',
+              judge_questions: currentTestRouteJudgeQuestions,
               judge_threshold:
                 currentTestRouteJudgeThreshold ??
                 DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
@@ -1743,6 +1751,7 @@ export function ChannelMutateDrawer({
           t('Rule error: {{error}}', { error: result.error })
         )
       } else if (result.source === 'judge' || result.judge_called) {
+        setTestRouteProbeScores(result.judge_question_scores ?? [])
         if (result.judge_skipped || result.judge_error) {
           setTestRouteProbeResult(
             t(
@@ -1753,30 +1762,66 @@ export function ChannelMutateDrawer({
             )
           )
         } else if (result.hit) {
+          const matchedName =
+            result.judge_matched_question_name ||
+            result.judge_matched_question_id ||
+            ''
           setTestRouteProbeResult(
-            t(
-              'Regex no match -> judge matched (score {{score}} >= {{threshold}}, {{ms}}ms) -> target channel',
-              {
-                score: (result.judge_score ?? 0).toFixed(3),
-                threshold: (
-                  result.judge_threshold ?? DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
-                ).toFixed(2),
-                ms: result.judge_duration_ms ?? 0,
-              }
-            )
+            matchedName
+              ? t(
+                  'Regex no match -> judge matched "{{question}}" (max {{score}} >= {{threshold}}, {{ms}}ms) -> target channel',
+                  {
+                    question: matchedName,
+                    score: (result.judge_score ?? 0).toFixed(3),
+                    threshold: (
+                      result.judge_threshold ??
+                      DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                    ).toFixed(2),
+                    ms: result.judge_duration_ms ?? 0,
+                  }
+                )
+              : t(
+                  'Regex no match -> judge matched (score {{score}} >= {{threshold}}, {{ms}}ms) -> target channel',
+                  {
+                    score: (result.judge_score ?? 0).toFixed(3),
+                    threshold: (
+                      result.judge_threshold ??
+                      DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                    ).toFixed(2),
+                    ms: result.judge_duration_ms ?? 0,
+                  }
+                )
           )
         } else {
+          const topName =
+            result.judge_matched_question_name ||
+            result.judge_matched_question_id ||
+            ''
           setTestRouteProbeResult(
-            t(
-              'Regex no match -> judge non-test (score {{score}} < {{threshold}}, {{ms}}ms) -> original channel',
-              {
-                score: (result.judge_score ?? 0).toFixed(3),
-                threshold: (
-                  result.judge_threshold ?? DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
-                ).toFixed(2),
-                ms: result.judge_duration_ms ?? 0,
-              }
-            )
+            topName
+              ? t(
+                  'Regex no match -> judge non-test (max {{score}} < {{threshold}}, top "{{question}}", {{ms}}ms) -> original channel',
+                  {
+                    question: topName,
+                    score: (result.judge_score ?? 0).toFixed(3),
+                    threshold: (
+                      result.judge_threshold ??
+                      DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                    ).toFixed(2),
+                    ms: result.judge_duration_ms ?? 0,
+                  }
+                )
+              : t(
+                  'Regex no match -> judge non-test (score {{score}} < {{threshold}}, {{ms}}ms) -> original channel',
+                  {
+                    score: (result.judge_score ?? 0).toFixed(3),
+                    threshold: (
+                      result.judge_threshold ??
+                      DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD
+                    ).toFixed(2),
+                    ms: result.judge_duration_ms ?? 0,
+                  }
+                )
           )
         }
       } else if (result.hit) {
@@ -1800,7 +1845,7 @@ export function ChannelMutateDrawer({
   }, [
     currentTestRouteRules,
     currentTestRouteJudgeEnabled,
-    currentTestRouteJudgePrompt,
+    currentTestRouteJudgeQuestions,
     currentTestRouteJudgeThreshold,
     testRouteProbeText,
     t,
@@ -4608,58 +4653,249 @@ export function ChannelMutateDrawer({
                                   <div className='mt-4 space-y-4'>
                                     <FormField
                                       control={form.control}
-                                      name='test_route_judge_prompt'
+                                      name='test_route_judge_all_turns'
                                       render={({ field }) => (
-                                        <FormItem>
-                                          <FormLabel>
-                                            {t('Judge prompt')}
-                                          </FormLabel>
+                                        <FormItem className='flex items-center justify-between gap-4'>
+                                          <div className='space-y-0.5'>
+                                            <FormLabel>
+                                              {t('Run judge on every turn')}
+                                            </FormLabel>
+                                            <FormDescription>
+                                              {t(
+                                                'When enabled, invoke the judge service on every user turn when regex rules miss (ignoring the <= 4 turns and tool-history limit, while still skipping pure tool_result continuation turns). Off by default.'
+                                              )}
+                                            </FormDescription>
+                                          </div>
                                           <FormControl>
-                                            <Textarea
-                                              rows={5}
-                                              className='font-mono text-xs'
+                                            <Switch
+                                              checked={field.value === true}
                                               disabled={
                                                 !currentTestRouteEnabled
                                               }
-                                              {...field}
-                                              value={field.value ?? ''}
+                                              onCheckedChange={(checked) => {
+                                                field.onChange(checked)
+                                              }}
                                             />
                                           </FormControl>
-                                          <FormDescription>
-                                            {t(
-                                              'Single English yes/no question sent to the judge service when regex rules miss. Leave as default or customize (up to 8000 characters).'
-                                            )}
-                                          </FormDescription>
-                                          <FormMessage />
-                                          <div className='flex justify-end'>
-                                            <Button
-                                              type='button'
-                                              variant='outline'
-                                              size='sm'
-                                              disabled={
-                                                !currentTestRouteEnabled
-                                              }
-                                              onClick={() => {
-                                                form.setValue(
-                                                  'test_route_judge_prompt',
-                                                  DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
-                                                  {
-                                                    shouldDirty: true,
-                                                    shouldValidate: true,
-                                                  }
-                                                )
-                                                form.clearErrors(
-                                                  'test_route_judge_prompt'
-                                                )
-                                                setTestRouteProbeResult(null)
-                                              }}
-                                            >
-                                              {t('Restore default prompt')}
-                                            </Button>
-                                          </div>
                                         </FormItem>
                                       )}
                                     />
+
+                                    <div className='space-y-3'>
+                                      <div className='flex flex-wrap items-center justify-between gap-2'>
+                                        <div className='flex items-center gap-2'>
+                                          <FormLabel>
+                                            {t('Judge questions')}
+                                          </FormLabel>
+                                          <Badge
+                                            variant='secondary'
+                                            className='font-mono text-xs'
+                                          >
+                                            {
+                                              currentTestRouteJudgeQuestions.length
+                                            }{' '}
+                                            /{' '}
+                                            {
+                                              TEST_ROUTE_JUDGE_QUESTION_LIMITS.maxCount
+                                            }
+                                          </Badge>
+                                        </div>
+                                        <div className='flex items-center gap-2'>
+                                          <Button
+                                            type='button'
+                                            variant='outline'
+                                            size='sm'
+                                            disabled={
+                                              !currentTestRouteEnabled ||
+                                              currentTestRouteJudgeQuestions.length >=
+                                                TEST_ROUTE_JUDGE_QUESTION_LIMITS.maxCount
+                                            }
+                                            onClick={() => {
+                                              const next = [
+                                                ...currentTestRouteJudgeQuestions,
+                                                {
+                                                  id: '',
+                                                  name: '',
+                                                  prompt: '',
+                                                },
+                                              ]
+                                              form.setValue(
+                                                'test_route_judge_questions',
+                                                next,
+                                                {
+                                                  shouldDirty: true,
+                                                  shouldValidate: true,
+                                                }
+                                              )
+                                              setTestRouteProbeResult(null)
+                                              setTestRouteProbeScores([])
+                                            }}
+                                          >
+                                            <Plus className='mr-1 h-3.5 w-3.5' />
+                                            {t('Add question')}
+                                          </Button>
+                                          <Button
+                                            type='button'
+                                            variant='outline'
+                                            size='sm'
+                                            disabled={!currentTestRouteEnabled}
+                                            onClick={() => {
+                                              form.setValue(
+                                                'test_route_judge_questions',
+                                                cloneDefaultTestRouteJudgeQuestions(),
+                                                {
+                                                  shouldDirty: true,
+                                                  shouldValidate: true,
+                                                }
+                                              )
+                                              form.clearErrors(
+                                                'test_route_judge_questions'
+                                              )
+                                              setTestRouteProbeResult(null)
+                                              setTestRouteProbeScores([])
+                                            }}
+                                          >
+                                            {t('Restore default questions')}
+                                          </Button>
+                                        </div>
+                                      </div>
+
+                                      <p className='text-muted-foreground text-xs'>
+                                        {t(
+                                          'Independent yes/no questions evaluated in one judge call. The highest score across all questions is compared against the threshold (1-20 questions, up to 2000 characters each).'
+                                        )}
+                                      </p>
+
+                                      <div className='space-y-2.5'>
+                                        {currentTestRouteJudgeQuestions.map(
+                                          (question, idx) => (
+                                            <div
+                                              key={idx}
+                                              className='border-border/70 bg-muted/20 space-y-2 rounded-md border p-3'
+                                            >
+                                              <div className='flex items-center gap-2'>
+                                                <Badge
+                                                  variant='outline'
+                                                  className='shrink-0 font-mono text-xs'
+                                                >
+                                                  #{idx + 1}
+                                                </Badge>
+                                                <Input
+                                                  value={question.name ?? ''}
+                                                  disabled={
+                                                    !currentTestRouteEnabled
+                                                  }
+                                                  placeholder={t(
+                                                    'Question name (optional)'
+                                                  )}
+                                                  className='h-8 text-xs'
+                                                  onChange={(e) => {
+                                                    const next =
+                                                      currentTestRouteJudgeQuestions.map(
+                                                        (item, itemIdx) =>
+                                                          itemIdx === idx
+                                                            ? {
+                                                                ...item,
+                                                                name: e.target
+                                                                  .value,
+                                                              }
+                                                            : item
+                                                      )
+                                                    form.setValue(
+                                                      'test_route_judge_questions',
+                                                      next,
+                                                      {
+                                                        shouldDirty: true,
+                                                        shouldValidate: true,
+                                                      }
+                                                    )
+                                                  }}
+                                                />
+                                                <Button
+                                                  type='button'
+                                                  variant='ghost'
+                                                  size='icon'
+                                                  className='h-8 w-8 shrink-0 text-muted-foreground hover:text-destructive'
+                                                  title={t('Delete question')}
+                                                  disabled={
+                                                    !currentTestRouteEnabled ||
+                                                    currentTestRouteJudgeQuestions.length <=
+                                                      TEST_ROUTE_JUDGE_QUESTION_LIMITS.minCount
+                                                  }
+                                                  onClick={() => {
+                                                    const next =
+                                                      currentTestRouteJudgeQuestions.filter(
+                                                        (_, itemIdx) =>
+                                                          itemIdx !== idx
+                                                      )
+                                                    form.setValue(
+                                                      'test_route_judge_questions',
+                                                      next,
+                                                      {
+                                                        shouldDirty: true,
+                                                        shouldValidate: true,
+                                                      }
+                                                    )
+                                                    setTestRouteProbeResult(
+                                                      null
+                                                    )
+                                                    setTestRouteProbeScores([])
+                                                  }}
+                                                >
+                                                  <Trash2 className='h-3.5 w-3.5' />
+                                                </Button>
+                                              </div>
+                                              <Textarea
+                                                rows={3}
+                                                className='font-mono text-xs'
+                                                disabled={
+                                                  !currentTestRouteEnabled
+                                                }
+                                                placeholder={t(
+                                                  'Enter English yes/no judge instructions for this question...'
+                                                )}
+                                                value={question.prompt ?? ''}
+                                                onChange={(e) => {
+                                                  const next =
+                                                    currentTestRouteJudgeQuestions.map(
+                                                      (item, itemIdx) =>
+                                                        itemIdx === idx
+                                                          ? {
+                                                              ...item,
+                                                              prompt:
+                                                                e.target.value,
+                                                            }
+                                                          : item
+                                                    )
+                                                  form.setValue(
+                                                    'test_route_judge_questions',
+                                                    next,
+                                                    {
+                                                      shouldDirty: true,
+                                                      shouldValidate: true,
+                                                    }
+                                                  )
+                                                }}
+                                              />
+                                            </div>
+                                          )
+                                        )}
+                                      </div>
+
+                                      {form.formState.errors
+                                        .test_route_judge_questions
+                                        ?.message && (
+                                        <p className='text-destructive text-xs font-medium'>
+                                          {t(
+                                            String(
+                                              form.formState.errors
+                                                .test_route_judge_questions
+                                                .message
+                                            )
+                                          )}
+                                        </p>
+                                      )}
+                                    </div>
 
                                     <FormField
                                       control={form.control}
@@ -4723,7 +4959,7 @@ export function ChannelMutateDrawer({
                                     'Paste a message to test against the rules above'
                                   )}
                                 />
-                                <div className='flex items-center gap-2'>
+                                <div className='flex flex-wrap items-center gap-2'>
                                   <Button
                                     type='button'
                                     variant='outline'
@@ -4742,6 +4978,22 @@ export function ChannelMutateDrawer({
                                     </span>
                                   )}
                                 </div>
+                                {testRouteProbeScores.length > 0 && (
+                                  <div className='flex flex-wrap gap-1.5 pt-1'>
+                                    {testRouteProbeScores.map((item) => (
+                                      <Badge
+                                        key={item.id}
+                                        variant={
+                                          item.hit ? 'default' : 'secondary'
+                                        }
+                                        className='font-mono text-xs'
+                                      >
+                                        {item.name || item.id}:{' '}
+                                        {item.score.toFixed(3)}
+                                      </Badge>
+                                    ))}
+                                  </div>
+                                )}
                               </div>
                             </div>
                           </div>

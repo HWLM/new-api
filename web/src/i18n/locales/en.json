@@ -6648,6 +6648,22 @@
     "Freeze credit writes?": "Freeze credit writes?",
     "Unfreeze credit writes?": "Unfreeze credit writes?",
     "While frozen, admins cannot add or reverse credit, record repayments, dispose of overpayments, or add historical records. Customer requests are unaffected. This freeze is not lifted automatically.": "While frozen, admins cannot add or reverse credit, record repayments, dispose of overpayments, or add historical records. Customer requests are unaffected. This freeze is not lifted automatically.",
-    "After unfreezing, admins can add or reverse credit, record repayments, dispose of overpayments, and add historical records again.": "After unfreezing, admins can add or reverse credit, record repayments, dispose of overpayments, and add historical records again."
+    "After unfreezing, admins can add or reverse credit, record repayments, dispose of overpayments, and add historical records again.": "After unfreezing, admins can add or reverse credit, record repayments, dispose of overpayments, and add historical records again.",
+    "Add question": "Add question",
+    "Delete question": "Delete question",
+    "Each judge question must have a non-empty prompt": "Each judge question must have a non-empty prompt",
+    "Each judge question name must be at most 64 characters": "Each judge question name must be at most 64 characters",
+    "Each judge question prompt must be at most 2000 characters": "Each judge question prompt must be at most 2000 characters",
+    "Enter English yes/no judge instructions for this question...": "Enter English yes/no judge instructions for this question...",
+    "Independent yes/no questions evaluated in one judge call. The highest score across all questions is compared against the threshold (1-20 questions, up to 2000 characters each).": "Independent yes/no questions evaluated in one judge call. The highest score across all questions is compared against the threshold (1-20 questions, up to 2000 characters each).",
+    "Judge questions": "Judge questions",
+    "Judge questions must contain between 1 and 20 items": "Judge questions must contain between 1 and 20 items",
+    "Question name (optional)": "Question name (optional)",
+    "Regex no match -> judge matched \"{{question}}\" (max {{score}} >= {{threshold}}, {{ms}}ms) -> target channel": "Regex no match -> judge matched \"{{question}}\" (max {{score}} >= {{threshold}}, {{ms}}ms) -> target channel",
+    "Regex no match -> judge non-test (max {{score}} < {{threshold}}, top \"{{question}}\", {{ms}}ms) -> original channel": "Regex no match -> judge non-test (max {{score}} < {{threshold}}, top \"{{question}}\", {{ms}}ms) -> original channel",
+    "Restore default questions": "Restore default questions",
+    "Run judge on every turn": "Run judge on every turn",
+    "Total judge question prompts must be at most 16000 characters": "Total judge question prompts must be at most 16000 characters",
+    "When enabled, invoke the judge service on every user turn when regex rules miss (ignoring the <= 4 turns and tool-history limit, while still skipping pure tool_result continuation turns). Off by default.": "When enabled, invoke the judge service on every user turn when regex rules miss (ignoring the <= 4 turns and tool-history limit, while still skipping pure tool_result continuation turns). Off by default."
   }
 }

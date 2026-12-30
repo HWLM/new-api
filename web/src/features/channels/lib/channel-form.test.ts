@@ -299,12 +299,21 @@ describe('Test route judge service', () => {
       test_route_enabled: true,
       test_route_channel_id: 42,
       test_route_judge_enabled: true,
-      test_route_judge_prompt: '  Custom judge prompt?  ',
+      test_route_judge_all_turns: true,
+      test_route_judge_questions: [
+        { id: '', name: '  Custom Q1  ', prompt: '  Check probe 1?  ' },
+        { id: 'q_two', name: 'Q2', prompt: 'Check probe 2?' },
+      ],
       test_route_judge_threshold: 0.75,
     })
     const settings = JSON.parse(String(payload.channel.setting))
     expect(settings.test_route_judge_enabled).toBe(true)
-    expect(settings.test_route_judge_prompt).toBe('Custom judge prompt?')
+    expect(settings.test_route_judge_all_turns).toBe(true)
+    expect(settings.test_route_judge_prompt).toBe('')
+    expect(settings.test_route_judge_questions).toEqual([
+      { id: 'q1', name: 'Custom Q1', prompt: 'Check probe 1?' },
+      { id: 'q_two', name: 'Q2', prompt: 'Check probe 2?' },
+    ])
     expect(settings.test_route_judge_threshold).toBe(0.75)
 
     const defaults = transformChannelToFormDefaults({
@@ -312,11 +321,15 @@ describe('Test route judge service', () => {
       channel_info: {},
     } as Channel)
     expect(defaults.test_route_judge_enabled).toBe(true)
-    expect(defaults.test_route_judge_prompt).toBe('Custom judge prompt?')
+    expect(defaults.test_route_judge_all_turns).toBe(true)
+    expect(defaults.test_route_judge_questions).toEqual([
+      { id: 'q1', name: 'Custom Q1', prompt: 'Check probe 1?' },
+      { id: 'q_two', name: 'Q2', prompt: 'Check probe 2?' },
+    ])
     expect(defaults.test_route_judge_threshold).toBe(0.75)
   })
 
-  it('normalizes default prompt to empty and omits default threshold', () => {
+  it('normalizes default questions away, clears legacy prompt, and omits default threshold', () => {
     const payload = transformFormDataToCreatePayload({
       ...CHANNEL_FORM_DEFAULT_VALUES,
       pure_claude: true,
@@ -327,8 +340,23 @@ describe('Test route judge service', () => {
     })
     const settings = JSON.parse(String(payload.channel.setting))
     expect(settings.test_route_judge_enabled).toBe(true)
+    expect(settings.test_route_judge_all_turns).toBeUndefined()
     expect(settings.test_route_judge_prompt).toBe('')
+    expect(settings.test_route_judge_questions).toBeUndefined()
     expect(settings.test_route_judge_threshold).toBeUndefined()
+
+    // Legacy single custom prompt still loads into the question editor.
+    const fromLegacy = transformChannelToFormDefaults({
+      ...payload.channel,
+      setting: JSON.stringify({
+        test_route_judge_enabled: true,
+        test_route_judge_prompt: 'Legacy custom prompt',
+      }),
+      channel_info: {},
+    } as Channel)
+    expect(fromLegacy.test_route_judge_questions).toEqual([
+      { id: 'is_test', name: '自定义判定', prompt: 'Legacy custom prompt' },
+    ])
   })
 
   it('stores and restores test_route_fallback_on_error', () => {

@@ -44,9 +44,12 @@ import {
   DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
   DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   DEFAULT_TEST_ROUTE_RULES,
-  normalizeTestRouteJudgePromptForStorage,
+  TEST_ROUTE_JUDGE_QUESTION_LIMITS,
+  cloneDefaultTestRouteJudgeQuestions,
+  normalizeTestRouteJudgeQuestionsForStorage,
   normalizeTestRouteJudgeThreshold,
   normalizeTestRouteRulesForStorage,
+  resolveTestRouteJudgeQuestionsForForm,
 } from './test-route-rules'
 
 // ============================================================================
@@ -307,7 +310,17 @@ export const channelFormSchema = z
     test_route_strip_thinking_signature: z.boolean().optional(),
     test_route_rules: z.string().optional(),
     test_route_judge_enabled: z.boolean().optional(),
+    test_route_judge_all_turns: z.boolean().optional(),
     test_route_judge_prompt: z.string().optional(),
+    test_route_judge_questions: z
+      .array(
+        z.object({
+          id: z.string().optional(),
+          name: z.string().optional(),
+          prompt: z.string(),
+        })
+      )
+      .optional(),
     test_route_judge_threshold: z.number().optional(),
     system_prompt: z.string().optional(),
     system_prompt_override: z.boolean().optional(),
@@ -533,15 +546,55 @@ export const channelFormSchema = z
           ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_THRESHOLD
         )
       }
+      const questions = data.test_route_judge_questions ?? []
       if (
-        typeof data.test_route_judge_prompt === 'string' &&
-        [...data.test_route_judge_prompt.trim()].length > 8000
+        questions.length < TEST_ROUTE_JUDGE_QUESTION_LIMITS.minCount ||
+        questions.length > TEST_ROUTE_JUDGE_QUESTION_LIMITS.maxCount
       ) {
         addRequiredIssue(
           ctx,
-          'test_route_judge_prompt',
-          ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_PROMPT
+          'test_route_judge_questions',
+          ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_QUESTIONS_COUNT
         )
+      } else {
+        let totalRunes = 0
+        for (const q of questions) {
+          const nameRunes = [...(q.name ?? '').trim()].length
+          if (nameRunes > TEST_ROUTE_JUDGE_QUESTION_LIMITS.maxNameLen) {
+            addRequiredIssue(
+              ctx,
+              'test_route_judge_questions',
+              ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_QUESTION_NAME_LEN
+            )
+            break
+          }
+          const promptTrimmed = (q.prompt ?? '').trim()
+          if (!promptTrimmed) {
+            addRequiredIssue(
+              ctx,
+              'test_route_judge_questions',
+              ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_QUESTION_PROMPT_REQUIRED
+            )
+            break
+          }
+          const promptRunes = [...promptTrimmed].length
+          if (promptRunes > TEST_ROUTE_JUDGE_QUESTION_LIMITS.maxPromptLen) {
+            addRequiredIssue(
+              ctx,
+              'test_route_judge_questions',
+              ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_QUESTION_PROMPT_LEN
+            )
+            break
+          }
+          totalRunes += promptRunes
+        }
+        if (totalRunes > TEST_ROUTE_JUDGE_QUESTION_LIMITS.maxTotalRunes) {
+          addRequiredIssue(
+            ctx,
+            'test_route_judge_questions',
+            ERROR_MESSAGES.INVALID_TEST_ROUTE_JUDGE_QUESTIONS_TOTAL_LEN
+          )
+        }
       }
     }
   })
@@ -601,7 +654,9 @@ export const CHANNEL_FORM_DEFAULT_VALUES: ChannelFormValues = {
   test_route_strip_thinking_signature: false,
   test_route_rules: DEFAULT_TEST_ROUTE_RULES,
   test_route_judge_enabled: false,
+  test_route_judge_all_turns: false,
   test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+  test_route_judge_questions: cloneDefaultTestRouteJudgeQuestions(),
   test_route_judge_threshold: DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
   system_prompt: '',
   system_prompt_override: false,
@@ -678,7 +733,9 @@ export function transformChannelToFormDefaults(
     test_route_strip_thinking_signature: false,
     test_route_rules: DEFAULT_TEST_ROUTE_RULES,
     test_route_judge_enabled: false,
+    test_route_judge_all_turns: false,
     test_route_judge_prompt: DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+    test_route_judge_questions: cloneDefaultTestRouteJudgeQuestions(),
     test_route_judge_threshold: DEFAULT_TEST_ROUTE_JUDGE_THRESHOLD,
     system_prompt: '',
     system_prompt_override: false,
@@ -726,11 +783,16 @@ export function transformChannelToFormDefaults(
             ? parsed.test_route_rules
             : DEFAULT_TEST_ROUTE_RULES,
         test_route_judge_enabled: parsed.test_route_judge_enabled === true,
+        test_route_judge_all_turns: parsed.test_route_judge_all_turns === true,
         test_route_judge_prompt:
           typeof parsed.test_route_judge_prompt === 'string' &&
           parsed.test_route_judge_prompt.trim().length > 0
             ? parsed.test_route_judge_prompt
             : DEFAULT_TEST_ROUTE_JUDGE_PROMPT,
+        test_route_judge_questions: resolveTestRouteJudgeQuestionsForForm(
+          parsed.test_route_judge_questions,
+          parsed.test_route_judge_prompt
+        ),
         test_route_judge_threshold: normalizeTestRouteJudgeThreshold(
           parsed.test_route_judge_threshold
         ),
@@ -980,9 +1042,18 @@ export function buildSettingJSON(formData: ChannelFormValues): string {
       formData.test_route_rules ?? ''
     ),
     test_route_judge_enabled: formData.test_route_judge_enabled === true,
-    test_route_judge_prompt: normalizeTestRouteJudgePromptForStorage(
-      formData.test_route_judge_prompt ?? ''
-    ),
+    ...(formData.test_route_judge_all_turns === true
+      ? { test_route_judge_all_turns: true }
+      : {}),
+    test_route_judge_prompt: '',
+    ...(() => {
+      const normalized = normalizeTestRouteJudgeQuestionsForStorage(
+        formData.test_route_judge_questions
+      )
+      return normalized.length > 0
+        ? { test_route_judge_questions: normalized }
+        : {}
+    })(),
     ...(formData.test_route_judge_threshold != null &&
     !Number.isNaN(formData.test_route_judge_threshold) &&
     formData.test_route_judge_threshold > 0 &&
