@@ -51,7 +51,7 @@ func init() {
 // 每个自然日按 singleflight 去重（并发请求同一天只聚合一次），并带超时避免长时间阻塞调用方；
 // 单日重算在一个事务内「先删该 stat_date 旧行再写入新聚合结果」，保证重算=替换整天。
 func recomputeLogStatsDailyDays(dayStarts []int64) error {
-	return recomputeLogStatsDailyDaysWithAvailability(dayStarts, model.LogStatsRoutingAvailable)
+	return recomputeLogStatsDailyDaysWithAvailability(dayStarts, model.LogStatsBackfillAvailable)
 }
 
 func recomputeLogStatsDailyDaysWithAvailability(dayStarts []int64, statsAvailable func() bool) error {
@@ -369,21 +369,67 @@ type logStatsDailySource struct {
 }
 
 // logStatsDailySources 返回日汇总聚合的数据源列表：
-//   - 热窗内日期、未开冷表路由、或冷表不存在：只读热表；
-//   - 早于热窗且冷表存在：同时读热表和冷表，冷表只取热表没有的 id。
-//
-// 两表可能同时存在数据（复制完成但尚未删除、删除进行中、清理后又有补录行），
-// 因此不能按行数猜测“哪张表完整”；以热表为最新版本，再用 id 去重合并两表。
+//   - 状态表存在时：已 ready 的日期只读冷表，未 ready 的日期只读热表；
+//   - 状态表尚不存在（兼容旧数据）：早于热窗且冷表存在时合并热表与冷表，冷表只取热表没有的 id；
+//   - 热窗内日期只读热表。
 func logStatsDailySources(ctx context.Context, now, dayStart int64) ([]logStatsDailySource, error) {
 	const hotTable = "logs"
-	sources := []logStatsDailySource{{table: hotTable}}
-	if dayStart >= model.LogHotStartUnix(now) || !model.LogArchiveRoutingAvailable() {
-		return sources, nil
+	if dayStart >= model.LogHotStartUnix(now) {
+		return []logStatsDailySource{{table: hotTable}}, nil
+	}
+	if !model.LogArchiveRoutingAvailable() {
+		return []logStatsDailySource{{table: hotTable}}, nil
 	}
 	if !model.LOG_DB.WithContext(ctx).Migrator().HasTable(model.LogArchiveTableName) {
-		return sources, nil
+		return []logStatsDailySource{{table: hotTable}}, nil
 	}
-	return append(sources, logStatsDailySource{table: model.LogArchiveTableName, excludeHot: true}), nil
+	// 过渡期并集兜底只用于临近热窗的少量日期（保留旧行为），更早的历史日按探测结果单选一张表，
+	// 避免每天执行热/冷双表去重扫描。
+	const logStatsDailyLegacyUnionDays = 3
+	hotStart := model.LogHotStartUnix(now)
+	if ready, hasState := model.LogArchiveDayReadyStatus(dayStart); hasState {
+		if ready {
+			return []logStatsDailySource{{table: model.LogArchiveTableName}}, nil
+		}
+		return []logStatsDailySource{{table: hotTable}}, nil
+	}
+	if dayStart >= hotStart-logStatsDailyLegacyUnionDays*model.LogSecondsPerDay {
+		return []logStatsDailySource{
+			{table: hotTable},
+			{table: model.LogArchiveTableName, excludeHot: true},
+		}, nil
+	}
+	hotHas, err := logStatsTableHasDay(ctx, hotTable, dayStart)
+	if err != nil {
+		return nil, err
+	}
+	coldHas, err := logStatsTableHasDay(ctx, model.LogArchiveTableName, dayStart)
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case hotHas && coldHas:
+		// 尚未归档的日期以热表为权威副本。
+		return []logStatsDailySource{{table: hotTable}}, nil
+	case coldHas:
+		return []logStatsDailySource{{table: model.LogArchiveTableName}}, nil
+	default:
+		return []logStatsDailySource{{table: hotTable}}, nil
+	}
+}
+
+// logStatsTableHasDay 判断指定日志表是否存在落在该自然日内的行。
+func logStatsTableHasDay(ctx context.Context, table string, dayStart int64) (bool, error) {
+	var one int
+	err := model.LOG_DB.WithContext(ctx).Table(table).
+		Select("1").
+		Where("created_at >= ? AND created_at < ?", dayStart, dayStart+model.LogSecondsPerDay).
+		Limit(1).
+		Scan(&one).Error
+	if err != nil {
+		return false, fmt.Errorf("probe %s for %s: %w", table, model.LogStatsDateLowerBound(dayStart), err)
+	}
+	return one != 0, nil
 }
 
 // combineLogStatsDailyAggregateRows 按维度摘要合并多路聚合结果（相同维度累加指标）。
@@ -465,7 +511,7 @@ func refreshLogStatsDailyForDay(ctx context.Context, dayStart int64) error {
 				return fmt.Errorf("upsert %s for %s: %w", model.LogStatsDailyTableName, statDate, err)
 			}
 		}
-		return nil
+		return model.MarkLogStatsDailyDayCompleted(tx, dayStart)
 	})
 }
 
@@ -478,24 +524,31 @@ func deleteExpiredLogStatsDaily(ctx context.Context, now int64) (int64, error) {
 	if result.Error != nil {
 		return 0, fmt.Errorf("delete expired %s: %w", model.LogStatsDailyTableName, result.Error)
 	}
+	if model.LOG_DB.Migrator().HasTable(model.LogStatsDailyDayTableName) {
+		model.LOG_DB.WithContext(ctx).
+			Exec("DELETE FROM "+model.LogStatsDailyDayTableName+" WHERE day_start < ?", todayStart-logStatsDailyBackfillDays*model.LogSecondsPerDay)
+	}
 	return result.RowsAffected, nil
 }
 
 // BackfillLogStatsDaily 回填最近 days 个完整自然日（默认 30），可重跑。
 // progress 可选，回调 (done, total)。仅 PG 日志库可用（汇总表 log_stats_daily 仅 PG 使用）。
 func BackfillLogStatsDaily(ctx context.Context, days int, progress func(done, total int)) (int, error) {
-	return backfillLogStatsDailyWithAvailability(ctx, days, progress, model.LogStatsRoutingAvailable)
+	return backfillLogStatsDailyWithAvailability(ctx, days, progress, model.LogStatsBackfillAvailable)
 }
 
 func backfillLogStatsDailyWithAvailability(ctx context.Context, days int, progress func(done, total int), statsAvailable func() bool) (int, error) {
 	if !statsAvailable() {
-		return 0, errors.New("log_stats_daily is only available on PostgreSQL log database")
+		return 0, errors.New("log_stats_daily table is unavailable")
 	}
 	if days <= 0 {
 		days = logStatsDailyBackfillDays
 	}
 	if days > logStatsDailyMaxBackfillDays {
 		days = logStatsDailyMaxBackfillDays
+	}
+	if err := model.SeedLogStatsDailyDaysFromExisting(ctx); err != nil {
+		return 0, err
 	}
 	now := common.GetTimestamp()
 	todayStart := model.LogTodayStartUnix(now)
@@ -534,14 +587,18 @@ func finishLogStatsDailySkipped(task *model.SystemTask, runnerID string, reason 
 }
 
 func runLogStatsDailyRefreshTask(ctx context.Context, task *model.SystemTask, runnerID string) {
-	runLogStatsDailyRefreshTaskWithAvailability(ctx, task, runnerID, model.LogStatsRoutingAvailable)
+	runLogStatsDailyRefreshTaskWithAvailability(ctx, task, runnerID, model.LogStatsBackfillAvailable)
 }
 
 // runLogStatsDailyRefreshTaskWithAvailability 是 handler 主体；汇总表可用性可注入便于测试
 // （非 PG 日志库直接以成功（跳过）结束，不访问不存在的 log_stats_daily）。
 func runLogStatsDailyRefreshTaskWithAvailability(ctx context.Context, task *model.SystemTask, runnerID string, statsAvailable func() bool) {
 	if !statsAvailable() {
-		finishLogStatsDailySkipped(task, runnerID, "log_stats_daily is only available on PostgreSQL log database")
+		finishLogStatsDailySkipped(task, runnerID, "log_stats_daily table is unavailable")
+		return
+	}
+	if err := model.SeedLogStatsDailyDaysFromExisting(ctx); err != nil {
+		failSystemTask(task, runnerID, err)
 		return
 	}
 	payload := LogStatsDailyRefreshPayload{}
@@ -594,6 +651,14 @@ func runLogStatsDailyRefreshTaskWithAvailability(ctx context.Context, task *mode
 		if err := model.UpdateOption(logStatsDailyWatermarkKey, yesterday); err != nil {
 			failSystemTask(task, runnerID, fmt.Errorf("update %s: %w", logStatsDailyWatermarkKey, err))
 			return
+		}
+		// 首次完整回填成功（水位推进）后自动开启汇总表读取开关；默认关闭，避免表缺失或
+		// 回填不完整时统计路由到空汇总表。
+		if !model.LogStatsDailyEnabled() {
+			if err := model.UpdateOption(model.OptionKeyLogStatsDailyEnabled, "true"); err != nil {
+				failSystemTask(task, runnerID, fmt.Errorf("enable %s: %w", model.OptionKeyLogStatsDailyEnabled, err))
+				return
+			}
 		}
 	}
 

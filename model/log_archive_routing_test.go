@@ -32,6 +32,8 @@ func setLogArchiveRoutingForTest(t *testing.T, logDBType common.DatabaseType, ar
 	} else {
 		common.OptionMap[OptionKeyLogArchiveReadEnabled] = "false"
 	}
+	prevStatsValue, hadStats := common.OptionMap[OptionKeyLogStatsDailyEnabled]
+	common.OptionMap[OptionKeyLogStatsDailyEnabled] = "true"
 	common.OptionMapRWMutex.Unlock()
 	t.Cleanup(func() {
 		common.SetDatabaseTypes(prevMain, prevLog)
@@ -40,6 +42,11 @@ func setLogArchiveRoutingForTest(t *testing.T, logDBType common.DatabaseType, ar
 			common.OptionMap[OptionKeyLogArchiveReadEnabled] = prevValue
 		} else {
 			delete(common.OptionMap, OptionKeyLogArchiveReadEnabled)
+		}
+		if hadStats {
+			common.OptionMap[OptionKeyLogStatsDailyEnabled] = prevStatsValue
+		} else {
+			delete(common.OptionMap, OptionKeyLogStatsDailyEnabled)
 		}
 		common.OptionMapRWMutex.Unlock()
 	})

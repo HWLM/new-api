@@ -20,6 +20,15 @@ import (
 // 热窗内自然日查 logs；早于热窗的日期仅在 PG 且冷表开关开启时查 logs_archive，
 // 其余情况回退 logs。now 显式注入，边界不依赖真实时钟。
 func TestUsageLogExportTableForDayRoutesHotAndColdDays(t *testing.T) {
+	prevDB, prevLogDB := model.DB, model.LOG_DB
+	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
+	require.NoError(t, err)
+	require.NoError(t, db.Exec("CREATE TABLE logs_archive (id INTEGER PRIMARY KEY)").Error)
+	model.DB, model.LOG_DB = prevDB, db
+	t.Cleanup(func() {
+		model.DB, model.LOG_DB = prevDB, prevLogDB
+	})
+
 	prevType := common.LogDatabaseType()
 	common.OptionMapRWMutex.Lock()
 	if common.OptionMap == nil {

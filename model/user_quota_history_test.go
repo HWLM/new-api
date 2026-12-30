@@ -71,7 +71,27 @@ func TestGetUserQuotaHistoryFilteredRangeReadsColdTable(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(2), total)
 	require.Len(t, logs, 2)
-	assert.Equal(t, []int{6, 5}, []int{logs[0].Id, logs[1].Id}, "冷表按 id DESC 返回")
+	assert.Equal(t, []int{6, 5}, []int{logs[0].Id, logs[1].Id}, "冷表按 created_at DESC, id DESC 返回")
+}
+
+func TestGetUserQuotaHistoryFilteredRangeColdTableOrdersByCreatedAtThenID(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
+
+	now := common.GetTimestamp()
+	hotStart := LogHotStartUnix(now)
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&[]Log{
+		{Id: 20, UserId: 9003, Type: LogTypeConsume, Quota: 1, CreatedAt: hotStart - 20*LogSecondsPerDay},
+		{Id: 10, UserId: 9003, Type: LogTypeConsume, Quota: 2, CreatedAt: hotStart - 10*LogSecondsPerDay},
+		{Id: 30, UserId: 9003, Type: LogTypeConsume, Quota: 3, CreatedAt: hotStart - 10*LogSecondsPerDay},
+	}).Error)
+
+	logs, total, err := GetUserQuotaHistoryFilteredRange(9003, 0, "", hotStart-25*LogSecondsPerDay, hotStart-1, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), total)
+	require.Len(t, logs, 3)
+	assert.Equal(t, []int{30, 10, 20}, []int{logs[0].Id, logs[1].Id, logs[2].Id})
 }
 
 // QH-03 · 历史查询必带 created_at 范围：捕获 SQL 断言 WHERE 含 created_at >= / <，

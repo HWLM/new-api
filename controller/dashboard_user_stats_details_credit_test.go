@@ -277,7 +277,7 @@ func TestRepairUserStatsTokensAllowsOldDatesWithoutArchive(t *testing.T) {
 	assert.True(t, body.Success, w.Body.String())
 }
 
-// PostgreSQL 启用冷表路由后，早于热窗的日志可能已迁出热表：必须拒绝旧日期修复。
+// PostgreSQL 启用冷表路由后，早于热窗且既未归档 ready、热表也无数据的日期必须拒绝修复。
 func TestRepairUserStatsTokensRejectsOutsideHotWindowWhenArchiveEnabled(t *testing.T) {
 	setupRepairTestDB(t)
 	prevMain, prevLog := common.MainDatabaseType(), common.LogDatabaseType()
@@ -306,7 +306,7 @@ func TestRepairUserStatsTokensRejectsOutsideHotWindowWhenArchiveEnabled(t *testi
 	outside := now.AddDate(0, 0, -31).Format("2006-01-02")
 	w := callRepairTokens(t, outside, today)
 	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
-	assert.Contains(t, w.Body.String(), "only dates within the last 30 days")
+	assert.Contains(t, w.Body.String(), "has no logs in hot or archive table")
 }
 
 // 热窗内日期始终允许重算。

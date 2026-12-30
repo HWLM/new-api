@@ -73,6 +73,16 @@ func seedLogStatsDailyArchiveTableForTest(t *testing.T) {
 	t.Cleanup(func() {
 		model.LOG_DB.Exec("DROP TABLE IF EXISTS logs_archive")
 	})
+	// 归档前会校验 VIP 日/小时统计表已覆盖到最早待归档日；测试预先种一条很早日期的覆盖行。
+	require.NoError(t, model.DB.AutoMigrate(&model.VipDailyConsumption{}, &model.VipHourlyConsumption{}))
+	require.NoError(t, model.DB.Exec("DELETE FROM vip_daily_consumptions WHERE user_id = 0 AND stat_date = '2000-01-01'").Error)
+	require.NoError(t, model.DB.Exec("DELETE FROM vip_hourly_consumptions WHERE user_id = 0 AND stat_date = '2000-01-01'").Error)
+	require.NoError(t, model.DB.Create(&model.VipDailyConsumption{UserId: 0, StatDate: "2000-01-01"}).Error)
+	require.NoError(t, model.DB.Create(&model.VipHourlyConsumption{UserId: 0, StatDate: "2000-01-01"}).Error)
+	t.Cleanup(func() {
+		model.DB.Exec("DELETE FROM vip_daily_consumptions WHERE user_id = 0 AND stat_date = '2000-01-01'")
+		model.DB.Exec("DELETE FROM vip_hourly_consumptions WHERE user_id = 0 AND stat_date = '2000-01-01'")
+	})
 }
 
 // setPostgresArchiveRoutingForServiceTest 临时把测试库标记为 PostgreSQL 并切换冷表开关，测试结束恢复。
@@ -90,6 +100,8 @@ func setPostgresArchiveRoutingForServiceTest(t *testing.T, enabled bool) {
 	} else {
 		common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = "false"
 	}
+	prevStatsValue, hadStats := common.OptionMap[model.OptionKeyLogStatsDailyEnabled]
+	common.OptionMap[model.OptionKeyLogStatsDailyEnabled] = "true"
 	common.OptionMapRWMutex.Unlock()
 	t.Cleanup(func() {
 		common.SetDatabaseTypes(prevMain, prevLog)
@@ -98,6 +110,11 @@ func setPostgresArchiveRoutingForServiceTest(t *testing.T, enabled bool) {
 			common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = prevValue
 		} else {
 			delete(common.OptionMap, model.OptionKeyLogArchiveReadEnabled)
+		}
+		if hadStats {
+			common.OptionMap[model.OptionKeyLogStatsDailyEnabled] = prevStatsValue
+		} else {
+			delete(common.OptionMap, model.OptionKeyLogStatsDailyEnabled)
 		}
 		common.OptionMapRWMutex.Unlock()
 	})
@@ -308,6 +325,7 @@ func TestLogStatsDailyRefreshSkipsOnNonPostgresLogDatabase(t *testing.T) {
 // cleanup 仅在 02:00–06:00 窗口内且开关开启时补建；均靠 pending/running + 当天已建去重。
 func TestDailyTriggerCreatesTasksOncePerDay(t *testing.T) {
 	truncate(t)
+	seedLogStatsDailyTableForTest(t)
 
 	buildTime := func(hour, minute int) time.Time {
 		return time.Date(2026, 12, 24, hour, minute, 0, 0, model.LogShanghaiLocation())
@@ -516,6 +534,36 @@ func TestQueuedLegacyLogCleanupProtectsArchivedSnapshots(t *testing.T) {
 	var count int64
 	require.NoError(t, db.Model(&model.CreditLogSnapshot{}).Where("log_id = ?", 704).Count(&count).Error)
 	assert.Equal(t, int64(1), count)
+}
+
+func TestLogHotCleanupDayIDRangeBoundsBatches(t *testing.T) {
+	truncate(t)
+	dayStart := model.LogTodayStartUnix(common.GetTimestamp()) - 3*model.LogSecondsPerDay
+	dayEnd := dayStart + model.LogSecondsPerDay
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{Id: 5, UserId: 1, Type: model.LogTypeConsume, Quota: 1, CreatedAt: dayStart - 1, Other: `{}`},
+		{Id: 10, UserId: 1, Type: model.LogTypeConsume, Quota: 2, CreatedAt: dayStart + 10, Other: `{}`},
+		{Id: 20, UserId: 1, Type: model.LogTypeConsume, Quota: 3, CreatedAt: dayStart + 20, Other: `{}`},
+		{Id: 30, UserId: 1, Type: model.LogTypeConsume, Quota: 4, CreatedAt: dayStart + 30, Other: `{}`},
+		{Id: 40, UserId: 1, Type: model.LogTypeConsume, Quota: 5, CreatedAt: dayEnd + 10, Other: `{}`},
+	}).Error)
+
+	minID, maxID, err := queryLogDayIDRange(context.Background(), dayStart, dayEnd)
+	require.NoError(t, err)
+	assert.Equal(t, int64(10), minID)
+	assert.Equal(t, int64(30), maxID)
+
+	ids, err := selectLogDayBatchIDs(context.Background(), dayStart, dayEnd, minID, maxID, 0, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []int{10, 20}, ids)
+
+	ids, err = selectLogDayBatchIDs(context.Background(), dayStart, dayEnd, minID, maxID, 20, 2)
+	require.NoError(t, err)
+	assert.Equal(t, []int{30}, ids)
+
+	ids, err = selectLogDayBatchIDs(context.Background(), dayStart, dayEnd, minID, maxID, 30, 2)
+	require.NoError(t, err)
+	assert.Empty(t, ids)
 }
 
 func TestLogHotCleanupSnapshotRetention(t *testing.T) {
@@ -1954,6 +2002,7 @@ func TestLogStatsDailyBlockedBackfill(t *testing.T) {
 
 func TestLogStatsDailyFirstBackfillRetriesSameDayWithBackoff(t *testing.T) {
 	truncate(t)
+	seedLogStatsDailyTableForTest(t)
 	setPostgresArchiveRoutingForServiceTest(t, false)
 	now := time.Now()
 

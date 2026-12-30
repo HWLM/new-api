@@ -21,6 +21,8 @@ func enableArchiveRoutingForControllerTest(t *testing.T) {
 	}
 	prevValue, had := common.OptionMap[model.OptionKeyLogArchiveReadEnabled]
 	common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = "true"
+	prevStatsValue, hadStats := common.OptionMap[model.OptionKeyLogStatsDailyEnabled]
+	common.OptionMap[model.OptionKeyLogStatsDailyEnabled] = "true"
 	common.OptionMapRWMutex.Unlock()
 	t.Cleanup(func() {
 		common.SetDatabaseTypes(prevMain, prevLog)
@@ -29,6 +31,11 @@ func enableArchiveRoutingForControllerTest(t *testing.T) {
 			common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = prevValue
 		} else {
 			delete(common.OptionMap, model.OptionKeyLogArchiveReadEnabled)
+		}
+		if hadStats {
+			common.OptionMap[model.OptionKeyLogStatsDailyEnabled] = prevStatsValue
+		} else {
+			delete(common.OptionMap, model.OptionKeyLogStatsDailyEnabled)
 		}
 		common.OptionMapRWMutex.Unlock()
 	})

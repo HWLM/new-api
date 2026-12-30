@@ -150,7 +150,130 @@ func logHotCleanupSharedColumns(ctx context.Context) ([]string, error) {
 			return nil, fmt.Errorf("logs table missing required column %q", required)
 		}
 	}
+	if err := verifyLogHotCleanupColumnTypes(ctx); err != nil {
+		return nil, err
+	}
 	return hotColumns, nil
+}
+
+// logHotCleanupColumnInfo 是用于结构比对的列元数据。
+type logHotCleanupColumnInfo struct {
+	DataType     string
+	Nullable     bool
+	HasDefault   bool
+	DefaultValue string
+}
+
+// logHotCleanupTableColumnInfo 读取表列的类型、可空性与默认值（按列名索引）。
+func logHotCleanupTableColumnInfo(table string) (map[string]logHotCleanupColumnInfo, error) {
+	if common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+		return logHotCleanupSQLiteColumnInfo(table)
+	}
+	var columns []struct {
+		Name          string  `gorm:"column:column_name"`
+		DataType      string  `gorm:"column:data_type"`
+		IsNullable    string  `gorm:"column:is_nullable"`
+		ColumnDefault *string `gorm:"column:column_default"`
+	}
+	q := model.LOG_DB.Table("information_schema.columns").
+		Select("column_name, data_type, is_nullable, column_default").
+		Where("table_name = ?", table)
+	if common.UsingLogDatabase(common.DatabaseTypeMySQL) {
+		q = q.Where("table_schema = DATABASE()")
+	} else {
+		q = q.Where("table_schema = current_schema()")
+	}
+	if err := q.Scan(&columns).Error; err != nil {
+		return nil, fmt.Errorf("read column metadata of %s: %w", table, err)
+	}
+	if len(columns) == 0 {
+		return nil, fmt.Errorf("%s has no column metadata", table)
+	}
+	info := make(map[string]logHotCleanupColumnInfo, len(columns))
+	for _, column := range columns {
+		item := logHotCleanupColumnInfo{
+			DataType: strings.ToLower(strings.TrimSpace(column.DataType)),
+			Nullable: strings.EqualFold(column.IsNullable, "YES"),
+		}
+		if column.ColumnDefault != nil {
+			item.HasDefault = true
+			item.DefaultValue = strings.TrimSpace(*column.ColumnDefault)
+		}
+		info[column.Name] = item
+	}
+	return info, nil
+}
+
+// logHotCleanupSQLiteColumnInfo 用 PRAGMA table_info 读取 SQLite 列元数据
+// （SQLite 没有 information_schema.columns）。
+func logHotCleanupSQLiteColumnInfo(table string) (map[string]logHotCleanupColumnInfo, error) {
+	var rows []struct {
+		Name    string  `gorm:"column:name"`
+		Type    string  `gorm:"column:type"`
+		NotNull int     `gorm:"column:notnull"`
+		Dflt    *string `gorm:"column:dflt_value"`
+	}
+	if err := model.LOG_DB.Raw("PRAGMA table_info(" + table + ")").Scan(&rows).Error; err != nil {
+		return nil, fmt.Errorf("read column metadata of %s: %w", table, err)
+	}
+	if len(rows) == 0 {
+		return nil, fmt.Errorf("%s has no column metadata", table)
+	}
+	info := make(map[string]logHotCleanupColumnInfo, len(rows))
+	for _, row := range rows {
+		item := logHotCleanupColumnInfo{
+			DataType: strings.ToLower(strings.TrimSpace(row.Type)),
+			Nullable: row.NotNull == 0,
+		}
+		if row.Dflt != nil {
+			item.HasDefault = true
+			item.DefaultValue = strings.TrimSpace(*row.Dflt)
+		}
+		info[row.Name] = item
+	}
+	return info, nil
+}
+
+// verifyLogHotCleanupColumnTypes 比较热表/冷表的数据库类型、可空性与默认值。
+// 列名一致但类型/默认值不同会导致复制时精度丢失、隐式转换或未来写入失败，必须提前失败。
+func verifyLogHotCleanupColumnTypes(ctx context.Context) error {
+	hotInfo, err := logHotCleanupTableColumnInfo("logs")
+	if err != nil {
+		return err
+	}
+	coldInfo, err := logHotCleanupTableColumnInfo(model.LogArchiveTableName)
+	if err != nil {
+		return err
+	}
+	var problems []string
+	for name, hot := range hotInfo {
+		cold, ok := coldInfo[name]
+		if !ok {
+			problems = append(problems, fmt.Sprintf("%s: missing_in_archive", name))
+			continue
+		}
+		if hot.DataType != cold.DataType {
+			problems = append(problems, fmt.Sprintf("%s: data_type hot=%s archive=%s", name, hot.DataType, cold.DataType))
+		}
+		if hot.Nullable != cold.Nullable {
+			problems = append(problems, fmt.Sprintf("%s: nullable hot=%t archive=%t", name, hot.Nullable, cold.Nullable))
+		}
+		if hot.HasDefault != cold.HasDefault {
+			// logs.id 在生产冷表按迁移脚本显式 DROP DEFAULT（避免两表共用热表序列），
+			// 这是预期差异，不能作为结构不一致处理。
+			if !(name == "id" && hot.DataType == cold.DataType && hot.Nullable == cold.Nullable) {
+				problems = append(problems, fmt.Sprintf("%s: default_exists hot=%t archive=%t", name, hot.HasDefault, cold.HasDefault))
+			}
+		} else if hot.HasDefault && hot.DefaultValue != cold.DefaultValue {
+			if !(name == "id" && hot.DataType == cold.DataType && hot.Nullable == cold.Nullable) {
+				problems = append(problems, fmt.Sprintf("%s: default_value hot=%s archive=%s", name, hot.DefaultValue, cold.DefaultValue))
+			}
+		}
+	}
+	if len(problems) > 0 {
+		return fmt.Errorf("logs/%s column metadata mismatch: %v", model.LogArchiveTableName, problems)
+	}
+	return nil
 }
 
 // logHotCleanupColumnList 把列清单按当前方言引用，并可给每个列加表别名前缀（如 "l."）。
@@ -252,6 +375,23 @@ func logHotCleanupCastBigInt(expr string) string {
 	}
 }
 
+// queryLogDayIDRange 返回热表某自然日的 id 下界/上界；当天无数据时返回 0,0。
+// 拷贝和删除批次都先限定在 [minID,maxID] 内，避免按 id 排序时分页扫描热表
+// 整个主键/索引范围再过滤 created_at。
+func queryLogDayIDRange(ctx context.Context, dayStart, dayEnd int64) (minID int64, maxID int64, err error) {
+	var row struct {
+		MinID int64 `gorm:"column:min_id"`
+		MaxID int64 `gorm:"column:max_id"`
+	}
+	if err := model.LOG_DB.WithContext(ctx).Table("logs").
+		Select("COALESCE(MIN(id), 0) AS min_id, COALESCE(MAX(id), 0) AS max_id").
+		Where("created_at >= ? AND created_at < ?", dayStart, dayEnd).
+		Scan(&row).Error; err != nil {
+		return 0, 0, fmt.Errorf("query log id range for day [%d,%d): %w", dayStart, dayEnd, err)
+	}
+	return row.MinID, row.MaxID, nil
+}
+
 // copyLogDayToArchive 把热表某个自然日的行幂等写入冷表（按 id 不重复）。
 // 业务方迁移任务已写入的行不会重复，也不会被覆盖（NOT EXISTS + ON CONFLICT DO NOTHING）。
 //
@@ -272,6 +412,14 @@ func copyLogDayToArchive(ctx context.Context, dayStart, dayEnd int64, batchSize 
 		suffix = ""
 	}
 
+	minID, maxID, err := queryLogDayIDRange(ctx, dayStart, dayEnd)
+	if err != nil {
+		return err
+	}
+	if minID == 0 || maxID == 0 {
+		return nil
+	}
+
 	var lastID int64
 	for {
 		if err := ctx.Err(); err != nil {
@@ -282,7 +430,7 @@ func copyLogDayToArchive(ctx context.Context, dayStart, dayEnd int64, batchSize 
 		}
 		var ids []int
 		if err := model.LOG_DB.WithContext(ctx).Table("logs").
-			Where("created_at >= ? AND created_at < ? AND id > ?", dayStart, dayEnd, lastID).
+			Where("created_at >= ? AND created_at < ? AND id >= ? AND id <= ? AND id > ?", dayStart, dayEnd, minID, maxID, lastID).
 			Order("id ASC").
 			Limit(batchSize).
 			Pluck("id", &ids).Error; err != nil {
@@ -424,16 +572,19 @@ func logDayTypeCountsEqual(hot, cold map[int]int64) bool {
 	return true
 }
 
-// selectLogDayBatchIDs 取该自然日 id > afterID 的下一批热表 id（按 id 升序）。
-func selectLogDayBatchIDs(ctx context.Context, dayStart, dayEnd, afterID int64, limit int) ([]int, error) {
+// selectLogDayBatchIDs 取该自然日 id 在 [minID,maxID] 内、id > afterID 的下一批热表 id（按 id 升序）。
+func selectLogDayBatchIDs(ctx context.Context, dayStart, dayEnd, minID, maxID, afterID int64, limit int) ([]int, error) {
+	if minID <= 0 || maxID <= 0 || maxID < minID || afterID >= maxID {
+		return nil, nil
+	}
 	var ids []int
 	err := model.LOG_DB.WithContext(ctx).Table("logs").
-		Where("created_at >= ? AND created_at < ? AND id > ?", dayStart, dayEnd, afterID).
+		Where("created_at >= ? AND created_at < ? AND id >= ? AND id <= ? AND id > ?", dayStart, dayEnd, minID, maxID, afterID).
 		Order("id ASC").
 		Limit(limit).
 		Pluck("id", &ids).Error
 	if err != nil {
-		return nil, fmt.Errorf("select logs batch for delete [%d,%d) after=%d: %w", dayStart, dayEnd, afterID, err)
+		return nil, fmt.Errorf("select logs batch for delete [%d,%d) id=[%d,%d] after=%d: %w", dayStart, dayEnd, minID, maxID, afterID, err)
 	}
 	return ids, nil
 }
@@ -653,8 +804,31 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 		failSystemTask(task, runnerID, err)
 		return
 	}
+	if err := model.EnsureLogArchiveStateTables(model.LOG_DB); err != nil {
+		failSystemTask(task, runnerID, fmt.Errorf("ensure log archive state tables: %w", err))
+		return
+	}
 	if logHotCleanupStateError(ctx, task, runnerID, state) {
 		return
+	}
+	// 上线前已手工迁移到冷表的历史日期先标记 ready，避免状态表首次有记录后被路由回空热表。
+	if state.DayStart == 0 && state.Phase == logHotCleanupPhaseVerify {
+		if err := model.SeedLogArchiveDaysReadyForExistingArchive(ctx); err != nil {
+			failSystemTask(task, runnerID, fmt.Errorf("seed log_archive_days from existing archive: %w", err))
+			return
+		}
+	}
+	// 归档前一次性校验：VIP 日/小时统计表必须已覆盖到最早待归档自然日，
+	// 否则删完热表后历史 VIP 统计无法补齐。校验不通过时本次跳过归档清理。
+	if state.DayStart == 0 && state.Phase == logHotCleanupPhaseVerify {
+		coverage := model.CheckLogArchiveVipCoverage()
+		if !coverage.OK {
+			reason := fmt.Sprintf("vip stats coverage does not reach earliest archive day %s (daily start=%s, hourly start=%s); backfill vip stats before archiving",
+				coverage.EarliestArchiveDay, coverage.DailyStatsStart, coverage.HourlyStatsStart)
+			logger.LogWarn(ctx, "system task log_hot_cleanup blocked: "+reason)
+			finishLogHotCleanupSkipped(task, runnerID, reason)
+			return
+		}
 	}
 
 	var deletedThisRun int64
@@ -692,8 +866,24 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				return
 			}
 			if earliest == 0 || earliest >= hotStart {
+				// 热表已没有早于热窗的数据：把已连续 ready 边界到 hotStart 之间的空白日期补齐为
+				// ready，覆盖仅存在冷表的历史日期与无数据空白日，随后才路由到冷表。
+				if boundary, ok := model.LogArchiveReadyBefore(); ok && boundary < hotStart {
+					if err := model.MarkLogArchiveDaysReadyBetween(ctx, boundary, hotStart); err != nil {
+						failSystemTask(task, runnerID, fmt.Errorf("mark archive days ready before hotStart: %w", err))
+						return
+					}
+				}
 				state.Phase = logHotCleanupPhaseDone
 				break
+			}
+			// 选中的最早有待清理数据日之前可能隔着无数据的空白日期：把 ready 边界到该日之间的
+			// 空白日补齐为 ready，保持连续边界不被空白日阻断。
+			if boundary, ok := model.LogArchiveReadyBefore(); ok && boundary < model.LogDayStartUnix(earliest) {
+				if err := model.MarkLogArchiveDaysReadyBetween(ctx, boundary, model.LogDayStartUnix(earliest)); err != nil {
+					failSystemTask(task, runnerID, fmt.Errorf("mark archive gap days ready: %w", err))
+					return
+				}
 			}
 			state.DayStart = model.LogDayStartUnix(earliest)
 			state.DayEnd = state.DayStart + model.LogSecondsPerDay
@@ -733,6 +923,12 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 			return
 		}
 		if hotCount == 0 {
+			// 热表已空：无论冷表是否有数据（业务迁移任务可能已复制，或无数据空白日），
+			// 该日都不再有热表数据，标记 ready 让查询路由转向冷表并保持连续边界。
+			if err := model.MarkLogArchiveDayReady(ctx, state.DayStart); err != nil {
+				failSystemTask(task, runnerID, fmt.Errorf("mark archive day ready [%d,%d): %w", state.DayStart, state.DayEnd, err))
+				return
+			}
 			// 该日已空（历史空档 / 收尾）：清掉已选日期，回到循环顶部重新取最早早于热窗的自然日。
 			state.DayStart = 0
 			state.DayEnd = 0
@@ -766,14 +962,31 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				failSystemTask(task, runnerID, err)
 				return
 			}
+			// 整日校验通过：该日冷表副本完整，先标记 ready 再删除热表。
+			// 查询路由只信任 ready 的日期，未 ready 前继续读热表，消除归档空档。
+			if err := model.MarkLogArchiveDayReady(ctx, state.DayStart); err != nil {
+				failSystemTask(task, runnerID, fmt.Errorf("mark archive day ready [%d,%d): %w", state.DayStart, state.DayEnd, err))
+				return
+			}
 			state.VerifyPassed = true
 			state.Phase = logHotCleanupPhaseDelete
 			if logHotCleanupStateError(ctx, task, runnerID, state) {
 				return
 			}
+		} else {
+			// 断点恢复时为已验证通过的日期补上 ready 标记（幂等），兼容升级前的旧断点。
+			if err := model.MarkLogArchiveDayReady(ctx, state.DayStart); err != nil {
+				failSystemTask(task, runnerID, fmt.Errorf("mark archive day ready [%d,%d): %w", state.DayStart, state.DayEnd, err))
+				return
+			}
 		}
 
 		// 5. 按 id 分批删除该自然日热表数据，批间检查 06:00 与冷表开关。
+		minID, maxID, err := queryLogDayIDRange(ctx, state.DayStart, state.DayEnd)
+		if err != nil {
+			failSystemTask(task, runnerID, err)
+			return
+		}
 		for {
 			if err := ctx.Err(); err != nil {
 				logSystemTaskLockError(ctx, task, err)
@@ -783,7 +996,7 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				finishLogHotCleanupUnfinished(ctx, task, runnerID, state, deletedThisRun, false, "", vacuumFn)
 				return
 			}
-			ids, err := selectLogDayBatchIDs(ctx, state.DayStart, state.DayEnd, state.DeleteCursorID, batchSize)
+			ids, err := selectLogDayBatchIDs(ctx, state.DayStart, state.DayEnd, minID, maxID, state.DeleteCursorID, batchSize)
 			if err != nil {
 				failSystemTask(task, runnerID, err)
 				return

@@ -73,7 +73,7 @@ func runVipStatIfDue() {
 	}
 	defer vipStatRunning.Store(false)
 
-	now := time.Now()
+	now := time.Now().In(model.LogShanghaiLocation())
 	today := now.Format("2006-01-02")
 
 	if model.GetOptionString(OptionKeyVipStatLastDate) == today {
@@ -107,8 +107,10 @@ func BackfillVipDailyStats(days int) (map[string]int, error) {
 	if days <= 0 || days > 90 {
 		return nil, fmt.Errorf("days 必须在 1..90 之间，传入：%d", days)
 	}
-	now := time.Now()
-	if err := validateVipBackfillArchiveWindow(now.AddDate(0, 0, -days).Format("2006-01-02")); err != nil {
+	now := time.Now().In(model.LogShanghaiLocation())
+	startDate := now.AddDate(0, 0, -days).Format("2006-01-02")
+	endDate := now.AddDate(0, 0, -1).Format("2006-01-02")
+	if err := validateVipBackfillArchiveWindow(startDate, endDate); err != nil {
 		return nil, err
 	}
 	result := make(map[string]int)
@@ -124,21 +126,23 @@ func BackfillVipDailyStats(days int) (map[string]int, error) {
 	return result, nil
 }
 
-// validateVipBackfillArchiveWindow 是冷热分层的止血校验：VIP 回填底层仍只读热表，
-// 启用冷表路由或冷表已有历史数据时，早于热窗起点的日期可能已被清出热表，
-// 继续回填会用空数据覆盖历史日表，因此拒绝该日期。非 PG / 尚未产生冷表数据时保持原能力。
-func validateVipBackfillArchiveWindow(date string) error {
-	if !model.LogArchiveRoutingAvailable() && !model.LogArchiveHasData() {
-		return nil
-	}
+// validateVipBackfillArchiveWindow 逐个自然日校验能否安全重算 VIP 日/小时统计：
+// 已归档 ready 的日期重算时会读冷表，仍在热表的日期读热表；只有既未 ready、
+// 热表又无数据（且冷表也读不到）的日期才拒绝，避免用空结果覆盖历史日表。
+func validateVipBackfillArchiveWindow(startDate, endDate string) error {
 	loc := model.LogShanghaiLocation()
-	dayStart, err := time.ParseInLocation("2006-01-02", date, loc)
+	start, err := time.ParseInLocation("2006-01-02", startDate, loc)
 	if err != nil {
 		return err
 	}
-	hotStart := time.Unix(model.LogHotStartUnix(time.Now().Unix()), 0).In(loc)
-	if dayStart.Before(hotStart) {
-		return fmt.Errorf("backfill date %s is earlier than the hot window start %s", date, hotStart.Format("2006-01-02"))
+	end, err := time.ParseInLocation("2006-01-02", endDate, loc)
+	if err != nil {
+		return err
+	}
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		if err := model.ValidateVipStatRecomputeDay(d.Unix()); err != nil {
+			return err
+		}
 	}
 	return nil
 }

@@ -67,6 +67,35 @@ func TestBuildLogAlertBaseQueryOnArchiveTable(t *testing.T) {
 	assert.Equal(t, int64(1), count)
 }
 
+func TestScanLogAlertPartUsesCreatedAtIDKeyset(t *testing.T) {
+	truncate(t)
+	now := common.GetTimestamp()
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{Id: 5, UserId: 1, Type: model.LogTypeError, Content: "newest", CreatedAt: now - 10, Other: `{}`},
+		{Id: 10, UserId: 1, Type: model.LogTypeError, Content: "old-a", CreatedAt: now - 30, Other: `{}`},
+		{Id: 20, UserId: 1, Type: model.LogTypeError, Content: "old-b", CreatedAt: now - 30, Other: `{}`},
+		{Id: 30, UserId: 1, Type: model.LogTypeError, Content: "middle", CreatedAt: now - 20, Other: `{}`},
+		{Id: 40, UserId: 1, Type: model.LogTypeConsume, Content: "non-error", CreatedAt: now - 15, Other: `{}`},
+	}).Error)
+
+	rule := &model.LogAlertRule{Id: 1, ScopeType: "all"}
+	part := logAlertScanPart{table: "logs", rng: model.LogTimeRange{Start: now - 60, End: now}}
+	ids := make([]int, 0, 4)
+	batches := make([][]int, 0, 2)
+	err := scanLogAlertPart(context.Background(), rule, part, 2, func(batch []model.Log) error {
+		batchIDs := make([]int, 0, len(batch))
+		for i := range batch {
+			batchIDs = append(batchIDs, batch[i].Id)
+			ids = append(ids, batch[i].Id)
+		}
+		batches = append(batches, batchIDs)
+		return nil
+	})
+	require.NoError(t, err)
+	assert.Equal(t, []int{10, 20, 30, 5}, ids)
+	assert.Equal(t, [][]int{{10, 20}, {30, 5}}, batches)
+}
+
 func TestAddRequestIDDeduplicatesAndCapsAtTen(t *testing.T) {
 	ids := make([]string, 0, 12)
 	for i := 0; i < 12; i++ {

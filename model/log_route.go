@@ -23,6 +23,8 @@ import (
 const (
 	// OptionKeyLogArchiveReadEnabled 冷表路由开关在 options 表里的 key，默认关闭。
 	OptionKeyLogArchiveReadEnabled = "log_archive_read_enabled"
+	// OptionKeyLogStatsDailyEnabled 日汇总读取开关，默认关闭，首次完整回填成功后开启。
+	OptionKeyLogStatsDailyEnabled = "log_stats_daily_enabled"
 
 	LogArchiveTableName    = "logs_archive"
 	LogStatsDailyTableName = "log_stats_daily"
@@ -103,10 +105,29 @@ func LogArchiveRoutingAvailable() bool {
 	return common.UsingLogDatabase(common.DatabaseTypePostgreSQL) && LogArchiveReadEnabled()
 }
 
-// LogStatsRoutingAvailable 汇总表 log_stats_daily 是否可用：仅 PostgreSQL 日志库。
-// 汇总表的使用不依赖冷表路由开关（方案 §6）。
+// LogStatsDailyEnabled 读取日汇总开关（options：log_stats_daily_enabled），默认关闭。
+func LogStatsDailyEnabled() bool {
+	common.OptionMapRWMutex.RLock()
+	value := common.OptionMap[OptionKeyLogStatsDailyEnabled]
+	common.OptionMapRWMutex.RUnlock()
+	value = strings.ToLower(strings.TrimSpace(value))
+	return value == "true" || value == "1"
+}
+
+// LogStatsRoutingAvailable 汇总表 log_stats_daily 是否可用于读取：
+// PostgreSQL 日志库 + 独立开关 log_stats_daily_enabled 开启（默认关闭，首次完整回填成功后开启）。
+// 表是否存在的预检在启动阶段和回填任务中执行，避免热路径每次查元数据。
 func LogStatsRoutingAvailable() bool {
-	return common.UsingLogDatabase(common.DatabaseTypePostgreSQL)
+	return common.UsingLogDatabase(common.DatabaseTypePostgreSQL) && LogStatsDailyEnabled()
+}
+
+// LogStatsBackfillAvailable 日汇总任务可执行条件：只需 PG 且表存在；
+// 即使读取开关尚未打开，也允许首次回填成功后再开启独立开关。
+func LogStatsBackfillAvailable() bool {
+	if !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		return false
+	}
+	return LOG_DB != nil && LOG_DB.Migrator().HasTable(LogStatsDailyTableName)
 }
 
 // LogCursorPagingSupported 当前日志库是否支持新的 (created_at,id) 游标分页。
@@ -138,6 +159,31 @@ func LogArchiveHasData() bool {
 // 冷热路由可用时是 logs_archive，否则回退 logs。
 func LogHistoryReadTable() string {
 	if LogArchiveRoutingAvailable() {
+		return LogArchiveTableName
+	}
+	return "logs"
+}
+
+// LogHistoryReadTableForDay 返回某个自然日应读取的表名：
+// 归档状态表存在时严格按该日是否 ready 选择；未 ready 前继续读热表。
+// 状态表尚无记录（兼容旧数据）时才回退到 hotStart 时间边界判断。
+func LogHistoryReadTableForDay(dayStart, now int64) string {
+	if !LogArchiveRoutingAvailable() {
+		return "logs"
+	}
+	if LOG_DB == nil || !LOG_DB.Migrator().HasTable(LogArchiveTableName) {
+		return "logs"
+	}
+	if now <= 0 {
+		now = common.GetTimestamp()
+	}
+	if ready, hasState := LogArchiveDayReadyStatus(dayStart); hasState {
+		if ready {
+			return LogArchiveTableName
+		}
+		return "logs"
+	}
+	if dayStart < LogHotStartUnix(now) {
 		return LogArchiveTableName
 	}
 	return "logs"
@@ -224,7 +270,12 @@ func RouteLogTimeWindow(now, startTimestamp, endTimestamp int64) LogTimeRoute {
 	if endTimestamp < 0 {
 		endTimestamp = 0
 	}
+	// 冷表读取边界：优先按已通过整日校验的归档状态；状态表尚无记录时兼容旧的 hotStart 边界。
 	hotStart := LogHotStartUnix(now)
+	archiveReadBefore := hotStart
+	if readyBefore, ok := LogArchiveReadyBefore(); ok && readyBefore < archiveReadBefore {
+		archiveReadBefore = readyBefore
+	}
 	queryEnd := endTimestamp + 1
 	if endTimestamp == 0 {
 		queryEnd = now + 1
@@ -251,15 +302,15 @@ func RouteLogTimeWindow(now, startTimestamp, endTimestamp int64) LogTimeRoute {
 	}
 
 	coldEnd := queryEnd
-	if coldEnd > hotStart {
-		coldEnd = hotStart
+	if coldEnd > archiveReadBefore {
+		coldEnd = archiveReadBefore
 	}
 	if coldEnd > startTimestamp {
 		route.Cold = &LogTimeRange{Start: startTimestamp, End: coldEnd}
 	}
 	hotBegin := startTimestamp
-	if hotBegin < hotStart {
-		hotBegin = hotStart
+	if hotBegin < archiveReadBefore {
+		hotBegin = archiveReadBefore
 	}
 	if queryEnd > hotBegin {
 		route.Hot = &LogTimeRange{Start: hotBegin, End: queryEnd}
@@ -283,14 +334,15 @@ func RouteLogTimeWindow(now, startTimestamp, endTimestamp int64) LogTimeRoute {
 //	Hot  ：logs 实时段（今天，以及未启用冷表开关时回退到 logs 的历史段）
 //	Cold ：logs_archive 历史段（仅冷表路由可用时出现）
 type LogAggregateRoute struct {
-	Stats           []LogTimeRange `json:"stats,omitempty"`
-	Hot             []LogTimeRange `json:"hot,omitempty"`
-	Cold            []LogTimeRange `json:"cold,omitempty"`
-	ArchiveEnabled  bool           `json:"archive_enabled"`
-	StatsAvailable  bool           `json:"stats_available"`
-	HotStart        int64          `json:"hot_start"`
-	StatsCoverStart int64          `json:"stats_cover_start"`
-	TodayStart      int64          `json:"today_start"`
+	Stats             []LogTimeRange `json:"stats,omitempty"`
+	Hot               []LogTimeRange `json:"hot,omitempty"`
+	Cold              []LogTimeRange `json:"cold,omitempty"`
+	ArchiveEnabled    bool           `json:"archive_enabled"`
+	StatsAvailable    bool           `json:"stats_available"`
+	HotStart          int64          `json:"hot_start"`
+	ArchiveReadBefore int64          `json:"archive_read_before,omitempty"`
+	StatsCoverStart   int64          `json:"stats_cover_start"`
+	TodayStart        int64          `json:"today_start"`
 }
 
 // RouteLogAggregateWindow 判定聚合窗口 [startTimestamp, endTimestamp]（Unix 秒，0 表示不限）的拆分。
@@ -318,11 +370,18 @@ func RouteLogAggregateWindow(now, startTimestamp, endTimestamp int64) LogAggrega
 		queryEnd = now + 1
 	}
 	route := LogAggregateRoute{
-		ArchiveEnabled:  LogArchiveRoutingAvailable(),
-		StatsAvailable:  LogStatsRoutingAvailable(),
-		HotStart:        hotStart,
-		StatsCoverStart: statsStart,
-		TodayStart:      todayStart,
+		ArchiveEnabled:    LogArchiveRoutingAvailable(),
+		StatsAvailable:    LogStatsRoutingAvailable(),
+		HotStart:          hotStart,
+		ArchiveReadBefore: hotStart,
+		StatsCoverStart:   statsStart,
+		TodayStart:        todayStart,
+	}
+	if !route.ArchiveEnabled {
+		route.ArchiveReadBefore = 0
+	}
+	if readyBefore, ok := LogArchiveReadyBefore(); ok && route.ArchiveEnabled {
+		route.ArchiveReadBefore = readyBefore
 	}
 	if !route.StatsAvailable {
 		fallbackEnd := int64(0)
@@ -393,7 +452,10 @@ func appendAggregateLiveSegment(route *LogAggregateRoute, r LogTimeRange) {
 		route.Hot = append(route.Hot, r)
 		return
 	}
-	hotStart := route.HotStart
+	hotStart := route.ArchiveReadBefore
+	if hotStart <= 0 || hotStart > route.HotStart {
+		hotStart = route.HotStart
+	}
 	if r.Start < hotStart {
 		coldEnd := r.End
 		if coldEnd == 0 || coldEnd > hotStart {

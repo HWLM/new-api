@@ -75,6 +75,10 @@ func truncate(t *testing.T) {
 		model.DB.Exec("DELETE FROM user_subscriptions")
 		model.DB.Exec("DELETE FROM system_task_locks")
 		model.DB.Exec("DELETE FROM system_tasks")
+		model.DB.Exec("DELETE FROM log_archive_days")
+		model.DB.Exec("DELETE FROM log_stats_daily_days")
+		model.DB.Exec("DELETE FROM logs_archive")
+		model.DB.Exec("DELETE FROM log_stats_daily")
 		resetLogStatsDailyWatermarkForTest()
 	})
 }

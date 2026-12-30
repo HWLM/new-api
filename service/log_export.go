@@ -331,10 +331,7 @@ func splitUsageLogExportDayRanges(startTimestamp, endTimestamp int64, loc *time.
 // 返回 logs_archive，否则回退 logs。now 显式传入，便于测试注入固定时钟；
 // 生产调用方传 time.Now()。
 func usageLogExportTableForDay(dayStart time.Time, now time.Time) string {
-	if dayStart.Unix() < model.LogHotStartUnix(now.Unix()) {
-		return model.LogHistoryReadTable()
-	}
-	return "logs"
+	return model.LogHistoryReadTableForDay(dayStart.Unix(), now.Unix())
 }
 
 func buildUsageLogExportFilesForDay(

@@ -106,7 +106,7 @@ function UserQuotaHistoryContent(props: UserQuotaHistoryListProps) {
   const { t } = useTranslation();
   const showDetails = props.showDetails ?? true;
 
-  if (props.isLoading) {
+  if (props.isLoading || (props.isFetching && props.items.length === 0)) {
     return (
       <div className="flex flex-col gap-2 py-2" aria-label={t("Loading...")}>
         {Array.from({ length: 6 }, (_, index) => (

@@ -200,14 +200,16 @@ func startSystemTaskDailyTrigger() {
 func runSystemTaskDailyTriggerPass(now time.Time) {
 	shanghaiNow := now.In(model.LogShanghaiLocation())
 	todayStart := model.LogDayStartUnix(shanghaiNow.Unix())
-	if model.LogStatsRoutingAvailable() {
-		// 汇总表 log_stats_daily 仅 PG 日志库使用：非 PG 不创建刷新任务（保持原单表逻辑）。
+	if model.LogStatsBackfillAvailable() {
+		// 汇总表 log_stats_daily 仅 PG 日志库使用：非 PG 或表不存在时不创建刷新任务。
 		payload := LogStatsDailyRefreshPayload{}
 		if logStatsDailyFirstRunBackfillNeeded() {
 			// 首次运行同时回填最近 30 个完整自然日（方案 §16 步骤 1 初始回填）。
 			payload.BackfillDays = logStatsDailyBackfillDays
 		}
 		ensureLogStatsDailyRefreshTask(todayStart, payload, now.Unix())
+	} else if model.LogStatsDailyEnabled() {
+		logger.LogWarn(context.Background(), "system task daily trigger skipped: log_stats_daily_enabled is on but log_stats_daily table is missing")
 	}
 	if inLogHotCleanupTriggerWindow(shanghaiNow) && model.LogArchiveRoutingAvailable() {
 		ensureDailySystemTask(model.SystemTaskTypeLogHotCleanup, todayStart, LogHotCleanupPayload{})

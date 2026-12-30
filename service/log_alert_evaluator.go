@@ -169,34 +169,28 @@ func evalLogAlertRule(ctx context.Context, rule *model.LogAlertRule, now time.Ti
 	order := make([]string, 0, 16)
 
 	for _, part := range parts {
-		qPart, _ := buildLogAlertBaseQueryOnTable(ctx, rule, part.table, part.rng.Start, part.rng.End)
-		var batch []model.Log
-		err := qPart.
-			Select("id, user_id, username, token_id, token_name, channel_id, request_id, content").
-			Order("id ASC"). // 升序：批内游标天然递增，SampleId 覆写等于保留最新
-			FindInBatches(&batch, logAlertBatchSize, func(_ *gorm.DB, _ int) error {
-				for i := range batch {
-					lg := &batch[i]
-					// 排除语义：命中任一 filter 行 = 用户想屏蔽的噪音，跳过不告警；
-					// 只有"没命中任何 filter"的日志才计入告警桶。
-					if matchLogAlertFilters(lg.Content, filters) {
-						continue
-					}
-					sv, sl := scopeKeyFor(rule, lg)
-					a, ok := aggs[sv]
-					if !ok {
-						a = &logAlertAgg{ScopeValue: sv, ScopeLabel: sl}
-						aggs[sv] = a
-						order = append(order, sv)
-					}
-					a.HitCount++
-					a.SampleId = lg.Id // 升序扫描：最后写入的即窗口内最新一条
-					a.SampleReq = lg.RequestId
-					addRequestID(&a.RequestIDs, lg.RequestId)
+		err := scanLogAlertPart(ctx, rule, part, logAlertBatchSize, func(batch []model.Log) error {
+			for i := range batch {
+				lg := &batch[i]
+				// 排除语义：命中任一 filter 行 = 用户想屏蔽的噪音，跳过不告警；
+				// 只有"没命中任何 filter"的日志才计入告警桶。
+				if matchLogAlertFilters(lg.Content, filters) {
+					continue
 				}
-				return ctx.Err() // 超时/取消 → 中止本批循环
-			}).Error
-
+				sv, sl := scopeKeyFor(rule, lg)
+				a, ok := aggs[sv]
+				if !ok {
+					a = &logAlertAgg{ScopeValue: sv, ScopeLabel: sl}
+					aggs[sv] = a
+					order = append(order, sv)
+				}
+				a.HitCount++
+				a.SampleId = lg.Id // 按时间升序扫描：最后写入的即窗口内最新一条
+				a.SampleReq = lg.RequestId
+				addRequestID(&a.RequestIDs, lg.RequestId)
+			}
+			return ctx.Err() // 超时/取消 → 中止本批循环
+		})
 		if err != nil {
 			common.SysError(fmt.Sprintf("log alert rule=%d scan failed: %s", rule.Id, err.Error()))
 			// 不推水位：下 tick 从同一 windowFrom 重扫；重复告警由冷却机制拦住
@@ -269,6 +263,54 @@ func addRequestID(ids *[]string, requestID string) {
 		return
 	}
 	*ids = append(*ids, requestID)
+}
+
+// scanLogAlertPart 按 (created_at, id) keyset 分页扫描指定的日志表时间段。
+// 冷表使用 (created_at, id) 复合索引定位范围，避免 ORDER BY id 触发表主键全表
+// 反向/正向扫描后再过滤 created_at。回调按时间从旧到新收到批次。
+func scanLogAlertPart(ctx context.Context, rule *model.LogAlertRule, part logAlertScanPart, batchSize int, visit func([]model.Log) error) error {
+	if batchSize <= 0 {
+		batchSize = logAlertBatchSize
+	}
+	var lastCreatedAt int64
+	var lastID int
+	hasCursor := false
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		qPart, ok := buildLogAlertBaseQueryOnTable(ctx, rule, part.table, part.rng.Start, part.rng.End)
+		if !ok {
+			return nil
+		}
+		qPart = qPart.
+			Select("id, created_at, user_id, username, token_id, token_name, channel_id, request_id, content").
+			Order(part.table + ".created_at ASC, " + part.table + ".id ASC").
+			Limit(batchSize)
+		if hasCursor {
+			// 不使用 (created_at, id) 行值比较语法，保证 SQLite/MySQL/PostgreSQL 一致。
+			qPart = qPart.Where(
+				"("+part.table+".created_at > ? OR ("+part.table+".created_at = ? AND "+part.table+".id > ?))",
+				lastCreatedAt, lastCreatedAt, lastID,
+			)
+		}
+		var batch []model.Log
+		if err := qPart.Find(&batch).Error; err != nil {
+			return err
+		}
+		if len(batch) == 0 {
+			return nil
+		}
+		if err := visit(batch); err != nil {
+			return err
+		}
+		last := batch[len(batch)-1]
+		lastCreatedAt, lastID = last.CreatedAt, last.Id
+		hasCursor = true
+		if len(batch) < batchSize {
+			return nil
+		}
+	}
 }
 
 type logAlertScanPart struct {

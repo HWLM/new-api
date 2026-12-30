@@ -491,6 +491,10 @@ func sumClaudeCacheTokensInTable(table string, rng LogTimeRange, userIDs []int) 
 	}
 	limit := strconv.FormatInt(claudeCacheTokenMax, 10)
 	totalExpr := claudeCacheTokensSumExpr(limit)
+	// 实际连接为 SQLite 时（例如测试里模拟 PG 路由），改用 SQLite 可执行的钳制表达式。
+	if LOG_DB != nil && LOG_DB.Dialector != nil && LOG_DB.Dialector.Name() == "sqlite" {
+		totalExpr = "CAST(MIN(TOTAL(claude_cache_tokens), " + limit + ") AS INTEGER)"
+	}
 	var rows []struct {
 		UserId int
 		Total  int64
@@ -533,7 +537,30 @@ func claudeCacheTokensSumExpr(limit string) string {
 // ⚠️ 这只是进程内的防重入；多实例部署时并不构成全局互斥，需要外部协调。
 var claudeCacheBackfillRunning int32
 
-// BackfillClaudeCacheTokens 分批把历史日志的 claude_cache_tokens 补上。
+// ClaudeCacheTokenBackfillState 是可持久化的回填断点：记录当前处理到哪张表、哪个 id。
+// 冷表 6400 万行量级时一次跑完不现实，运维可以分日/分表多次执行。
+type ClaudeCacheTokenBackfillState struct {
+	Table   string `json:"table"`
+	Cursor  int64  `json:"cursor"`
+	Scanned int64  `json:"scanned"`
+	Written int64  `json:"written"`
+}
+
+// ClaudeCacheTokenBackfillOptions 控制一次回填的范围：
+//   - BatchSize：每批 id 数，<=0 时取 1000；
+//   - StartTime / EndTime：按 created_at 限定的时间窗（0 表示不限），
+//     避免默认扫全表；建议先回填最近 N 天，再按需扩大；
+//   - State：传入则从断点续跑，函数返回时会原地更新（便于任务分层执行）。
+type ClaudeCacheTokenBackfillOptions struct {
+	BatchSize int
+	StartTime int64
+	EndTime   int64
+	State     *ClaudeCacheTokenBackfillState
+}
+
+// BackfillClaudeCacheTokens 分批把历史日志的 claude_cache_tokens 补上（全历史、无断点）。
+// 保留该入口只为兼容既有调用方；新的运维入口应使用 BackfillClaudeCacheTokensWithOptions
+// 以便限定日期窗口并支持断点续跑。
 //
 // 只扫 claude_cache_tokens = 0 且 other 带 Claude 标记的行，按 id 游标前进，
 // 每批一个事务；UPDATE 自带 claude_cache_tokens = 0 条件，已有非零值的行不会被
@@ -542,15 +569,25 @@ var claudeCacheBackfillRunning int32
 //
 // ⚠️ 单进程防重入，不是跨实例互斥。
 func BackfillClaudeCacheTokens(batchSize int, progress func(scanned, written int64)) (int64, error) {
+	return BackfillClaudeCacheTokensWithOptions(ClaudeCacheTokenBackfillOptions{BatchSize: batchSize}, progress)
+}
+
+// BackfillClaudeCacheTokensWithOptions 按可选时间窗 / 断点分批回填 claude_cache_tokens。
+// 返回本次实际写入行数；状态对象（若传入）会被更新为本次结束位置，便于下次续跑。
+func BackfillClaudeCacheTokensWithOptions(opts ClaudeCacheTokenBackfillOptions, progress func(scanned, written int64)) (int64, error) {
 	if !atomic.CompareAndSwapInt32(&claudeCacheBackfillRunning, 0, 1) {
 		return 0, errors.New("claude cache token backfill is already running")
 	}
 	defer atomic.StoreInt32(&claudeCacheBackfillRunning, 0)
+	batchSize := opts.BatchSize
 	if batchSize <= 0 {
 		batchSize = 1000
 	}
+	state := opts.State
+	if state == nil {
+		state = &ClaudeCacheTokenBackfillState{}
+	}
 	var (
-		cursor  int64
 		scanned int64
 		written int64
 	)
@@ -569,25 +606,49 @@ func BackfillClaudeCacheTokens(batchSize int, progress func(scanned, written int
 		triggerLogStatsDailyRecomputeDays(days)
 	}()
 	tables := []string{"logs"}
-	if LogArchiveRoutingAvailable() && LOG_DB.Migrator().HasTable(LogArchiveTableName) {
+	if (LogArchiveRoutingAvailable() || LogArchiveHasData()) && LOG_DB.Migrator().HasTable(LogArchiveTableName) {
 		tables = append(tables, LogArchiveTableName)
 	}
-	for _, table := range tables {
-		cursor = 0
+	// 断点：从状态里记录的表继续，之前已完成的表跳过。
+	startIndex := 0
+	if state.Table != "" {
+		for i, table := range tables {
+			if table == state.Table {
+				startIndex = i
+				break
+			}
+		}
+	}
+	for _, table := range tables[startIndex:] {
+		state.Table = table
+		cursor := int64(0)
+		if table == tables[startIndex] {
+			cursor = state.Cursor
+		}
 		for {
 			var rows []struct {
 				Id        int64
 				Other     string
 				CreatedAt int64
 			}
-			if err := LOG_DB.Table(table).
+			q := LOG_DB.Table(table).
 				Where("claude_cache_tokens = 0").
-				Where("id > ?", cursor).
+				Where("id > ?", cursor)
+			if opts.StartTime > 0 {
+				q = q.Where("created_at >= ?", opts.StartTime)
+			}
+			if opts.EndTime > 0 {
+				q = q.Where("created_at < ?", opts.EndTime)
+			}
+			if err := q.
 				Where("other LIKE ? OR other LIKE ?", `%"usage_semantic":"anthropic"%`, `%"claude":true%`).
 				Order("id").
 				Limit(batchSize).
 				Select("id, other, created_at").
 				Scan(&rows).Error; err != nil {
+				state.Cursor = cursor
+				state.Scanned += scanned
+				state.Written += written
 				return written, err
 			}
 			if len(rows) == 0 {
@@ -619,17 +680,25 @@ func BackfillClaudeCacheTokens(batchSize int, progress func(scanned, written int
 				return nil
 			})
 			if err != nil {
-				// 整批回滚，batchWritten 不能计入总数。
+				// 整批回滚，batchWritten 不能计入总数；断点停在上一批末尾。
+				state.Cursor = cursor
+				state.Scanned += scanned
+				state.Written += written
 				return written, err
 			}
 			written += batchWritten
 			cursor = rows[len(rows)-1].Id
 			scanned += int64(len(rows))
+			state.Cursor = cursor
 			if progress != nil {
 				progress(scanned, written)
 			}
 		}
+		state.Table = table
+		state.Cursor = 0
 	}
+	state.Scanned += scanned
+	state.Written += written
 	return written, nil
 }
 
@@ -869,14 +938,18 @@ func LookupRefundStatusByRequestIDs(ctx context.Context, requestIDs []string) ([
 		tables = append(tables, LogArchiveTableName)
 	}
 	rows := make([]refundStatusScanRow, 0, len(requestIDs))
+	readyBefore, hasReadyBoundary := LogArchiveReadyBefore()
 	for _, table := range tables {
 		var part []refundStatusScanRow
-		err := LOG_DB.WithContext(ctx).
+		q := LOG_DB.WithContext(ctx).
 			Table(table).
 			Select("id, request_id, type, quota, other").
 			Where("request_id IN ?", requestIDs).
-			Order("id ASC").
-			Scan(&part).Error
+			Order("id ASC")
+		if table == LogArchiveTableName && hasReadyBoundary {
+			q = q.Where("created_at < ?", readyBefore)
+		}
+		err := q.Scan(&part).Error
 		if err != nil {
 			return nil, fmt.Errorf("lookup refund status by request_ids (n=%d table=%s): %w", len(requestIDs), table, err)
 		}
@@ -1068,13 +1141,17 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	}
 	seen := make(map[int]struct{}, common.MaxRecentItems)
 	merged := make([]*Log, 0, common.MaxRecentItems)
+	readyBefore, hasReadyBoundary := LogArchiveReadyBefore()
 	for _, table := range tables {
 		var part []*Log
-		if err = LOG_DB.Table(table).
+		q := LOG_DB.Table(table).
 			Where("token_id = ?", tokenId).
 			Order(order).
-			Limit(common.MaxRecentItems).
-			Find(&part).Error; err != nil {
+			Limit(common.MaxRecentItems)
+		if table == LogArchiveTableName && hasReadyBoundary {
+			q = q.Where("created_at < ?", readyBefore)
+		}
+		if err = q.Find(&part).Error; err != nil {
 			return nil, err
 		}
 		for _, log := range part {
@@ -1807,6 +1884,12 @@ func resolveLogAggregateRoute(now, startTimestamp, endTimestamp int64) LogAggreg
 		}
 	}
 	covered := logStatsCoveredDates(windowStart, windowEnd)
+	// 状态表存在时，只有完整聚合完成的日期才可读汇总表；旧数据（状态表为空）沿用存在性判断。
+	if completed, hasState, err := LogStatsDailyCompletedDays(windowStart, windowEnd); err != nil {
+		common.SysError("failed to read log_stats_daily_days: " + err.Error())
+	} else if hasState {
+		covered = completed
+	}
 
 	appendRun := func(dst *[]LogTimeRange, start, end int64) {
 		if end <= start {
@@ -1877,7 +1960,7 @@ func logStatsRecomputeDayStarts(now int64, timestamps []int64) []int64 {
 // triggerLogStatsDailyRecompute 明细改动后触发受影响自然日的汇总重算（尽力而为：失败只记日志，
 // 不影响主流程；未注册 hook 或汇总表不可用时跳过）。
 func triggerLogStatsDailyRecompute(timestamps []int64) {
-	if LogStatsDailyRecomputeHook == nil || !LogStatsRoutingAvailable() {
+	if LogStatsDailyRecomputeHook == nil || !LogStatsBackfillAvailable() {
 		return
 	}
 	dayStarts := logStatsRecomputeDayStarts(common.GetTimestamp(), timestamps)
@@ -1891,7 +1974,7 @@ func triggerLogStatsDailyRecompute(timestamps []int64) {
 
 // triggerLogStatsDailyRecomputeDays 与 triggerLogStatsDailyRecompute 相同，入参已是自然日起点集合。
 func triggerLogStatsDailyRecomputeDays(dayStarts []int64) {
-	if len(dayStarts) == 0 || LogStatsDailyRecomputeHook == nil || !LogStatsRoutingAvailable() {
+	if len(dayStarts) == 0 || LogStatsDailyRecomputeHook == nil || !LogStatsBackfillAvailable() {
 		return
 	}
 	sorted := append([]int64(nil), dayStarts...)
@@ -2331,7 +2414,11 @@ func GetUserQuotaHistoryFilteredRange(userId int, filterType int, filterQuotaTyp
 		tx := userQuotaHistoryQueryWithTypeOn(part.table, userId, filterType, filterQuotaType)
 		tx = applyLogTimeRange(tx, part.table+".created_at", part.rng)
 		var rows []*Log
-		err := tx.Select(selectCols).Order(part.table + ".id DESC").Offset(offset).Limit(limit).Find(&rows).Error
+		// 按 created_at,id 排序以命中 (user_id, created_at, id) 索引；
+		// 只按 id DESC 时冷表会反向扫描主键并在大表上逐行过滤用户。
+		err := tx.Select(selectCols).
+			Order(part.table + ".created_at DESC, " + part.table + ".id DESC").
+			Offset(offset).Limit(limit).Find(&rows).Error
 		return rows, err
 	}
 
@@ -2339,7 +2426,7 @@ func GetUserQuotaHistoryFilteredRange(userId int, filterType int, filterQuotaTyp
 		logs, err = fetchPart(parts[0], startIdx, num)
 		return logs, total, err
 	}
-	// 热表行 id 大于冷表行（冷表由热表复制而来），DESC 顺序为热表在前。
+	// 热表数据时间都晚于冷表，按 created_at DESC, id DESC 排序时热表在前。
 	hotCount, countErr := countPart(parts[0])
 	if countErr != nil {
 		return nil, 0, countErr
