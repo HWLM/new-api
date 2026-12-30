@@ -5662,6 +5662,8 @@
     "Test request redirect": "Test request redirect",
     "Fallback to target channel on error": "Fallback to target channel on error",
     "When a normal request on this channel fails with an upstream error (such as 503/5xx/429/401/403), automatically retry once on the target channel above without locking channel affinity": "When a normal request on this channel fails with an upstream error (such as 503/5xx/429/401/403), automatically retry once on the target channel above without locking channel affinity",
+    "Strip thinking signature on test redirect": "Strip thinking signature on test redirect",
+    "When regex recognition or Jev judge redirects a request to the target channel above, remove historical assistant thinking / redacted_thinking blocks to avoid 400 Invalid signature in thinking block across channels (not applied to error fallback)": "When regex recognition or Jev judge redirects a request to the target channel above, remove historical assistant thinking / redacted_thinking blocks to avoid 400 Invalid signature in thinking block across channels (not applied to error fallback)",
     "Test selected models": "Test selected models",
     "Test send failed": "Test send failed",
     "Testing all enabled channels started. Please refresh to see results.": "Testing all enabled channels started. Please refresh to see results.",

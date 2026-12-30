@@ -6,14 +6,11 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
-
-// testRouteFallbackKey holds the pending "target channel failed, go back to the
-// original channel" marker for the current request (set by redirectToTestRouteChannel).
-const testRouteFallbackKey = "pure_claude_test_route_fallback"
 
 // testRouteErrorFallbackKey holds the optional "original channel failed, retry once
 // on test_route_channel_id" marker for normal requests when
@@ -26,13 +23,6 @@ const (
 // testRouteChannelLoader allows unit tests to stub channel cache lookups.
 var testRouteChannelLoader = model.CacheGetChannel
 
-// testRouteFallback remembers which channel a test request was redirected away
-// from, so the relay retry loop can send it back there when the target fails.
-type testRouteFallback struct {
-	originalChannelID int
-	targetChannelID   int
-}
-
 // testRouteErrorFallback remembers the target channel configured for error
 // fallback when a normal request stays on its original channel.
 type testRouteErrorFallback struct {
@@ -41,13 +31,15 @@ type testRouteErrorFallback struct {
 	triggered         bool
 }
 
-// markTestRouteRedirect records the original channel of a redirected test request.
-// It only stores ids; the request body is never modified.
-func markTestRouteRedirect(c *gin.Context, originalChannelID, targetChannelID int) {
-	c.Set(testRouteFallbackKey, testRouteFallback{
-		originalChannelID: originalChannelID,
-		targetChannelID:   targetChannelID,
-	})
+// markTestRouteStripThinking marks the redirected test-route target channel ID
+// when stripThinking is enabled so the relay layer strips historical assistant
+// thinking / redacted_thinking blocks before forwarding to the target channel.
+func markTestRouteStripThinking(c *gin.Context, targetChannelID int, stripThinking bool) {
+	if stripThinking && targetChannelID > 0 {
+		common.SetContextKey(c, constant.ContextKeyTestRouteStripThinkingTargetChannelId, targetChannelID)
+	} else {
+		common.SetContextKey(c, constant.ContextKeyTestRouteStripThinkingTargetChannelId, 0)
+	}
 }
 
 // markTestRouteErrorFallback records that a normal (non-test-redirected) request
@@ -93,24 +85,6 @@ func ShouldFallbackFromTestRouteTarget(err *types.NewAPIError) bool {
 	return false
 }
 
-// ShouldFallbackToTestRouteOriginal reports whether the failed attempt was the
-// redirected one (channelID is the target channel) and its error qualifies for
-// going back to the original channel. It logs the decision; the marker itself is
-// consumed by TakeTestRouteFallbackChannelID, so a request falls back at most once
-// (A -> B -> A, never back to B).
-func ShouldFallbackToTestRouteOriginal(c *gin.Context, channelID int, err *types.NewAPIError) bool {
-	marker, ok := getTestRouteFallback(c)
-	if !ok || channelID != marker.targetChannelID {
-		return false
-	}
-	if !ShouldFallbackFromTestRouteTarget(err) {
-		return false
-	}
-	logger.LogInfo(c, fmt.Sprintf("test route: target channel %d failed (status code: %d, error code: %s), falling back to original channel %d",
-		marker.targetChannelID, err.StatusCode, err.GetErrorCode(), marker.originalChannelID))
-	return true
-}
-
 // ShouldFallbackToTestRouteTarget reports whether a failed normal request on its
 // original channel should fall back once to its configured test_route_channel_id.
 //
@@ -153,18 +127,6 @@ func ShouldFallbackToTestRouteTarget(c *gin.Context, channelID int, modelName st
 	return true
 }
 
-// TakeTestRouteFallbackChannelID returns the original channel id recorded for a
-// redirected test request and clears the marker, so the fallback is used at most
-// once per request. It returns 0 when nothing is pending.
-func TakeTestRouteFallbackChannelID(c *gin.Context) int {
-	marker, ok := getTestRouteFallback(c)
-	if !ok {
-		return 0
-	}
-	c.Set(testRouteFallbackKey, nil)
-	return marker.originalChannelID
-}
-
 // TakeTestRouteErrorFallbackChannelID consumes the triggered error-fallback target
 // channel id at most once and marks the request as having used error fallback
 // (preventing loops and suppressing channel-affinity overwrite on success).
@@ -182,18 +144,6 @@ func TakeTestRouteErrorFallbackChannelID(c *gin.Context) int {
 // from its original channel to its test_route_channel_id on upstream failure.
 func UsedTestRouteErrorFallback(c *gin.Context) bool {
 	return c != nil && c.GetBool(testRouteErrorFallbackUsedKey)
-}
-
-func getTestRouteFallback(c *gin.Context) (testRouteFallback, bool) {
-	value, ok := c.Get(testRouteFallbackKey)
-	if !ok {
-		return testRouteFallback{}, false
-	}
-	marker, ok := value.(testRouteFallback)
-	if !ok {
-		return testRouteFallback{}, false
-	}
-	return marker, marker.targetChannelID > 0 && marker.originalChannelID > 0
 }
 
 func getTestRouteErrorFallback(c *gin.Context) (testRouteErrorFallback, bool) {

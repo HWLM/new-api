@@ -5662,6 +5662,8 @@
     "Test request redirect": "测试类请求改走其它渠道",
     "Fallback to target channel on error": "原渠道失败时兜底到目标渠道",
     "When a normal request on this channel fails with an upstream error (such as 503/5xx/429/401/403), automatically retry once on the target channel above without locking channel affinity": "当正常请求在本渠道遇到上游错误（如 503/5xx/429/401/403）时，自动兜底重试一次到上方目标渠道，且不覆盖渠道亲和性",
+    "Strip thinking signature on test redirect": "测试分流到目标渠道时去掉历史思考签名",
+    "When regex recognition or Jev judge redirects a request to the target channel above, remove historical assistant thinking / redacted_thinking blocks to avoid 400 Invalid signature in thinking block across channels (not applied to error fallback)": "当正则识别或 Jev 判定将请求切到上方目标渠道时，移除历史助手消息中的 thinking / redacted_thinking 块，避免跨渠道报 400 Invalid signature in thinking block（不影响原渠道失败兜底）",
     "Test selected models": "测试所选模型",
     "Test send failed": "测试发送失败",
     "Testing all enabled channels started. Please refresh to see results.": "测试所有启用的渠道已开始。请刷新以查看结果。",

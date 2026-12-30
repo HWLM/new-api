@@ -347,4 +347,21 @@ describe('Test route judge service', () => {
     } as Channel)
     expect(defaults.test_route_fallback_on_error).toBe(true)
   })
+
+  it('stores and restores test_route_strip_thinking_signature', () => {
+    const payload = transformFormDataToCreatePayload({
+      ...CHANNEL_FORM_DEFAULT_VALUES,
+      test_route_enabled: true,
+      test_route_channel_id: 147,
+      test_route_strip_thinking_signature: true,
+    })
+    const settings = JSON.parse(String(payload.channel.setting))
+    expect(settings.test_route_strip_thinking_signature).toBe(true)
+
+    const defaults = transformChannelToFormDefaults({
+      ...payload.channel,
+      channel_info: {},
+    } as Channel)
+    expect(defaults.test_route_strip_thinking_signature).toBe(true)
+  })
 })

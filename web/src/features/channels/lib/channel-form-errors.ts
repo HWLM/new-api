@@ -50,6 +50,7 @@ const ADVANCED_SETTINGS_FIELDS = new Set<FieldPath<ChannelFormValues>>([
   'test_route_enabled',
   'test_route_channel_id',
   'test_route_fallback_on_error',
+  'test_route_strip_thinking_signature',
   'test_route_rules',
   'test_route_judge_enabled',
   'test_route_judge_prompt',

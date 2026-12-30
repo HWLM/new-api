@@ -173,6 +173,9 @@ func buildAwsRequestBody(c *gin.Context, info *relaycommon.RelayInfo, awsClaudeR
 		if err != nil {
 			return nil, errors.Wrap(err, "get request body bytes fail")
 		}
+		if claude.ShouldStripTestRouteThinking(c, info) {
+			body, _ = claude.StripClaudeRawBodyThinkingBlocks(body)
+		}
 		var data map[string]interface{}
 		if err := common.Unmarshal(body, &data); err != nil {
 			return nil, errors.Wrap(err, "pass-through unmarshal request body fail")

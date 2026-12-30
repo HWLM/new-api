@@ -4478,6 +4478,41 @@ export function ChannelMutateDrawer({
 
                               <FormField
                                 control={form.control}
+                                name='test_route_strip_thinking_signature'
+                                render={({ field }) => {
+                                  const stripDisabled =
+                                    !currentTestRouteEnabled ||
+                                    !(Number(currentTestRouteChannelId) > 0)
+                                  return (
+                                    <FormItem
+                                      className={`mt-4 flex items-center justify-between${stripDisabled ? ' opacity-50' : ''}`}
+                                    >
+                                      <div className='space-y-0.5 pr-4'>
+                                        <FormLabel>
+                                          {t(
+                                            'Strip thinking signature on test redirect'
+                                          )}
+                                        </FormLabel>
+                                        <FormDescription>
+                                          {t(
+                                            'When regex recognition or Jev judge redirects a request to the target channel above, remove historical assistant thinking / redacted_thinking blocks to avoid 400 Invalid signature in thinking block across channels (not applied to error fallback)'
+                                          )}
+                                        </FormDescription>
+                                      </div>
+                                      <FormControl>
+                                        <Switch
+                                          checked={field.value === true}
+                                          disabled={stripDisabled}
+                                          onCheckedChange={field.onChange}
+                                        />
+                                      </FormControl>
+                                    </FormItem>
+                                  )
+                                }}
+                              />
+
+                              <FormField
+                                control={form.control}
                                 name='test_route_rules'
                                 render={({ field }) => (
                                   <FormItem className='mt-4'>

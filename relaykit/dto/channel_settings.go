@@ -83,6 +83,14 @@ type ChannelSettings struct {
 	// affinity skips regular retries. Only effective when TestRouteEnabled is on
 	// and TestRouteChannelId > 0. Off by default.
 	TestRouteFallbackOnError bool `json:"test_route_fallback_on_error,omitempty"`
+	// TestRouteStripThinkingSignature removes historical assistant thinking and
+	// redacted_thinking blocks when a request is redirected to TestRouteChannelId
+	// via regex or Jev judge matching, preventing 400 "Invalid signature in
+	// thinking block" when the target channel verifies signatures issued by the
+	// original channel. Applies only to regex/Jev redirects (not error fallback)
+	// and is never applied if the request falls back to the original channel.
+	// Off by default.
+	TestRouteStripThinkingSignature bool `json:"test_route_strip_thinking_signature,omitempty"`
 	// TestRouteRules overrides the built-in test-request detection rules for this
 	// channel. Empty string means use the default rules; otherwise it is multi-line
 	// rule text (one Go RE2 regexp per line, "#" comments, or minN: multi-condition
