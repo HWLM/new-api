@@ -27,7 +27,7 @@ func TestPricingGroupChannelsFollowChannelConfiguration(t *testing.T) {
 		InvalidatePricingGroupCaches()
 		require.NoError(t, sqlDB.Close())
 	})
-	require.NoError(t, db.AutoMigrate(&PricingGroup{}, &Channel{}, &Ability{}, &Option{}))
+	require.NoError(t, db.AutoMigrate(&PricingGroup{}, &Channel{}, &Ability{}, &Option{}, &Token{}, &User{}))
 	group := PricingGroup{Name: "az_100%", Status: PricingGroupStatusEnabled, DefaultRatio: 1}
 	require.NoError(t, db.Create(&group).Error)
 	require.NoError(t, db.Exec("ALTER TABLE pricing_groups ADD COLUMN bindings_configured integer").Error)
@@ -93,5 +93,35 @@ func TestPricingGroupChannelsFollowChannelConfiguration(t *testing.T) {
 	assert.ElementsMatch(t, []string{"model-a", "model-d"}, GetRoutablePricingGroupModels(group.Name))
 
 	group.Name = "renamed-az"
-	require.ErrorContains(t, UpdatePricingGroup(&group), "仍被渠道引用")
+	require.NoError(t, UpdatePricingGroup(&group))
+	stored, err := GetPricingGroupById(group.Id)
+	require.NoError(t, err)
+	assert.Equal(t, group.Name, stored.Name)
+
+	require.NoError(t, db.Order("id ASC").Find(&channels).Error)
+	assert.Equal(t, group.Name, channels[0].Group)
+	assert.Equal(t, "other", channels[1].Group)
+	assert.Equal(t, group.Name, channels[2].Group)
+	assert.Equal(t, group.Name, channels[3].Group)
+	assert.Equal(t, "other,"+group.Name, channels[4].Group)
+	assert.Equal(t, "azX1000", channels[5].Group, "similar but different names must not be rewritten")
+
+	var oldAbilities int64
+	require.NoError(t, db.Model(&Ability{}).Where("`group` = ?", "az_100%").Count(&oldAbilities).Error)
+	assert.Zero(t, oldAbilities)
+	var abilities []Ability
+	require.NoError(t, db.Where("`group` = ?", group.Name).Order("channel_id, model").Find(&abilities).Error)
+	assert.Len(t, abilities, 4)
+	var preservedSource bool
+	for _, ability := range abilities {
+		assert.Equal(t, group.Name, ability.Group)
+		if ability.ChannelId == channels[0].Id && ability.Model == "" && ability.Source == "pricing_member" {
+			preservedSource = true
+		}
+	}
+	assert.True(t, preservedSource, "renaming must preserve historical ability metadata instead of rebuilding the table")
+
+	result, err := GetPricingGroupCounts()
+	require.NoError(t, err)
+	assert.Equal(t, 4, result[group.Name].ChannelCount)
 }

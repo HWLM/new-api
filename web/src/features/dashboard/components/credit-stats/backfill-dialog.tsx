@@ -28,6 +28,7 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { ErrorLogAlertTokenUserPicker } from '@/features/usage-logs/components/dialogs/error-log-alert-token-user-picker'
 import { createCreditBackfill } from './api'
+import { getCreditMutationErrorMessage } from './lib/credit-mutation-error'
 
 // 与后端 maxCreditRepaymentAmount 对齐
 const MAX_AMOUNT = 1e9
@@ -106,7 +107,9 @@ export function BackfillDialog({
       onSuccess()
       onOpenChange(false)
     } catch (e) {
-      toast.error(e instanceof Error ? e.message : t('Failed to add record'))
+      toast.error(
+        getCreditMutationErrorMessage(e, 'Failed to add record', t)
+      )
     } finally {
       setLoading(false)
     }

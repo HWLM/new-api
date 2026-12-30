@@ -151,6 +151,7 @@ func SetApiRouter(router *gin.Engine) {
 				selfRoute.GET("/self/groups", controller.GetUserGroups)
 				selfRoute.GET("/self", controller.GetSelf)
 				selfRoute.GET("/self/quota-history", controller.GetSelfQuotaHistory)
+				selfRoute.GET("/credit/statement", controller.GetCreditStatement)
 				selfRoute.GET("/models", controller.GetUserModels)
 				selfRoute.PUT("/self", middleware.CriticalRateLimit(), middleware.DisableCache(), controller.UpdateSelf)
 				selfRoute.DELETE("/self", controller.DeleteSelf)
@@ -464,7 +465,10 @@ func SetApiRouter(router *gin.Engine) {
 			creditStatsRoute.GET("/records", controller.GetCreditRepaymentRecords)
 			creditStatsRoute.GET("/amount_details", controller.GetCreditAmountDetails)
 			creditStatsRoute.POST("/repayment", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditRepayment)
+			creditStatsRoute.POST("/disposal", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditDisposal)
 			creditStatsRoute.POST("/backfill", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.CreateCreditBackfill)
+			creditStatsRoute.GET("/mutation_freeze", controller.GetCreditV5MutationFreeze)
+			creditStatsRoute.PUT("/mutation_freeze", middleware.RequirePermission(authz.CreditStatsRepaymentEdit), controller.SetCreditV5MutationFreeze)
 		}
 		dataRoute.GET("/flow", middleware.AdminAuth(), controller.GetAllFlowQuotaDates)
 		dataRoute.GET("/flow/self", middleware.UserAuth(), controller.GetUserFlowQuotaDates)

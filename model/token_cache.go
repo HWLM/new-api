@@ -1,7 +1,9 @@
 package model
 
 import (
+	"context"
 	"fmt"
+	"strings"
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
@@ -34,6 +36,36 @@ func cacheDeleteToken(key string) error {
 		return err
 	}
 	return nil
+}
+
+// InvalidateTokenCachesByKeys 在定价分组改名提交后同步批量删除受影响令牌的 Redis 缓存。
+// 改名已经提交，缓存清理失败不能回滚数据库；调用方记录错误并交由 TTL/重试兜底。
+func InvalidateTokenCachesByKeys(keys []string) error {
+	if len(keys) == 0 || !common.RedisEnabled || common.RDB == nil {
+		return nil
+	}
+	seen := make(map[string]struct{}, len(keys))
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pipe := common.RDB.Pipeline()
+	queued := 0
+	for _, key := range keys {
+		key = strings.TrimSpace(key)
+		if key == "" {
+			continue
+		}
+		if _, ok := seen[key]; ok {
+			continue
+		}
+		seen[key] = struct{}{}
+		pipe.Del(ctx, fmt.Sprintf("token:%s", common.GenerateHMAC(key)))
+		queued++
+	}
+	if queued == 0 {
+		return nil
+	}
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func cacheIncrTokenQuota(key string, increment int64) error {

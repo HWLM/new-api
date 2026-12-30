@@ -38,6 +38,7 @@ import type { Channel } from '../types'
 
 type UseChannelMutateFormParams = {
   currentRow?: Channel | null
+  initialGroup: string
   isEditing: boolean
   isMultiKeyChannel: boolean
   onSuccess: () => void
@@ -94,7 +95,8 @@ export function useChannelMutateForm(props: UseChannelMutateFormParams) {
       if (props.isEditing && props.currentRow) {
         const payload = transformFormDataToUpdatePayload(
           data,
-          props.currentRow.id
+          props.currentRow.id,
+          props.initialGroup
         )
         if (!data.key?.trim()) {
           delete payload.key

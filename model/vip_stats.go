@@ -22,6 +22,8 @@ import (
 	"fmt"
 	"sort"
 	"time"
+
+	"github.com/QuantumNous/new-api/common"
 )
 
 // VipStat 重点客户聚合统计（用于 8 点 TG 播报）
@@ -129,6 +131,7 @@ type todayLogAggregate struct {
 
 // cronLogAggregate cron 任务用：包含消费聚合 + 管理员充值/授信/赠送/回款金额的 per-user 数据。
 type cronLogAggregate struct {
+	CreditedQuota  int64
 	Quota          int64
 	Requests       int64
 	Tokens         int64
@@ -518,11 +521,101 @@ func RunVipDailyStat(statDate string) (int, error) {
 		return 0, err
 	}
 	startTs := t.Unix()
-	endTs := t.Add(24 * time.Hour).Add(-time.Nanosecond).Unix()
+	endTs := t.AddDate(0, 0, 1).Unix() - 1
 
 	perUser, err := sumLogsByTimeRange(startTs, endTs)
 	if err != nil {
 		return 0, err
+	}
+	// 当天有日志活动的用户（用于区分仅侧行出现的用户，见 B1）。
+	logUsers := make(map[int]bool, len(perUser))
+	for id := range perUser {
+		logUsers[id] = true
+	}
+	// 侧行已保证只记录开始时授信的请求，退款为负；不读 other、不混入旧 quota。
+	var creditedRows []struct {
+		UserId int
+		Quota  int64
+	}
+	// ClickHouse 不创建授信快照侧表，VIP 日统计继续使用原 logs 口径。
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		// ClickHouse 不读取授信侧表；授信日/月/历史统计统一沿用原 quota 口径。
+		for userId, agg := range perUser {
+			agg.CreditedQuota = agg.Quota
+			perUser[userId] = agg
+		}
+		creditedRows = nil
+	} else if err := LOG_DB.Model(&CreditLogSnapshot{}).Where("user_id > 0").
+		Where("created_at >= ? AND created_at <= ?", startTs, endTs).
+		Select("user_id, COALESCE(SUM(quota), 0) AS quota").Group("user_id").Scan(&creditedRows).Error; err != nil {
+		return 0, err
+	}
+	creditedUsers := make(map[int]bool, len(creditedRows))
+	for _, row := range creditedRows {
+		creditedUsers[row.UserId] = true
+		agg := perUser[row.UserId]
+		agg.CreditedQuota = row.Quota
+		perUser[row.UserId] = agg
+	}
+
+	// 重算守护（非 ClickHouse）：
+	//  - B1：仅靠侧行出现（当天无该用户日志）且已有日行的用户，只更新 credited_quota，不整行覆盖普通统计字段；
+	//  - B3：侧表无行、已有 credited_quota 非零且当天有日志活动的用户，保留旧 credited_quota，其余字段照常更新。
+	guardedUsers := make(map[int]int64) // userId -> 保留的旧 credited_quota（B3）
+	partialUsers := make(map[int]bool)  // 仅侧行且已有日行，只更新 credited_quota（B1）
+	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) && len(perUser) > 0 {
+		userIds := make([]int, 0, len(perUser))
+		for id := range perUser {
+			userIds = append(userIds, id)
+		}
+		var existingRows []struct {
+			UserId          int
+			CreditedQuota   int64
+			Quota           int64
+			RequestCount    int64
+			Tokens          int64
+			RechargeAmount  float64
+			CreditAmount    float64
+			GiftAmount      float64
+			RepaymentAmount float64
+			LastConsumedAt  int64
+			LastRechargeAt  int64
+		}
+		if err := DB.Model(&VipDailyConsumption{}).
+			Select("user_id, credited_quota, quota, request_count, tokens, recharge_amount, credit_amount, gift_amount, repayment_amount, last_consumed_at, last_recharge_at").
+			Where("stat_date = ? AND user_id IN ?", statDate, userIds).
+			Scan(&existingRows).Error; err != nil {
+			return 0, err
+		}
+		for _, row := range existingRows {
+			if !logUsers[row.UserId] {
+				// B1：日志已清但侧行残留，只更新 credited_quota，保留普通字段；
+				// R-008 A：用已有日行普通字段回填 perUser，保证 daily_summary 汇总与日行一致（不被清零）。
+				partialUsers[row.UserId] = true
+				agg := perUser[row.UserId]
+				agg.Quota = row.Quota
+				agg.Requests = row.RequestCount
+				agg.Tokens = row.Tokens
+				agg.Recharge = row.RechargeAmount
+				agg.Credit = row.CreditAmount
+				agg.Gift = row.GiftAmount
+				agg.Repayment = row.RepaymentAmount
+				agg.LastConsumedAt = row.LastConsumedAt
+				agg.LastRechargeAt = row.LastRechargeAt
+				perUser[row.UserId] = agg
+				common.SysError(fmt.Sprintf("CREDIT_SNAPSHOT_ONLY_RECOMPUTE: stat_date=%s user=%d credited=%d; only update credited_quota", statDate, row.UserId, perUser[row.UserId].CreditedQuota))
+				continue
+			}
+			if creditedUsers[row.UserId] || row.CreditedQuota == 0 {
+				continue
+			}
+			agg, exists := perUser[row.UserId]
+			if !exists {
+				continue
+			}
+			guardedUsers[row.UserId] = row.CreditedQuota
+			common.SysError(fmt.Sprintf("CREDIT_SNAPSHOT_MISSING_RECOMPUTE: stat_date=%s user=%d existing_credited=%d logs_quota=%d; keep credited_quota", statDate, row.UserId, row.CreditedQuota, agg.Quota))
+		}
 	}
 
 	inserted := 0
@@ -538,7 +631,16 @@ func RunVipDailyStat(statDate string) (int, error) {
 
 		records := make([]VipDailyConsumption, 0, len(perUser))
 		for userId, agg := range perUser {
-			if agg.Quota == 0 && agg.Requests == 0 && agg.Tokens == 0 &&
+			// B1：仅侧行且已有日行的用户只做 credited_quota 局部更新，不整行覆盖普通字段。
+			if partialUsers[userId] {
+				continue
+			}
+			// B3：守护命中时保留旧 credited_quota，其余字段照常按本次 logs 聚合更新。
+			if oldCredited, guarded := guardedUsers[userId]; guarded {
+				agg.CreditedQuota = oldCredited
+			}
+			// 侧行贡献用户净额归零也要覆盖旧值，不能按全零跳过。
+			if !creditedUsers[userId] && agg.Quota == 0 && agg.CreditedQuota == 0 && agg.Requests == 0 && agg.Tokens == 0 &&
 				agg.Recharge == 0 && agg.Credit == 0 && agg.Gift == 0 && agg.Repayment == 0 {
 				continue
 			}
@@ -547,6 +649,7 @@ func RunVipDailyStat(statDate string) (int, error) {
 				Username:        usernameMap[userId],
 				StatDate:        statDate,
 				Quota:           agg.Quota,
+				CreditedQuota:   agg.CreditedQuota,
 				RequestCount:    agg.Requests,
 				Tokens:          agg.Tokens,
 				RechargeAmount:  agg.Recharge,
@@ -559,6 +662,14 @@ func RunVipDailyStat(statDate string) (int, error) {
 		}
 		if err := UpsertVipDailyConsumption(records); err != nil {
 			return 0, err
+		}
+		// B1：仅侧行且已有日行的用户只更新 credited_quota，不覆盖普通统计字段。
+		for userId := range partialUsers {
+			if err := DB.Model(&VipDailyConsumption{}).
+				Where("user_id = ? AND stat_date = ?", userId, statDate).
+				Update("credited_quota", perUser[userId].CreditedQuota).Error; err != nil {
+				return 0, err
+			}
 		}
 		inserted = len(records)
 	}

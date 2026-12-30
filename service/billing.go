@@ -4,7 +4,9 @@ import (
 	"fmt"
 	"net/http"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
+	"github.com/QuantumNous/new-api/model"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/types"
 	"github.com/gin-gonic/gin"
@@ -39,6 +41,71 @@ func applyUserQuotaSnapshotDelta(relayInfo *relaycommon.RelayInfo, delta int) {
 	relayInfo.UserQuotaAfter = &after
 }
 
+// EnsureCreditSnapshot freezes the user's active credit round before a real charge is logged.
+// It is safe to call from both the pre-consume and legacy MJ proxy paths.
+func EnsureCreditSnapshot(c *gin.Context, relayInfo *relaycommon.RelayInfo) {
+	if relayInfo == nil {
+		return
+	}
+	if relayInfo.CreditSnapshotCaptureFailed {
+		if c != nil {
+			c.Set(common.CreditSnapshotCaptureFailedContextKey, true)
+		}
+		return
+	}
+	if relayInfo.CreditSnapshotCaptured {
+		if c != nil {
+			if _, ok := c.Get(common.CreditSnapshotContextKey); !ok {
+				c.Set(common.CreditSnapshotContextKey, relaycommon.CreditSnapshot{
+					CycleNo: relayInfo.CreditCycleNo, Credited: relayInfo.CreditedAtStart,
+				})
+			}
+		}
+		return
+	}
+	if relayInfo.CreditCycleNo > 0 || relayInfo.CreditedAtStart {
+		relayInfo.CreditSnapshotCaptured = true
+		if c != nil {
+			c.Set(common.CreditSnapshotContextKey, relaycommon.CreditSnapshot{
+				CycleNo: relayInfo.CreditCycleNo, Credited: relayInfo.CreditedAtStart,
+			})
+		}
+		return
+	}
+	if c != nil {
+		if value, ok := c.Get(common.CreditSnapshotCaptureFailedContextKey); ok {
+			if failed, ok := value.(bool); ok && failed {
+				relayInfo.CreditSnapshotCaptureFailed = true
+				return
+			}
+		}
+		if value, ok := c.Get(common.CreditSnapshotContextKey); ok {
+			if snapshot, ok := value.(relaycommon.CreditSnapshot); ok {
+				relayInfo.CreditCycleNo = snapshot.CycleNo
+				relayInfo.CreditedAtStart = snapshot.Credited
+				relayInfo.CreditSnapshotCaptured = true
+				return
+			}
+		}
+	}
+	cycleNo, credited, err := model.GetActiveCreditSnapshot(relayInfo.UserId)
+	if err != nil {
+		relayInfo.CreditSnapshotCaptureFailed = true
+		if c != nil {
+			c.Set(common.CreditSnapshotCaptureFailedContextKey, true)
+		}
+		common.SysError(fmt.Sprintf("CREDIT_SNAPSHOT_CAPTURE_FAILED: unable to capture credit snapshot for user %d: %s", relayInfo.UserId, err.Error()))
+		return
+	}
+	snapshot := relaycommon.CreditSnapshot{CycleNo: cycleNo, Credited: credited}
+	relayInfo.CreditCycleNo = cycleNo
+	relayInfo.CreditedAtStart = credited
+	relayInfo.CreditSnapshotCaptured = true
+	if c != nil {
+		c.Set(common.CreditSnapshotContextKey, snapshot)
+	}
+}
+
 // PreConsumeBilling 根据用户计费偏好创建 BillingSession 并执行预扣费。
 // 会话存储在 relayInfo.Billing 上，供后续 Settle / Refund 使用。
 func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycommon.RelayInfo) *types.NewAPIError {
@@ -57,6 +124,9 @@ func PreConsumeBilling(c *gin.Context, preConsumedQuota int, relayInfo *relaycom
 			http.StatusBadRequest,
 			types.ErrOptionWithSkipRetry(),
 		)
+	}
+	if relayInfo != nil {
+		EnsureCreditSnapshot(c, relayInfo)
 	}
 	session, apiErr := NewBillingSession(c, relayInfo, preConsumedQuota)
 	if apiErr != nil {

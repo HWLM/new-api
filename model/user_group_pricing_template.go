@@ -198,6 +198,45 @@ func loadUserGroupPricingTemplates(query *gorm.DB) (map[string][]string, error) 
 	return templates, nil
 }
 
+// renamePricingGroupTemplates 在定价分组改名事务内迁移用户分组模板里的旧名称。
+// 模板按用户分组保存有序列表；新旧名同时存在时去重并保留首次出现的位置。
+func renamePricingGroupTemplates(tx *gorm.DB, oldName, newName string) (bool, error) {
+	var option Option
+	result := lockForUpdate(tx).Where(&Option{Key: pricingGroupTemplatesOptionKey}).Limit(1).Find(&option)
+	if result.Error != nil {
+		return false, result.Error
+	}
+	if result.RowsAffected == 0 {
+		return false, nil
+	}
+	templates := make(map[string][]string)
+	if err := common.UnmarshalJsonStr(option.Value, &templates); err != nil {
+		return false, fmt.Errorf("读取定价分组模板: %w", err)
+	}
+	if templates == nil {
+		return false, errors.New("定价分组模板必须是 JSON 对象")
+	}
+	changed := false
+	for userGroup, names := range templates {
+		if renamed, ok := renameInOrderedList(names, oldName, newName); ok {
+			templates[userGroup] = renamed
+			changed = true
+		}
+	}
+	if !changed {
+		return false, nil
+	}
+	value, err := common.Marshal(templates)
+	if err != nil {
+		return false, err
+	}
+	if err := tx.Model(&Option{}).Where(&Option{Key: pricingGroupTemplatesOptionKey}).
+		UpdateColumn("value", string(value)).Error; err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
 // SaveUserGroupPricingTemplate 只替换指定用户分组的模板，并返回实际变更用于审计。
 func SaveUserGroupPricingTemplate(userGroup string, groupNames []string) (before, after []string, err error) {
 	before, after, _, err = SaveUserGroupSettings(userGroup, &groupNames, nil)

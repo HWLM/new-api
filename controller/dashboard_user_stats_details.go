@@ -62,8 +62,8 @@ type detailsRow struct {
 	Username           string  `json:"username"`
 	DisplayName        string  `json:"display_name"`
 	IsVipCustomer      bool    `json:"is_vip_customer"`
-	IsOfficial         bool    `json:"is_official"`  // group ∈ OfficialUserGroups
-	IsCredited         bool    `json:"is_credited"`  // credit_records 中有授信记录
+	IsOfficial         bool    `json:"is_official"` // group ∈ OfficialUserGroups
+	IsCredited         bool    `json:"is_credited"` // credit_records 中有授信记录
 	BusinessChannel    string  `json:"business_channel"`
 	InviterDisplayName string  `json:"inviter_display_name"`
 	UserGroup          string  `json:"user_group"`
@@ -73,6 +73,7 @@ type detailsRow struct {
 	TotalTokens        int64   `json:"total_tokens"`
 	TotalRechargeCny   float64 `json:"total_recharge_cny"`
 	TotalCreditCny     float64 `json:"total_credit_cny"`
+	TotalRepaymentCny  float64 `json:"total_repayment_cny"`
 	TotalConsumedUsd   float64 `json:"total_consumed_usd"`
 	RemainingUsd       float64 `json:"remaining_usd"`
 }
@@ -582,6 +583,7 @@ func GetUserStatsDetails(c *gin.Context) {
 			TotalTokens:        ca.TotalTokens,
 			TotalRechargeCny:   ra.TotalRecharge,
 			TotalCreditCny:     creditAggMap[u.Id].TotalCredit,
+			TotalRepaymentCny:  creditAggMap[u.Id].TotalRepayment,
 			TotalConsumedUsd:   quotaToUSD(ca.TotalQuota),
 			RemainingUsd:       quotaToUSD(u.Quota),
 		})
@@ -621,6 +623,8 @@ func sortRowsByAggregate(rows []detailsRow, sortBy, sortDir string) {
 		less = func(i, j int) bool { return rows[i].TotalRechargeCny < rows[j].TotalRechargeCny }
 	case "credit":
 		less = func(i, j int) bool { return rows[i].TotalCreditCny < rows[j].TotalCreditCny }
+	case "repayment":
+		less = func(i, j int) bool { return rows[i].TotalRepaymentCny < rows[j].TotalRepaymentCny }
 	case "requests":
 		less = func(i, j int) bool { return rows[i].TotalRequests < rows[j].TotalRequests }
 	case "tokens":
@@ -775,6 +779,8 @@ type detailsDailyRow struct {
 	DailyRechargeCny *float64 `json:"daily_recharge_cny,omitempty"`
 	// 当天管理员"调整额度-授信"录入的金额（人民币 ¥）；无授信时不输出
 	DailyCreditCny *float64 `json:"daily_credit_cny,omitempty"`
+	// 授信回款实收：type=2 Amount，按登记日统计，不扣核销或处置。
+	DailyRepaymentCny *float64 `json:"daily_repayment_cny,omitempty"`
 }
 
 type detailsDailyResp struct {
@@ -783,9 +789,10 @@ type detailsDailyResp struct {
 	Page     int               `json:"page"`
 	PageSize int               `json:"page_size"`
 	// 整个查询范围（未分页）内的汇总；用于表格顶部展示"充值总计 / 消耗总计"。
-	TotalConsumedUsd float64 `json:"total_consumed_usd"`
-	TotalRechargeCny float64 `json:"total_recharge_cny"`
-	TotalCreditCny   float64 `json:"total_credit_cny"`
+	TotalConsumedUsd  float64 `json:"total_consumed_usd"`
+	TotalRechargeCny  float64 `json:"total_recharge_cny"`
+	TotalCreditCny    float64 `json:"total_credit_cny"`
+	TotalRepaymentCny float64 `json:"total_repayment_cny"`
 }
 
 // parseDetailsDailyFilter 与 parseDetailsFilter 共享了大部分字段，但 date 维度强制传入。
@@ -883,6 +890,7 @@ func GetUserStatsDetailsDaily(c *gin.Context) {
 		Tokens       int64
 		Recharge     float64
 		Credit       float64
+		Repayment    float64
 	}
 	aggMap := make(map[string]aggRow) // key = userId#date
 
@@ -966,7 +974,7 @@ func GetUserStatsDetailsDaily(c *gin.Context) {
 				Recharge:     existing.Recharge,
 				Credit:       existing.Credit,
 			}
-		}		// Claude 语义请求补加缓存 token，口径与 vip_daily_consumption 落盘一致。
+		} // Claude 语义请求补加缓存 token，口径与 vip_daily_consumption 落盘一致。
 		claudeExtra, err := model.SumClaudeCacheTokensByUsers(todayStart, todayEnd, candidateIds)
 		if err != nil {
 			common.ApiError(c, err)
@@ -1034,7 +1042,7 @@ func GetUserStatsDetailsDaily(c *gin.Context) {
 			return
 		}
 		for _, r := range creditRows {
-			if r.TotalCredit == 0 {
+			if r.TotalCredit == 0 && r.TotalRepayment == 0 {
 				continue
 			}
 			k := fmt.Sprintf("%d#%s", r.UserId, r.Day)
@@ -1043,6 +1051,7 @@ func GetUserStatsDetailsDaily(c *gin.Context) {
 			a.UserId = r.UserId
 			a.Date = r.Day
 			a.Credit += r.TotalCredit
+			a.Repayment += r.TotalRepayment
 			aggMap[k] = a
 		}
 	}
@@ -1137,6 +1146,7 @@ func GetUserStatsDetailsDaily(c *gin.Context) {
 	var totalConsumedUsd float64
 	var totalRechargeCny float64
 	var totalCreditCny float64
+	var totalRepaymentCny float64
 	for _, a := range aggMap {
 		u, ok := userMap[a.UserId]
 		if !ok {
@@ -1169,10 +1179,15 @@ func GetUserStatsDetailsDaily(c *gin.Context) {
 			cr := a.Credit
 			row.DailyCreditCny = &cr
 		}
+		if a.Repayment != 0 {
+			rp := a.Repayment
+			row.DailyRepaymentCny = &rp
+		}
 		all = append(all, row)
 		totalConsumedUsd += dailyConsumedUsd
 		totalRechargeCny += a.Recharge
 		totalCreditCny += a.Credit
+		totalRepaymentCny += a.Repayment
 	}
 
 	// 8. 排序
@@ -1195,13 +1210,14 @@ func GetUserStatsDetailsDaily(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": detailsDailyResp{
-			Rows:             pageRows,
-			Total:            total,
-			Page:             f.page,
-			PageSize:         f.pageSize,
-			TotalConsumedUsd: totalConsumedUsd,
-			TotalRechargeCny: totalRechargeCny,
-			TotalCreditCny:   totalCreditCny,
+			Rows:              pageRows,
+			Total:             total,
+			Page:              f.page,
+			PageSize:          f.pageSize,
+			TotalConsumedUsd:  totalConsumedUsd,
+			TotalRechargeCny:  totalRechargeCny,
+			TotalCreditCny:    totalCreditCny,
+			TotalRepaymentCny: totalRepaymentCny,
 		},
 	})
 }
@@ -1312,6 +1328,17 @@ func sortDailyRows(rows []detailsDailyRow, sortBy, sortDir string) {
 			}
 			if rows[j].DailyCreditCny != nil {
 				b = *rows[j].DailyCreditCny
+			}
+			return a < b
+		}
+	case "repayment":
+		less = func(i, j int) bool {
+			a, b := 0.0, 0.0
+			if rows[i].DailyRepaymentCny != nil {
+				a = *rows[i].DailyRepaymentCny
+			}
+			if rows[j].DailyRepaymentCny != nil {
+				b = *rows[j].DailyRepaymentCny
 			}
 			return a < b
 		}
@@ -1630,9 +1657,10 @@ func loadSingleDayAllRows(f *detailsSingleDayFilter) ([]detailsDailyRow, error) 
 		}
 	}
 
-	// 3c. 当日授信：读 credit_records 的当天区间，与「充值-授信统计」页同源。
+	// 3c. 当日授信 / 回款：读 credit_records 的当天区间，与「充值-授信统计」页同源。
 	// 历史日与今天走同一条路径 —— 这张表是实时写入的，没有「等 cron 落盘」的概念。
 	creditMap := map[int]float64{}
+	repaymentMap := map[int]float64{}
 	{
 		loc := now.Location()
 		if day, err := time.ParseInLocation("2006-01-02", f.date, loc); err == nil {
@@ -1644,6 +1672,7 @@ func loadSingleDayAllRows(f *detailsSingleDayFilter) ([]detailsDailyRow, error) 
 			}
 			for uid, agg := range creditAgg {
 				creditMap[uid] = agg.TotalCredit
+				repaymentMap[uid] = agg.TotalRepayment
 			}
 		}
 	}
@@ -1712,6 +1741,7 @@ func loadSingleDayAllRows(f *detailsSingleDayFilter) ([]detailsDailyRow, error) 
 		remaining := quotaToUSD(u.Quota)
 		recharge := rechargeMap[u.Id]
 		credit := creditMap[u.Id]
+		repayment := repaymentMap[u.Id]
 		rows = append(rows, detailsDailyRow{
 			Date:               f.date,
 			UserId:             u.Id,
@@ -1729,6 +1759,7 @@ func loadSingleDayAllRows(f *detailsSingleDayFilter) ([]detailsDailyRow, error) 
 			RemainingUsd:       &remaining,
 			DailyRechargeCny:   &recharge,
 			DailyCreditCny:     &credit,
+			DailyRepaymentCny:  &repayment,
 		})
 	}
 	return rows, nil

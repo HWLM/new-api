@@ -320,9 +320,16 @@ func GetTokenByKey(key string, fromDB bool) (token *Token, err error) {
 }
 
 func (token *Token) Insert() error {
-	var err error
-	err = DB.Create(token).Error
-	return err
+	return DB.Transaction(func(tx *gorm.DB) error {
+		// v4 下新令牌的分组都是显式定价分组（或 auto）。锁住并校验这些行，
+		// 与并发改名串行化；改名完成后再写入旧名会直接失败。
+		if token.FixedPricingGroups {
+			if _, err := lockPricingGroupsForV4Write(tx, token.GetGroups(), true); err != nil {
+				return err
+			}
+		}
+		return tx.Create(token).Error
+	})
 }
 
 // Update persists editable token fields. A group edit also clears the old snapshot.
@@ -335,6 +342,48 @@ func (token *Token) Update(groupChanged bool) error {
 	err := DB.Model(token).Select(fields).Updates(token).Error
 	if err == nil {
 		InvalidateTokenCacheByKey(token.Key)
+	}
+	return err
+}
+
+// UpdateWithGroupBaseline 在事务内更新令牌。groupChanged=true 时，baselineGroup 必须是
+// 控制器读取到的原分组；如果并发改名已经改变了库里的分组，返回 ErrTokenGroupConflict，
+// 防止旧表单把新分组覆盖回旧名称。groupChanged=false 时只更新其他字段，完全不碰分组。
+func (token *Token) UpdateWithGroupBaseline(groupChanged bool, baselineGroup string) error {
+	var current Token
+	err := DB.Transaction(func(tx *gorm.DB) error {
+		if groupChanged {
+			// 全局锁序：先锁被引用的定价分组，再锁令牌。
+			if _, err := lockPricingGroupsForV4Write(tx, token.GetGroups(), true); err != nil {
+				return err
+			}
+		}
+		if err := lockForUpdate(tx).Where("id = ? AND user_id = ?", token.Id, token.UserId).
+			First(&current).Error; err != nil {
+			return err
+		}
+		if groupChanged && current.Group != baselineGroup {
+			return ErrTokenGroupConflict
+		}
+		fields := []string{"name", "status", "expired_time", "remain_quota", "unlimited_quota",
+			"daily_quota", "weekly_quota", "model_limits_enabled", "model_limits", "allow_ips", "cross_group_retry"}
+		if groupChanged {
+			fields = append(fields, "group", "fixed_pricing_groups", "legacy_group_candidates", "legacy_group_placeholder")
+		}
+		if err := tx.Model(&current).Select(fields).Updates(token).Error; err != nil {
+			return err
+		}
+		if !groupChanged {
+			// 让接口响应与库里的真实分组一致：并发改名可能已经在本次读取后替换了名称。
+			token.Group = current.Group
+			token.FixedPricingGroups = current.FixedPricingGroups
+			token.LegacyGroupCandidates = current.LegacyGroupCandidates
+			token.LegacyGroupPlaceholder = current.LegacyGroupPlaceholder
+		}
+		return nil
+	})
+	if err == nil {
+		InvalidateTokenCacheByKey(current.Key)
 	}
 	return err
 }

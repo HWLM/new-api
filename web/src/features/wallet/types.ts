@@ -314,3 +314,26 @@ export interface SelfQuotaHistoryResponse {
     current_quota: number
   }
 }
+
+/**
+ * R-005：用户侧只读授信账期（GET /api/user/credit/statement，仅本人）。
+ * 金额为人民币元，口径与管理员端一致：outstanding 不足 0 时按 0 计。
+ */
+export interface CreditStatementCycle {
+  cycle_no: number
+  credit: number
+  repayment: number
+  outstanding: number
+}
+
+export interface CreditStatementHistoryItem extends CreditStatementCycle {
+  settled: boolean
+}
+
+export interface CreditStatementData {
+  current: CreditStatementCycle | null
+  history: CreditStatementHistoryItem[]
+  has_any: boolean
+}
+
+export type CreditStatementResponse = ApiResponse<CreditStatementData>

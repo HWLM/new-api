@@ -101,6 +101,12 @@ func pricingGroupErrorMessage(c *gin.Context, err error) string {
 	if errors.As(err, &decreaseErr) {
 		return i18n.T(c, i18n.MsgPricingGroupBaseDecreaseInvalid, map[string]interface{}{"Group": decreaseErr.GroupName})
 	}
+	var tooLongErr *model.PricingGroupRenameChannelTooLongError
+	if errors.As(err, &tooLongErr) {
+		return i18n.T(c, i18n.MsgPricingGroupRenameChannelTooLong, map[string]interface{}{
+			"Channel": tooLongErr.ChannelName, "Id": tooLongErr.ChannelID, "Max": tooLongErr.MaxLength,
+		})
+	}
 	var batchErr *model.PricingGroupBatchApplyError
 	if errors.As(err, &batchErr) {
 		return i18n.T(c, i18n.MsgPricingGroupBatchApplyFailed, map[string]interface{}{
@@ -148,6 +154,10 @@ func pricingGroupErrorMessage(c *gin.Context, err error) string {
 	case errors.Is(err, errPricingGroupNameEmpty):
 		return i18n.T(c, i18n.MsgPricingGroupNameRequired)
 	case errors.Is(err, errPricingGroupNameInvalid):
+		return i18n.T(c, i18n.MsgPricingGroupNameInvalid)
+	case errors.Is(err, model.ErrPricingGroupNameEmpty):
+		return i18n.T(c, i18n.MsgPricingGroupNameRequired)
+	case errors.Is(err, model.ErrPricingGroupNameInvalid):
 		return i18n.T(c, i18n.MsgPricingGroupNameInvalid)
 	case errors.Is(err, errPricingGroupStatusInvalid):
 		return i18n.T(c, i18n.MsgPricingGroupStatusInvalid)
@@ -304,12 +314,17 @@ func UpdatePricingGroup(c *gin.Context) {
 	if req.CostRatio != nil {
 		after.CostRatio = *req.CostRatio
 	}
-	if err := model.UpdatePricingGroup(after); err != nil {
+	report, err := model.UpdatePricingGroupWithReport(after)
+	if err != nil {
 		common.ApiErrorMsg(c, pricingGroupErrorMessage(c, err))
 		return
 	}
 	model.InvalidatePricingCache()
-	recordManageAuditFor(c, 0, "pricing_group.update", map[string]interface{}{
+	if report.Renamed {
+		// 改名会同时改写渠道缓存里的分组和 abilities；刷新本节点，其他节点由周期同步兜底。
+		model.InitChannelCache()
+	}
+	audit := map[string]interface{}{
 		"before": map[string]interface{}{
 			"name":            before.Name,
 			"default_ratio":   before.DefaultRatio,
@@ -322,7 +337,20 @@ func UpdatePricingGroup(c *gin.Context) {
 			"user_selectable": after.UserSelectable,
 			"status":          after.Status,
 		},
-	})
+	}
+	if report.Renamed {
+		audit["rename"] = map[string]interface{}{
+			"old_name":                        report.OldName,
+			"new_name":                        report.NewName,
+			"affected_channels":               report.ChannelCount,
+			"affected_tokens":                 report.TokenCount,
+			"affected_user_grants":            report.UserGrantCount,
+			"affected_group_rate_limit_users": report.GroupRateLimitUserCount,
+			"templates_migrated":              report.TemplateChanged,
+			"rate_limit_migrated":             report.RateLimitOptionChanged,
+		}
+	}
+	recordManageAuditFor(c, 0, "pricing_group.update", audit)
 	c.JSON(http.StatusOK, gin.H{
 		"success":       true,
 		"message":       "",

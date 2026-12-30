@@ -33,6 +33,7 @@ import type {
   VipStatsTrend,
   VipStatsTrendParams,
   UserQuotaHistoryResponse,
+  CreditReversalApplied,
 } from './types'
 
 // ============================================================================
@@ -171,8 +172,12 @@ export async function manageUser(
  */
 export async function adjustUserQuota(
   payload: ManageUserQuotaPayload
-): Promise<ApiResponse<Partial<User>>> {
-  const res = await api.post('/api/user/manage', payload)
+): Promise<ApiResponse<Partial<User> & CreditReversalApplied>> {
+  // R-007 B6：失败由对话框统一按错误码映射只提示一次，关闭全局业务/HTTP 错误提示。
+  const res = await api.post('/api/user/manage', payload, {
+    skipBusinessError: true,
+    skipErrorHandler: true,
+  })
   return res.data
 }
 

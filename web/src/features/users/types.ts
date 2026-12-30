@@ -219,6 +219,12 @@ export type QuotaAdjustMode = 'add' | 'subtract' | 'override'
 /** 额度来源类型；授信的换算规则与充值一致，仅在日志与报表中区分 */
 export type QuotaType = '充值' | '赠送' | '授信'
 
+/** R-008 F：授信冲回成功响应 data 中的实际扣减额度与金额（均为正数） */
+export interface CreditReversalApplied {
+  applied_quota?: number
+  applied_amount?: number
+}
+
 export interface ManageUserQuotaPayload {
   id: number
   action: 'add_quota'
@@ -235,6 +241,8 @@ export interface ManageUserQuotaPayload {
   recharge_amount?: number
   /** 仅 add 模式使用：充值比例 */
   ratio?: number
+  /** 仅授信 subtract（TOKENS 展示模式）使用：以授予额度（token）为权威的冲回目标 */
+  quota_delta_target?: number
   /** 本次额度调整的备注；会追加到日志 content 并写入 admin_info.remark，仅管理员可见 */
   remark?: string
 }

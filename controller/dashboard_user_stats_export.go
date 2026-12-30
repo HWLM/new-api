@@ -86,12 +86,12 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 	})
 
 	// 表头
-	headers := []string{"日期", "商务渠道", "客户账号", "客户名称", "客户类型", "当日消耗($)", "当日充值(¥)", "当日授信(¥)", "账户余额($)"}
+	headers := []string{"日期", "商务渠道", "客户账号", "客户名称", "客户类型", "当日消耗($)", "当日充值(¥)", "当日授信(¥)", "当日回款(¥)", "账户余额($)"}
 	for i, h := range headers {
 		cell, _ := excelize.CoordinatesToCellName(i+1, 1)
 		_ = file.SetCellValue(sheet, cell, h)
 	}
-	_ = file.SetCellStyle(sheet, "A1", "I1", headerStyle)
+	_ = file.SetCellStyle(sheet, "A1", "J1", headerStyle)
 
 	// 按 business_channel 分组：有渠道在前（按渠道名升序），无渠道排最后
 	groups := groupRowsByChannel(rows)
@@ -105,7 +105,7 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 			}
 			return ai.UserId < aj.UserId
 		})
-		var sumConsumed, sumRecharge, sumCredit, sumRemaining float64
+		var sumConsumed, sumRecharge, sumCredit, sumRepayment, sumRemaining float64
 		for _, r := range g.rows {
 			remaining := 0.0
 			if r.RemainingUsd != nil {
@@ -119,6 +119,10 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 			if r.DailyCreditCny != nil {
 				credit = *r.DailyCreditCny
 			}
+			repayment := 0.0
+			if r.DailyRepaymentCny != nil {
+				repayment = *r.DailyRepaymentCny
+			}
 			vals := []any{
 				r.Date,
 				g.label,
@@ -128,6 +132,7 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 				roundFloat(r.DailyConsumedUsd),
 				roundFloat(recharge),
 				roundFloat(credit),
+				roundFloat(repayment),
 				roundFloat(remaining),
 			}
 			writeRow(file, sheet, row, vals)
@@ -136,12 +141,13 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 			sumConsumed += r.DailyConsumedUsd
 			sumRecharge += recharge
 			sumCredit += credit
+			sumRepayment += repayment
 			sumRemaining += remaining
 			row++
 		}
 		// 汇总行
 		writeRow(file, sheet, row, []any{"汇总", "", "", "", "",
-			roundFloat(sumConsumed), roundFloat(sumRecharge), roundFloat(sumCredit), roundFloat(sumRemaining)})
+			roundFloat(sumConsumed), roundFloat(sumRecharge), roundFloat(sumCredit), roundFloat(sumRepayment), roundFloat(sumRemaining)})
 		_ = file.SetCellStyle(sheet,
 			mustCell(1, row), mustCell(len(headers), row), summaryStyle)
 		row++
@@ -167,11 +173,14 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 	_ = file.SetCellValue(sheet, mustCell(1, row),
 		fmt.Sprintf("总授信：¥%s", formatMoney(allStat.totalCredit)))
 	row++
+	_ = file.SetCellValue(sheet, mustCell(1, row),
+		fmt.Sprintf("总回款：¥%s", formatMoney(allStat.totalRepayment)))
+	row++
 	for _, groupName := range allStat.groupKeys {
 		gs := allStat.byGroup[groupName]
 		_ = file.SetCellValue(sheet, mustCell(1, row),
-			fmt.Sprintf("%s：%d 个，消耗 $%s，充值 ¥%s，授信 ¥%s，剩余余额 $%s",
-				groupName, gs.count, formatMoney(gs.consumed), formatMoney(gs.recharge), formatMoney(gs.credit), formatMoney(gs.remaining)))
+			fmt.Sprintf("%s：%d 个，消耗 $%s，充值 ¥%s，授信 ¥%s，回款 ¥%s，剩余余额 $%s",
+				groupName, gs.count, formatMoney(gs.consumed), formatMoney(gs.recharge), formatMoney(gs.credit), formatMoney(gs.repayment), formatMoney(gs.remaining)))
 		row++
 	}
 
@@ -199,11 +208,14 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 		_ = file.SetCellValue(sheet, mustCell(1, row),
 			fmt.Sprintf("总授信：¥%s", formatMoney(st.totalCredit)))
 		row++
+		_ = file.SetCellValue(sheet, mustCell(1, row),
+			fmt.Sprintf("总回款：¥%s", formatMoney(st.totalRepayment)))
+		row++
 		for _, groupName := range st.groupKeys {
 			gs := st.byGroup[groupName]
 			_ = file.SetCellValue(sheet, mustCell(1, row),
-				fmt.Sprintf("%s：%d 个，消耗 $%s，充值 ¥%s，授信 ¥%s，剩余余额 $%s",
-					groupName, gs.count, formatMoney(gs.consumed), formatMoney(gs.recharge), formatMoney(gs.credit), formatMoney(gs.remaining)))
+				fmt.Sprintf("%s：%d 个，消耗 $%s，充值 ¥%s，授信 ¥%s，回款 ¥%s，剩余余额 $%s",
+					groupName, gs.count, formatMoney(gs.consumed), formatMoney(gs.recharge), formatMoney(gs.credit), formatMoney(gs.repayment), formatMoney(gs.remaining)))
 			row++
 		}
 		row++
@@ -215,7 +227,7 @@ func ExportUserStatsDetailsSingleDay(c *gin.Context) {
 	_ = file.SetColWidth(sheet, "C", "C", 18)
 	_ = file.SetColWidth(sheet, "D", "D", 22)
 	_ = file.SetColWidth(sheet, "E", "E", 14)
-	_ = file.SetColWidth(sheet, "F", "I", 14)
+	_ = file.SetColWidth(sheet, "F", "J", 14)
 
 	filename := fmt.Sprintf("当日统计_%s.xlsx", f.date)
 	c.Header("Content-Type", "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet")
@@ -265,6 +277,7 @@ type channelStat struct {
 	totalConsumed  float64
 	totalRecharge  float64
 	totalCredit    float64
+	totalRepayment float64
 	groupKeys      []string // 按消耗 DESC 排序的 group 名
 	byGroup        map[string]groupStat
 }
@@ -274,6 +287,7 @@ type groupStat struct {
 	consumed  float64
 	recharge  float64
 	credit    float64
+	repayment float64
 	remaining float64
 }
 
@@ -296,7 +310,12 @@ func computeChannelStat(rows []detailsDailyRow) channelStat {
 		if r.DailyCreditCny != nil {
 			credit = *r.DailyCreditCny
 		}
+		repayment := 0.0
+		if r.DailyRepaymentCny != nil {
+			repayment = *r.DailyRepaymentCny
+		}
 		st.totalCredit += credit
+		st.totalRepayment += repayment
 		key := r.UserGroup
 		if key == "" {
 			key = "(空分组)"
@@ -306,6 +325,7 @@ func computeChannelStat(rows []detailsDailyRow) channelStat {
 		gs.consumed += r.DailyConsumedUsd
 		gs.recharge += recharge
 		gs.credit += credit
+		gs.repayment += repayment
 		gs.remaining += remaining
 		st.byGroup[key] = gs
 		seenGroups[key] = struct{}{}

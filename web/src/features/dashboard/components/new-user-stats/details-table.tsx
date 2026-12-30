@@ -3,12 +3,12 @@ Copyright (C) 2023-2026 QuantumNous
 
 For commercial licensing, please contact support@quantumnous.com
 */
-import { useMemo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronLeft, ChevronRight, Download } from 'lucide-react'
+import { useMemo, useState } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
-import dayjs from '@/lib/dayjs'
+
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card'
@@ -22,6 +22,8 @@ import {
   TableRow,
 } from '@/components/ui/table'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import dayjs from '@/lib/dayjs'
+
 import {
   exportUserStatsDetailsSingleDay,
   fetchUserStatsDetails,
@@ -33,6 +35,7 @@ import type {
   DetailsDailyRow,
   DetailsFilter,
   DetailsRow,
+  DetailsSortKey,
   FilterOptions,
 } from './types'
 
@@ -179,7 +182,7 @@ export function DetailsTable({
     setFilter({ ...filter, page: np })
   }
 
-  const handleSort = (key: string) => {
+  const handleSort = (key: DetailsSortKey) => {
     let nextDir: SortDir = 'desc'
     if (filter.sort_by === key) {
       nextDir = filter.sort_dir === 'desc' ? 'asc' : 'desc'
@@ -187,9 +190,14 @@ export function DetailsTable({
     setFilter({ ...filter, sort_by: key, sort_dir: nextDir, page: 1 })
   }
 
-  const sortIndicator = (key: string) => {
+  const sortIndicator = (key: DetailsSortKey) => {
     if (filter.sort_by !== key) return ''
     return filter.sort_dir === 'desc' ? ' ↓' : ' ↑'
+  }
+
+  let repaymentSort: 'none' | 'ascending' | 'descending' = 'none'
+  if (filter.sort_by === 'repayment') {
+    repaymentSort = filter.sort_dir === 'desc' ? 'descending' : 'ascending'
   }
 
   // 标签 chip 渲染（两种模式共用）
@@ -303,10 +311,8 @@ export function DetailsTable({
         />
 
         {mode === 'daily' && (
-          <div className='flex items-center gap-4 rounded-md border bg-muted/30 px-3 py-2 text-xs sm:text-sm'>
-            <span className='text-muted-foreground'>
-              {t('Range Totals')}:
-            </span>
+          <div className='bg-muted/30 flex items-center gap-4 rounded-md border px-3 py-2 text-xs sm:text-sm'>
+            <span className='text-muted-foreground'>{t('Range Totals')}:</span>
             <span className='flex items-baseline gap-1'>
               <span className='text-muted-foreground'>
                 {t('Recharge Total')}
@@ -316,11 +322,17 @@ export function DetailsTable({
               </span>
             </span>
             <span className='flex items-baseline gap-1'>
-              <span className='text-muted-foreground'>
-                {t('Credit Total')}
-              </span>
+              <span className='text-muted-foreground'>{t('Credit Total')}</span>
               <span className='font-medium tabular-nums'>
                 ¥{(dailyQuery.data?.total_credit_cny ?? 0).toFixed(2)}
+              </span>
+            </span>
+            <span className='flex items-baseline gap-1'>
+              <span className='text-muted-foreground'>
+                {t('Repayment Total')}
+              </span>
+              <span className='font-medium tabular-nums'>
+                ¥{(dailyQuery.data?.total_repayment_cny ?? 0).toFixed(2)}
               </span>
             </span>
             <span className='flex items-baseline gap-1'>
@@ -387,42 +399,52 @@ export function DetailsTable({
                     {sortIndicator('last_recharge')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('requests')}
                   >
                     {t('Total Requests')}
                     {sortIndicator('requests')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('tokens')}
                   >
                     {t('Total Tokens')}
                     {sortIndicator('tokens')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('recharge')}
                   >
                     {t('Total Recharge (¥)')}
                     {sortIndicator('recharge')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('credit')}
                   >
                     {t('Total Credit (¥)')}
                     {sortIndicator('credit')}
                   </TableHead>
+                  <TableHead className='text-right' aria-sort={repaymentSort}>
+                    <button
+                      type='button'
+                      className='inline-flex w-full items-center justify-end'
+                      onClick={() => handleSort('repayment')}
+                    >
+                      {t('Total Repayment (¥)')}
+                      {sortIndicator('repayment')}
+                    </button>
+                  </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('consumed')}
                   >
                     {t('Total Consumed ($)')}
                     {sortIndicator('consumed')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('remaining')}
                   >
                     {t('Remaining ($)')}
@@ -435,7 +457,7 @@ export function DetailsTable({
                 {isLoading ? (
                   Array.from({ length: 5 }).map((_, i) => (
                     <TableRow key={`sk-${i}`}>
-                      <TableCell colSpan={15}>
+                      <TableCell colSpan={16}>
                         <Skeleton className='h-5 w-full' />
                       </TableCell>
                     </TableRow>
@@ -443,7 +465,7 @@ export function DetailsTable({
                 ) : summaryRows.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={15}
+                      colSpan={16}
                       className='text-muted-foreground text-center'
                     >
                       {t('No data')}
@@ -477,6 +499,9 @@ export function DetailsTable({
                       </TableCell>
                       <TableCell className='text-right tabular-nums'>
                         {row.total_credit_cny.toFixed(2)}
+                      </TableCell>
+                      <TableCell className='text-right tabular-nums'>
+                        {row.total_repayment_cny.toFixed(2)}
                       </TableCell>
                       <TableCell className='text-right tabular-nums'>
                         {row.total_consumed_usd.toFixed(2)}
@@ -529,35 +554,45 @@ export function DetailsTable({
                   <TableHead>{t('Owning Sales')}</TableHead>
                   <TableHead>{t('User Group')}</TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('requests')}
                   >
                     {t('Daily Requests')}
                     {sortIndicator('requests')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('consumed')}
                   >
                     {t('Daily Consumed ($)')}
                     {sortIndicator('consumed')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('recharge')}
                   >
                     {t('Daily Recharge (¥)')}
                     {sortIndicator('recharge')}
                   </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('credit')}
                   >
                     {t('Daily Credit (¥)')}
                     {sortIndicator('credit')}
                   </TableHead>
+                  <TableHead className='text-right' aria-sort={repaymentSort}>
+                    <button
+                      type='button'
+                      className='inline-flex w-full items-center justify-end'
+                      onClick={() => handleSort('repayment')}
+                    >
+                      {t('Daily Repayment (¥)')}
+                      {sortIndicator('repayment')}
+                    </button>
+                  </TableHead>
                   <TableHead
-                    className='cursor-pointer select-none text-right'
+                    className='cursor-pointer text-right select-none'
                     onClick={() => handleSort('tokens')}
                   >
                     {t('Daily Tokens')}
@@ -569,7 +604,7 @@ export function DetailsTable({
                 {isLoading ? (
                   Array.from({ length: 5 }).map((_, i) => (
                     <TableRow key={`sk-${i}`}>
-                      <TableCell colSpan={12}>
+                      <TableCell colSpan={13}>
                         <Skeleton className='h-5 w-full' />
                       </TableCell>
                     </TableRow>
@@ -577,7 +612,7 @@ export function DetailsTable({
                 ) : dailyRows.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={12}
+                      colSpan={13}
                       className='text-muted-foreground text-center'
                     >
                       {t('No data')}
@@ -586,7 +621,7 @@ export function DetailsTable({
                 ) : (
                   dailyRows.map((row) => (
                     <TableRow key={`${row.user_id}-${row.date}`}>
-                      <TableCell className='whitespace-nowrap font-medium'>
+                      <TableCell className='font-medium whitespace-nowrap'>
                         {row.date}
                       </TableCell>
                       <TableCell>{row.username}</TableCell>
@@ -606,6 +641,9 @@ export function DetailsTable({
                       </TableCell>
                       <TableCell className='text-right tabular-nums'>
                         ¥{(row.daily_credit_cny ?? 0).toFixed(2)}
+                      </TableCell>
+                      <TableCell className='text-right tabular-nums'>
+                        ¥{(row.daily_repayment_cny ?? 0).toFixed(2)}
                       </TableCell>
                       <TableCell className='text-right tabular-nums'>
                         {row.daily_tokens.toLocaleString()}
@@ -642,6 +680,9 @@ export function DetailsTable({
                     {t('Daily Credit (¥)')}
                   </TableHead>
                   <TableHead className='text-right'>
+                    {t('Daily Repayment (¥)')}
+                  </TableHead>
+                  <TableHead className='text-right'>
                     {t('Daily Tokens')}
                   </TableHead>
                   <TableHead className='text-right'>
@@ -653,7 +694,7 @@ export function DetailsTable({
                 {isLoading ? (
                   Array.from({ length: 5 }).map((_, i) => (
                     <TableRow key={`sk-${i}`}>
-                      <TableCell colSpan={13}>
+                      <TableCell colSpan={14}>
                         <Skeleton className='h-5 w-full' />
                       </TableCell>
                     </TableRow>
@@ -661,7 +702,7 @@ export function DetailsTable({
                 ) : singleDayRows.length === 0 ? (
                   <TableRow>
                     <TableCell
-                      colSpan={13}
+                      colSpan={14}
                       className='text-muted-foreground text-center'
                     >
                       {t('No data')}
@@ -670,7 +711,7 @@ export function DetailsTable({
                 ) : (
                   singleDayRows.map((row) => (
                     <TableRow key={`${row.user_id}-${row.date}`}>
-                      <TableCell className='whitespace-nowrap font-medium'>
+                      <TableCell className='font-medium whitespace-nowrap'>
                         {row.date}
                       </TableCell>
                       <TableCell>{row.username}</TableCell>
@@ -690,6 +731,9 @@ export function DetailsTable({
                       </TableCell>
                       <TableCell className='text-right tabular-nums'>
                         ¥{(row.daily_credit_cny ?? 0).toFixed(2)}
+                      </TableCell>
+                      <TableCell className='text-right tabular-nums'>
+                        ¥{(row.daily_repayment_cny ?? 0).toFixed(2)}
                       </TableCell>
                       <TableCell className='text-right tabular-nums'>
                         {row.daily_tokens.toLocaleString()}

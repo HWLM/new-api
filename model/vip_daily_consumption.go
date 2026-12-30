@@ -32,6 +32,7 @@ type VipDailyConsumption struct {
 	UserId         int     `json:"user_id" gorm:"index;uniqueIndex:uk_vip_daily_user_date,priority:1"`
 	Username       string  `json:"username" gorm:"type:varchar(64);default:''"`
 	StatDate       string  `json:"stat_date" gorm:"type:varchar(10);index;uniqueIndex:uk_vip_daily_user_date,priority:2"` // YYYY-MM-DD
+	CreditedQuota  int64   `json:"credited_quota" gorm:"default:0"`                                                       // 请求开始授信快照对应的净消耗，旧日默认0、不回填
 	Quota          int64   `json:"quota" gorm:"default:0"`                                                                // 当天消耗 quota（单位 = QuotaPerUnit / 美元）
 	RequestCount   int64   `json:"request_count" gorm:"default:0;column:request_count"`                                   // 当天请求次数
 	Tokens         int64   `json:"tokens" gorm:"default:0;column:tokens"`                                                 // 当天 prompt_tokens + completion_tokens 总和
@@ -60,7 +61,7 @@ func UpsertVipDailyConsumption(records []VipDailyConsumption) error {
 	}
 	return DB.Clauses(clause.OnConflict{
 		Columns:   []clause.Column{{Name: "user_id"}, {Name: "stat_date"}},
-		DoUpdates: clause.AssignmentColumns([]string{"quota", "request_count", "tokens", "username", "recharge_amount", "credit_amount", "gift_amount", "repayment_amount", "last_recharge_at", "last_consumed_at"}),
+		DoUpdates: clause.AssignmentColumns([]string{"quota", "credited_quota", "request_count", "tokens", "username", "recharge_amount", "credit_amount", "gift_amount", "repayment_amount", "last_recharge_at", "last_consumed_at"}),
 	}).Create(&records).Error
 }
 

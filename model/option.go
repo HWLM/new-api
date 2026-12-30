@@ -238,6 +238,12 @@ func validateOptionValue(key string, value string) error {
 	if key == pricingGroupTemplatesOptionKey {
 		return errors.New("请通过用户分组模板接口修改定价分组模板")
 	}
+	if key == CreditV5StartAtOptionKey {
+		return ValidateCreditV5StartAt(value)
+	}
+	if key == CreditV5MutationFrozenOptionKey {
+		return ValidateCreditV5MutationFrozen(value)
+	}
 	if key == operation_setting.ToolPriceOptionKey {
 		return operation_setting.ValidateToolPricesJSON(value)
 	}

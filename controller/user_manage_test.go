@@ -47,6 +47,14 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	return db
 }
 
+// setupManageUserTestDBEnabled 在 setupManageUserTestDB 基础上迁移 Option，供经 ManageUser 执行授信写入口的测试使用。
+func setupManageUserTestDBEnabled(t *testing.T) *gorm.DB {
+	t.Helper()
+	db := setupManageUserTestDB(t)
+	require.NoError(t, db.AutoMigrate(&model.Option{}))
+	return db
+}
+
 func performManageUserRequest(t *testing.T, body string) *httptest.ResponseRecorder {
 	t.Helper()
 	gin.SetMode(gin.TestMode)

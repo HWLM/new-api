@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/dto"
 	"github.com/QuantumNous/new-api/logger"
 	"github.com/QuantumNous/new-api/model"
+	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting"
 	"github.com/QuantumNous/new-api/setting/system_setting"
@@ -226,6 +227,20 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 					beforeQuota = &before
 					afterQuota = &after
 				}
+				other := map[string]interface{}{
+					"task_id": task.MjId,
+					"reason":  "构图失败",
+				}
+				if task.CreditSnapshotJSON != "" {
+					var snapshot relaycommon.CreditSnapshot
+					if err := common.UnmarshalJsonStr(task.CreditSnapshotJSON, &snapshot); err != nil {
+						logger.LogWarn(ctx, fmt.Sprintf("Midjourney credit snapshot decode failed: task=%s err=%v", task.MjId, err))
+					} else {
+						other[common.CreditSnapshotContextKey] = snapshot
+					}
+				} else {
+					logger.LogWarn(ctx, fmt.Sprintf("Midjourney task missing credit snapshot: task=%s", task.MjId))
+				}
 				model.RecordTaskBillingLog(model.RecordTaskBillingLogParams{
 					UserId:      task.UserId,
 					LogType:     model.LogTypeRefund,
@@ -235,10 +250,7 @@ func runMidjourneyTaskUpdateOnce(ctx context.Context, report func(processed, tot
 					Quota:       task.Quota,
 					BeforeQuota: beforeQuota,
 					AfterQuota:  afterQuota,
-					Other: map[string]interface{}{
-						"task_id": task.MjId,
-						"reason":  "构图失败",
-					},
+					Other:       other,
 				})
 			}
 		}

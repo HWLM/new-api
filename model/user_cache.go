@@ -1,8 +1,10 @@
 package model
 
 import (
+	"context"
 	"errors"
 	"fmt"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
@@ -90,6 +92,30 @@ func invalidateUserCache(userId int) error {
 // 供 controller 等上层包在用户状态变更（如禁用、删除、角色变更）后主动清理缓存。
 func InvalidateUserCache(userId int) error {
 	return invalidateUserCache(userId)
+}
+
+// InvalidateUserCachesByIDs 在批量改写用户配置（例如改名迁移 group_rate_limits）后
+// 提交后批量删除用户缓存，避免其他节点继续使用旧的按分组并发配置。
+func InvalidateUserCachesByIDs(userIds []int) error {
+	if len(userIds) == 0 || !common.RedisEnabled || common.RDB == nil {
+		return nil
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	pipe := common.RDB.Pipeline()
+	queued := 0
+	for _, userId := range compactInts(userIds) {
+		if userId <= 0 {
+			continue
+		}
+		pipe.Del(ctx, getUserCacheKey(userId))
+		queued++
+	}
+	if queued == 0 {
+		return nil
+	}
+	_, err := pipe.Exec(ctx)
+	return err
 }
 
 func populateUserCache(user User) error {

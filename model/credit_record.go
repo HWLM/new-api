@@ -30,6 +30,8 @@ import (
 const (
 	CreditRecordTypeCredit    = 1 // 授信：管理员「调整额度-授信」录入
 	CreditRecordTypeRepayment = 2 // 回款：客户还款登记，不改变用户额度
+	CreditRecordTypeSettle    = 3 // 同轮结清事件，金额为零
+	CreditRecordTypeDisposal  = 4 // 超额实收款的线下处置登记
 )
 
 // CreditRecord 授信 / 回款流水表。
@@ -44,14 +46,24 @@ const (
 // 与 logs 的关系：授信仍然会照常写一条 quota_type=授信 的 logs（额度变动需要审计），
 // 这张表是面向报表的冗余记录；回款只写这张表（不改额度，logs 不再写）。
 type CreditRecord struct {
-	Id     int `json:"id" gorm:"primaryKey"`
-	UserId int `json:"user_id" gorm:"index;index:idx_credit_records_user_type,priority:1"`
-	Type   int `json:"type" gorm:"index:idx_credit_records_user_type,priority:2"` // 1=授信 2=回款
+	Id         int     `json:"id" gorm:"primaryKey"`
+	UserId     int     `json:"user_id" gorm:"index;index:idx_credit_records_user_type,priority:1;uniqueIndex:idx_credit_records_user_business_type,priority:1;uniqueIndex:idx_credit_records_user_settle,priority:1;index:idx_credit_records_user_cycle,priority:1"`
+	Type       int     `json:"type" gorm:"index:idx_credit_records_user_type,priority:2;uniqueIndex:idx_credit_records_user_business_type,priority:3"` // 1=授信 2=回款 3=结清 4=处置
+	CycleNo    int     `json:"cycle_no" gorm:"not null;default:0;index:idx_credit_records_user_cycle,priority:2"`
+	BusinessNo *string `json:"business_no" gorm:"type:varchar(64);uniqueIndex:idx_credit_records_user_business_type,priority:2"`
+	SettleKey  *int    `json:"settle_key" gorm:"uniqueIndex:idx_credit_records_user_settle,priority:2"`
+	// AppliedAmount 为本单核销额；历史 NULL 按 amount 解释，不回填或舍入。
+	AppliedAmount *float64 `json:"applied_amount"`
+	ParentId      int      `json:"parent_id" gorm:"default:0"`
 	// Amount 操作金额（人民币 ¥）。正数为发生额（新增授信 / 登记回款），
 	// 负数为冲回：管理员「调整额度-减少」且类型=授信时写入负数，
 	// 于是所有 SUM(amount) 聚合天然得到净额，不需要各自再减一次。
 	Amount float64 `json:"amount"`
-	Remark string  `json:"remark" gorm:"type:text"`
+	// QuotaDelta 本行实际影响的额度（quota）：授信行为正数（实际授予额度），
+	// 冲回行为负数（实际冲回额度）；回款 / 结清 / 处置行为 0。
+	// 冲回按该轮 Σamount 与 Σquota_delta 的比例分摊，使额度口径绑定原授予时的价格与比例。
+	QuotaDelta int64  `json:"quota_delta" gorm:"default:0"`
+	Remark     string `json:"remark" gorm:"type:text"`
 	// OperatorId 执行操作的管理员 id；0 表示来源不可考（历史回填数据）。
 	OperatorId int   `json:"operator_id" gorm:"default:0"`
 	CreatedAt  int64 `json:"created_at" gorm:"autoCreateTime;index"`
@@ -62,6 +74,7 @@ type CreditAggregate struct {
 	UserId         int     `json:"user_id"`
 	TotalCredit    float64 `json:"total_credit"`
 	TotalRepayment float64 `json:"total_repayment"`
+	TotalApplied   float64 `json:"total_applied"`
 }
 
 // creditSumSelect 构造按 type 拆分的金额聚合 SELECT 片段，以及占位符参数。
@@ -69,11 +82,12 @@ type CreditAggregate struct {
 // CASE WHEN 是 SQL 标准语法，SQLite/MySQL/PostgreSQL 均支持。
 func creditSumSelect(withUserId bool) (string, []interface{}) {
 	expr := "COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0) AS total_credit, " +
-		"COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0) AS total_repayment"
+		"COALESCE(SUM(CASE WHEN type = ? THEN amount ELSE 0 END), 0) AS total_repayment, " +
+		"COALESCE(SUM(CASE WHEN type = ? THEN COALESCE(applied_amount, amount) ELSE 0 END), 0) AS total_applied"
 	if withUserId {
 		expr = "user_id, " + expr
 	}
-	return expr, []interface{}{CreditRecordTypeCredit, CreditRecordTypeRepayment}
+	return expr, []interface{}{CreditRecordTypeCredit, CreditRecordTypeRepayment, CreditRecordTypeRepayment}
 }
 
 // CreateCreditRecord 写入一条授信 / 回款流水。
@@ -128,10 +142,11 @@ func SumCreditInRange(startTs, endTs int64) (CreditAggregate, error) {
 
 // creditRecordRow 是授信 / 回款流水的原始行，供按时间分桶的聚合在 Go 侧使用。
 type creditRecordRow struct {
-	UserId    int
-	Type      int
-	Amount    float64
-	CreatedAt int64
+	UserId        int
+	Type          int
+	Amount        float64
+	AppliedAmount float64
+	CreatedAt     int64
 }
 
 // loadCreditRecordRows 取出 [startTs, endTs] 内的原始流水行。
@@ -152,7 +167,7 @@ func loadCreditRecordRows(startTs, endTs int64, userIds []int) ([]creditRecordRo
 		tx = tx.Where("user_id IN ?", userIds)
 	}
 	var rows []creditRecordRow
-	err := tx.Select("user_id, type, amount, created_at").Scan(&rows).Error
+	err := tx.Select("user_id, type, amount, COALESCE(applied_amount, amount) AS applied_amount, created_at").Scan(&rows).Error
 	return rows, err
 }
 
@@ -216,7 +231,34 @@ func SumCreditByUsers(userIds []int) (map[int]CreditAggregate, error) {
 	return result, nil
 }
 
-// SumCreditByUsersInRange 按用户聚合 [startTs, endTs] 内的授信 / 回款总额。
+// SumActiveCreditByUsers 按用户聚合其当前最大正轮的授信、实收回款与核销额。
+// 调用方应传入 GetActiveCreditedUserIds 的结果；查询仍复核无结清且未结清额大于零，
+// 避免在读取期间轮次状态变化后把历史轮或已结清轮混入 current 口径。
+func SumActiveCreditByUsers(userIds []int) (map[int]CreditAggregate, error) {
+	result := make(map[int]CreditAggregate)
+	if len(userIds) == 0 {
+		return result, nil
+	}
+	selectExpr, args := creditSumSelect(true)
+	tx := DB.Model(&CreditRecord{}).
+		Where("credit_records.user_id IN ?", userIds).
+		Where("credit_records.cycle_no > 0").
+		Where("credit_records.cycle_no = (SELECT MAX(latest.cycle_no) FROM credit_records AS latest WHERE latest.user_id = credit_records.user_id)")
+	var rows []CreditAggregate
+	if err := tx.Select(selectExpr, args...).
+		Group("credit_records.user_id, credit_records.cycle_no").
+		Having("SUM(CASE WHEN type = ? THEN 1 ELSE 0 END) = 0", CreditRecordTypeSettle).
+		Having("COALESCE(SUM(CASE WHEN type = ? THEN amount WHEN type = ? THEN -COALESCE(applied_amount, amount) ELSE 0 END), 0) > 0", CreditRecordTypeCredit, CreditRecordTypeRepayment).
+		Scan(&rows).Error; err != nil {
+		return nil, err
+	}
+	for _, r := range rows {
+		result[r.UserId] = r
+	}
+	return result, nil
+}
+
+// SumCreditByUsersInRange 按用户聚合 [startTs, endTs] 内的授信 / 回款总额.
 // userIds 语义同 SumCreditByUsers：nil 表示不限用户，长度 0 表示明确无匹配用户。
 func SumCreditByUsersInRange(startTs, endTs int64, userIds []int) (map[int]CreditAggregate, error) {
 	result := make(map[int]CreditAggregate)
@@ -245,6 +287,7 @@ type CreditDailyAggregate struct {
 	UserId         int     `json:"user_id"`
 	TotalCredit    float64 `json:"total_credit"`
 	TotalRepayment float64 `json:"total_repayment"`
+	TotalApplied   float64 `json:"total_applied"`
 }
 
 // SumCreditByUserDay 按 (用户, 天) 聚合 [startTs, endTs] 内的授信 / 回款，
@@ -269,6 +312,7 @@ func SumCreditByUserDay(startTs, endTs int64, userIds []int) ([]CreditDailyAggre
 			agg.TotalCredit += r.Amount
 		case CreditRecordTypeRepayment:
 			agg.TotalRepayment += r.Amount
+			agg.TotalApplied += r.AppliedAmount
 		}
 		totals[k] = agg
 	}
@@ -291,6 +335,7 @@ type CreditMonthlyAggregate struct {
 	UserId         int     `json:"user_id"`
 	TotalCredit    float64 `json:"total_credit"`
 	TotalRepayment float64 `json:"total_repayment"`
+	TotalApplied   float64 `json:"total_applied"`
 }
 
 // SumCreditByUserMonth 按 (用户, 月份) 聚合授信 / 回款，用于月度明细表。
@@ -316,6 +361,7 @@ func SumCreditByUserMonth(startTs, endTs int64, userIds []int) ([]CreditMonthlyA
 			agg.TotalCredit += r.Amount
 		case CreditRecordTypeRepayment:
 			agg.TotalRepayment += r.Amount
+			agg.TotalApplied += r.AppliedAmount
 		}
 		totals[k] = agg
 	}
@@ -374,6 +420,35 @@ func GetCreditedUserIds() ([]int, error) {
 		Group("user_id").
 		Having("COALESCE(SUM(amount), 0) > 0").
 		Pluck("user_id", &ids).Error
+	return ids, err
+}
+
+// activeCreditRounds 仅选择最大正轮次，结清事件不可被后续旧轮改额重开。
+// 单条查询读取轮次、核销与结清状态，避免多个读取间发生状态切换。
+func activeCreditRounds() *gorm.DB {
+	return DB.Model(&CreditRecord{}).
+		Where("cycle_no > 0").
+		Where("cycle_no = (SELECT MAX(latest.cycle_no) FROM credit_records AS latest WHERE latest.user_id = credit_records.user_id)").
+		Group("user_id, cycle_no").
+		Having("SUM(CASE WHEN type = ? THEN 1 ELSE 0 END) = 0", CreditRecordTypeSettle).
+		Having("COALESCE(SUM(CASE WHEN type = ? THEN amount WHEN type = ? THEN -COALESCE(applied_amount, amount) ELSE 0 END), 0) > 0", CreditRecordTypeCredit, CreditRecordTypeRepayment)
+}
+
+// GetActiveCreditSnapshot 返回当前未结清轮；历史未归轮和非授信用户返回 (0,false)。
+// 这是请求发生时的只读归因快照，不用于替代资金变更事务内的锁定与重算。
+func GetActiveCreditSnapshot(userId int) (cycleNo int, credited bool, err error) {
+	var cycles []int
+	err = activeCreditRounds().Where("user_id = ?", userId).Pluck("cycle_no", &cycles).Error
+	if err != nil || len(cycles) == 0 {
+		return 0, false, err
+	}
+	return cycles[0], true, nil
+}
+
+// GetActiveCreditedUserIds 返回当前已归轮且仍未结清的用户；不含历史 cycle_no=0。
+func GetActiveCreditedUserIds() ([]int, error) {
+	var ids []int
+	err := activeCreditRounds().Order("user_id").Pluck("user_id", &ids).Error
 	return ids, err
 }
 

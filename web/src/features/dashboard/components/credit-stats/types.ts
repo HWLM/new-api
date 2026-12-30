@@ -40,6 +40,7 @@ export type CreditSummarySortKey =
   | 'receivable'
 
 export type CreditSummaryFilter = {
+  view?: 'current'
   username?: string
   channel?: string[]
   sales?: string[]
@@ -58,6 +59,7 @@ export type CreditSummaryRow = {
   total_credit: number
   total_repayment: number
   outstanding: number
+  cumulative_consumption: number // 累计总消耗（全时间）= users.used_quota / QuotaPerUnit，不受授信轮限制
   total_consumption: number // 总授信消耗金额（全时间）
   receivable: number // 剩余应收金额 = 总授信消耗 - 总回款，不为负
 }
@@ -111,12 +113,21 @@ export type CreditMonthlyListResp = {
   summary_consumption: number
 }
 
-// 操作记录弹窗：授信记录 / 回款记录两个标签
-export type CreditRecordType = 'credit' | 'repayment'
+// 筛选参数使用字符串，流水行 type 使用后端数字枚举。
+export type CreditRecordType = 'credit' | 'repayment' | 'settle' | 'disposal'
 
 export type CreditRecordRow = {
+  id: number
+  type: 1 | 2 | 3 | 4
+  cycle_no: number
+  business_no: string | null
+  parent_id: number
+  applied_amount: number | null
+  settle_key: number | null
+  pending_amount: number
+  method?: string
   created_at: number // unix 秒
-  quota_type: string // 授信 / 回款
+  quota_type: string
   amount: number
   remark: string
 }
@@ -140,9 +151,17 @@ export type CreditRecordsFilter = {
 // 回款弹窗提交体
 export type CreditRepaymentPayload = {
   user_id: number
+  business_no: string
   amount: number
   remark?: string
 }
+
+export type CreditDisposalPayload = CreditRepaymentPayload & {
+  disposal_no: string
+  method?: string
+}
+
+export type CreditMutationResult = { id: number }
 
 // 卡片明细弹窗
 export type AmountDetailRow = {

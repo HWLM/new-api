@@ -665,6 +665,98 @@ func createLog(log *Log) error {
 	return LOG_DB.Create(log).Error
 }
 
+// creditLogOther 提取内部快照字段，持久化的 Other 保留其余业务字段。
+func creditLogOther(other map[string]interface{}) (string, interface{}, bool) {
+	snapshot, hasSnapshotField := other[common.CreditSnapshotContextKey]
+	failedValue, hasFailedField := other["credit_snapshot_capture_failed"]
+	failed, _ := failedValue.(bool)
+	if !hasSnapshotField && !hasFailedField {
+		return common.MapToJsonStr(other), nil, false
+	}
+	cleaned := make(map[string]interface{}, len(other))
+	for key, value := range other {
+		if key != common.CreditSnapshotContextKey && key != "credit_snapshot_capture_failed" {
+			cleaned[key] = value
+		}
+	}
+	return common.MapToJsonStr(cleaned), snapshot, failed
+}
+
+// createCreditLog 的归轮仅使用请求开始快照，当前授信状态只用于缺失告警。
+func createCreditLog(log *Log, value interface{}, captureFailed bool) error {
+	var snapshot struct {
+		CycleNo       int  `json:"cycle_no"`
+		Credited      bool `json:"credited"`
+		CaptureFailed bool `json:"capture_failed"`
+	}
+	hasSnapshot := false
+	if value != nil {
+		if data, err := common.Marshal(value); err == nil {
+			hasSnapshot = common.Unmarshal(data, &snapshot) == nil
+		}
+	}
+	captureFailed = captureFailed || snapshot.CaptureFailed
+	hasSnapshot = hasSnapshot && !captureFailed && (!snapshot.Credited || snapshot.CycleNo > 0)
+	isNetQuota := log.Type == LogTypeConsume || log.Type == LogTypeRefund
+	if !hasSnapshot && !captureFailed && isNetQuota && log.Quota != 0 {
+		_, credited, err := GetActiveCreditSnapshot(log.UserId)
+		if err != nil {
+			common.SysError(fmt.Sprintf("CREDIT_SNAPSHOT_CHECK_FAILED: user %d: %s", log.UserId, err.Error()))
+		} else if credited {
+			common.SysError(fmt.Sprintf("CREDIT_SNAPSHOT_MISSING: user %d request %s", log.UserId, log.RequestId))
+		}
+	}
+	if !hasSnapshot || !snapshot.Credited || !isNetQuota {
+		return createLog(log)
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		common.SysLog("CREDIT_SNAPSHOT_UNSUPPORTED: CH 不支持当前授信侧表方案，需另行方案")
+		return createLog(log)
+	}
+	ensureLogRequestId(log)
+	write := func(tx *gorm.DB) error {
+		if err := tx.Create(log).Error; err != nil {
+			return err
+		}
+		quota := log.Quota
+		if log.Type == LogTypeRefund {
+			quota = -quota
+		}
+		return tx.Create(&CreditLogSnapshot{
+			LogId: log.Id, RequestId: log.RequestId, UserId: log.UserId,
+			CycleNo: snapshot.CycleNo, Quota: quota, CreatedAt: log.CreatedAt,
+		}).Error
+	}
+	if !common.UsingLogDatabase(common.DatabaseTypeSQLite) {
+		return LOG_DB.Transaction(write)
+	}
+	var err error
+	for attempt := 0; attempt < 3; attempt++ {
+		// 回滚后的自增 id 不能带入下一次新事务。
+		log.Id = 0
+		err = LOG_DB.Connection(func(conn *gorm.DB) error {
+			var previousTimeout int
+			if err := conn.Session(&gorm.Session{NewDB: true}).Raw("PRAGMA busy_timeout").Scan(&previousTimeout).Error; err != nil {
+				return err
+			}
+			if err := conn.Session(&gorm.Session{NewDB: true}).Exec("PRAGMA busy_timeout = 5000").Error; err != nil {
+				return err
+			}
+			defer conn.Session(&gorm.Session{NewDB: true}).Exec(fmt.Sprintf("PRAGMA busy_timeout = %d", previousTimeout))
+			// 首条语句即写日志，避免先读后写的 SQLite 锁升级。
+			return conn.Transaction(write)
+		})
+		var coded interface{ Code() int }
+		if err == nil || !errors.As(err, &coded) || (coded.Code()&0xff != 5 && coded.Code()&0xff != 6) {
+			return err
+		}
+		if attempt < 2 {
+			time.Sleep(time.Duration(attempt+1) * 10 * time.Millisecond)
+		}
+	}
+	return err
+}
+
 // RefundStatusRow 是 LookupRefundStatusByRequestIDs 返回的最小字段集合，
 // 只暴露对账所需字段，避免把 prompt 内容 / username / ip 等敏感字段带出。
 // Other 会保留原始 JSON 字符串；调用方用 gjson 提取 refund_reason 或其他字段。
@@ -1162,7 +1254,19 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 	requestId := c.GetString(common.RequestIdKey)
 	upstreamRequestId := c.GetString(common.UpstreamRequestIdKey)
 	createdAt := common.GetTimestamp()
-	otherStr := common.MapToJsonStr(params.Other)
+	otherStr, snapshot, captureFailed := creditLogOther(params.Other)
+	if value, ok := c.Get(common.CreditSnapshotContextKey); ok {
+		snapshot = value
+	} else if c.Request != nil {
+		if value := c.Request.Context().Value(common.CreditSnapshotContextKey); value != nil {
+			snapshot = value
+		}
+	}
+	captureFailed = captureFailed || c.GetBool("credit_snapshot_capture_failed")
+	if c.Request != nil {
+		failed, _ := c.Request.Context().Value("credit_snapshot_capture_failed").(bool)
+		captureFailed = captureFailed || failed
+	}
 	// 判断是否需要记录 IP
 	needRecordIp := false
 	if settingMap, err := GetUserSetting(userId, false); err == nil {
@@ -1200,7 +1304,7 @@ func RecordConsumeLog(c *gin.Context, userId int, params RecordConsumeLogParams)
 		// 直接从同一个 map 算出缓存 token 落列，不重复解析 otherStr。
 		ClaudeCacheTokens: ClaudeCacheTokensFromOtherMap(params.Other),
 	}
-	err := createLog(log)
+	err := createCreditLog(log, snapshot, captureFailed)
 	if err != nil {
 		logger.LogError(c, "failed to record log: "+err.Error())
 	}
@@ -1255,6 +1359,7 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		}
 	}
 	createdAt := common.GetTimestamp()
+	otherStr, snapshot, captureFailed := creditLogOther(params.Other)
 	log := &Log{
 		UserId:      params.UserId,
 		Username:    username,
@@ -1269,11 +1374,11 @@ func RecordTaskBillingLog(params RecordTaskBillingLogParams) {
 		ChannelId:   params.ChannelId,
 		TokenId:     params.TokenId,
 		Group:       params.Group,
-		Other:       common.MapToJsonStr(params.Other),
+		Other:       otherStr,
 		// 任务日志同样可能有 Claude 语义的缓存字段；没有就是 0。
 		ClaudeCacheTokens: ClaudeCacheTokensFromOtherMap(params.Other),
 	}
-	err := createLog(log)
+	err := createCreditLog(log, snapshot, captureFailed)
 	if err != nil {
 		common.SysLog("failed to record task billing log: " + err.Error())
 	}
@@ -2081,12 +2186,64 @@ func CountOldLog(ctx context.Context, targetTimestamp int64) (int64, error) {
 	return total, nil
 }
 
-func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (int64, error) {
+// DeleteOldCreditSnapshotBatch 与日志保留窗一致；按主键批删以兼容三种数据库的 LIMIT 行为。
+func DeleteOldCreditSnapshotBatch(ctx context.Context, targetTimestamp int64, limit int) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return 0, nil
+	}
+	if limit <= 0 {
+		limit = 100
+	}
+	var ids []int
+	if err := LOG_DB.WithContext(ctx).Model(&CreditLogSnapshot{}).
+		Where("created_at < ?", targetTimestamp).Order("created_at, id").Limit(limit).Pluck("id", &ids).Error; err != nil {
+		return 0, err
+	}
+	if len(ids) == 0 {
+		return 0, nil
+	}
+	result := LOG_DB.WithContext(ctx).Where("id IN ? AND created_at < ?", ids, targetTimestamp).Delete(&CreditLogSnapshot{})
+	return result.RowsAffected, result.Error
+}
+
+// DeleteCreditSnapshotsByLogIds 按已删除日志的 id 清理对应授信侧行；ClickHouse 不维护侧表，直接跳过。
+// 可选传入保留窗 cutoff 时只删除 created_at < cutoff 的侧行，保留窗内的行不动。
+func DeleteCreditSnapshotsByLogIds(ctx context.Context, logIds []int, cutoff ...int64) (int64, error) {
+	if err := ctx.Err(); err != nil {
+		return 0, err
+	}
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) || len(logIds) == 0 {
+		return 0, nil
+	}
+	tx := LOG_DB.WithContext(ctx).Where("log_id IN ?", logIds)
+	if len(cutoff) > 0 && cutoff[0] > 0 {
+		tx = tx.Where("created_at < ?", cutoff[0])
+	}
+	result := tx.Delete(&CreditLogSnapshot{})
+	return result.RowsAffected, result.Error
+}
+
+// EnsureCreditLogSnapshotTableReady 清理任务删除日志前确认授信侧表可用，避免侧表缺失时日志已删而侧行无法清理。
+func EnsureCreditLogSnapshotTableReady() error {
+	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
+		return nil
+	}
+	if !LOG_DB.Migrator().HasTable(&CreditLogSnapshot{}) {
+		return fmt.Errorf("credit_log_snapshot table is missing")
+	}
+	return nil
+}
+
+// DeleteOldLogBatch 删除一批过期日志并返回被删日志 id（ClickHouse 走单次 mutation，不返回 id）。
+func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (int64, []int, error) {
 	if limit <= 0 {
 		limit = 100
 	}
 	if nil != ctx.Err() {
-		return 0, ctx.Err()
+		return 0, nil, ctx.Err()
 	}
 
 	if common.UsingLogDatabase(common.DatabaseTypeClickHouse) {
@@ -2096,23 +2253,39 @@ func DeleteOldLogBatch(ctx context.Context, targetTimestamp int64, limit int) (i
 		// count lets the caller's progress loop complete in one pass.
 		total, err := CountOldLog(ctx, targetTimestamp)
 		if err != nil {
-			return 0, err
+			return 0, nil, err
 		}
 		if total == 0 {
-			return 0, nil
+			return 0, nil, nil
 		}
 		if err := LOG_DB.WithContext(ctx).Exec(
 			"ALTER TABLE logs DELETE WHERE created_at < ? SETTINGS mutations_sync = 1",
 			targetTimestamp,
 		).Error; err != nil {
-			return 0, err
+			return 0, nil, err
 		}
-		return total, nil
+		return total, nil, nil
 	}
 
-	result := LOG_DB.WithContext(ctx).Where("created_at < ?", targetTimestamp).Limit(limit).Delete(&Log{})
-	if nil != result.Error {
-		return 0, result.Error
+	var deleted int64
+	var ids []int
+	err := LOG_DB.WithContext(ctx).Transaction(func(tx *gorm.DB) error {
+		if err := tx.Model(&Log{}).Where("created_at < ?", targetTimestamp).
+			Order("id").Limit(limit).Pluck("id", &ids).Error; err != nil {
+			return err
+		}
+		if len(ids) == 0 {
+			return nil
+		}
+		result := tx.Where("id IN ? AND created_at < ?", ids, targetTimestamp).Delete(&Log{})
+		if result.Error != nil {
+			return result.Error
+		}
+		deleted = result.RowsAffected
+		return nil
+	})
+	if err != nil {
+		return 0, nil, err
 	}
-	return result.RowsAffected, nil
+	return deleted, ids, nil
 }

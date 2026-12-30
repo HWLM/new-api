@@ -4,6 +4,8 @@ Copyright (C) 2023-2026 QuantumNous
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useEffect, useState } from 'react'
+import { zodResolver } from '@hookform/resolvers/zod'
+import { useForm } from 'react-hook-form'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 import { Button } from '@/components/ui/button'
@@ -14,13 +16,16 @@ import {
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
+import { Field, FieldError, FieldGroup, FieldLabel } from '@/components/ui/field'
 import { Input } from '@/components/ui/input'
-import { Label } from '@/components/ui/label'
 import { Textarea } from '@/components/ui/textarea'
 import { createCreditRepayment } from './api'
-
-// 单笔回款金额上限，与后端 maxCreditRepaymentAmount 对齐。
-const MAX_REPAYMENT_AMOUNT = 1e9
+import { getCreditMutationErrorMessage } from './lib/credit-mutation-error'
+import { newRepaymentKey } from './lib/repayment-key'
+import {
+  repaymentFormSchema,
+  type RepaymentFormValues,
+} from './lib/repayment-schema'
 
 export type RepaymentTarget = {
   user_id: number
@@ -39,48 +44,40 @@ export function RepaymentDialog({
   onSuccess: () => void
 }) {
   const { t } = useTranslation()
-  const [amount, setAmount] = useState('')
-  const [remark, setRemark] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [repaymentKey, setRepaymentKey] = useState(() => newRepaymentKey())
+  const form = useForm<RepaymentFormValues>({
+    resolver: zodResolver(repaymentFormSchema),
+    defaultValues: { amount: '', remark: '' },
+  })
+
+  const resetForm = form.reset
 
   useEffect(() => {
     if (target) {
-      setAmount('')
-      setRemark('')
+      resetForm({ amount: '', remark: '' })
+      setRepaymentKey(newRepaymentKey())
     }
-  }, [target])
+  }, [resetForm, target])
 
-  const submit = async () => {
+  const submit = async (values: RepaymentFormValues) => {
     if (!target) return
-    const value = Number.parseFloat(amount)
-    if (!Number.isFinite(value) || value <= 0) {
-      toast.error(t('Please enter repayment amount'))
-      return
-    }
-    if (value > MAX_REPAYMENT_AMOUNT) {
-      toast.error(t('Repayment amount is too large'))
-      return
-    }
-    setLoading(true)
     try {
       await createCreditRepayment({
         user_id: target.user_id,
-        amount: value,
-        remark: remark.trim(),
+        business_no: repaymentKey,
+        amount: Number(values.amount),
+        remark: values.remark.trim(),
       })
       toast.success(t('Repayment recorded successfully'))
       onSuccess()
       onOpenChange(false)
-    } catch (e) {
+    } catch (error) {
       toast.error(
-        e instanceof Error ? e.message : t('Failed to record repayment')
+        getCreditMutationErrorMessage(error, 'Failed to record repayment', t)
       )
-    } finally {
-      setLoading(false)
     }
   }
 
-  // 客户展示成「用户名（简称）」，简称缺失时只显示用户名
   let userLabel = ''
   if (target) {
     userLabel = target.display_name
@@ -95,60 +92,67 @@ export function RepaymentDialog({
           <DialogTitle>{t('Repayment')}</DialogTitle>
         </DialogHeader>
 
-        <div className='space-y-4'>
-          <div className='text-sm'>
-            <span className='text-muted-foreground'>{t('User')}: </span>
-            {userLabel}
-          </div>
-          <div className='text-sm'>
-            <span className='text-muted-foreground'>
-              {t('Outstanding Credit')}:{' '}
-            </span>
-            <span className='tabular-nums'>
-              {(target?.outstanding ?? 0).toFixed(2)}
-            </span>
-          </div>
-
-          <div className='space-y-2'>
-            <Label htmlFor='repayment-amount'>
-              <span className='text-destructive'>*</span>
-              {t('Repayment Amount')}
-            </Label>
-            <Input
-              id='repayment-amount'
-              type='number'
-              min='0'
-              step='0.01'
-              value={amount}
-              onChange={(e) => setAmount(e.target.value)}
-              placeholder={t('Please enter')}
-            />
+        <form onSubmit={form.handleSubmit(submit)} className='space-y-4'>
+          <div className='space-y-2 text-sm'>
+            <div>
+              <span className='text-muted-foreground'>{t('User')}: </span>
+              {userLabel}
+            </div>
+            <div>
+              <span className='text-muted-foreground'>
+                {t('Outstanding Credit')}:{' '}
+              </span>
+              <span className='tabular-nums'>
+                {(target?.outstanding ?? 0).toFixed(2)}
+              </span>
+            </div>
           </div>
 
-          <div className='space-y-2'>
-            <Label htmlFor='repayment-remark'>{t('Remark')}</Label>
-            <Textarea
-              id='repayment-remark'
-              value={remark}
-              onChange={(e) => setRemark(e.target.value)}
-              placeholder={t('Please enter')}
-              rows={3}
-            />
-          </div>
-        </div>
+          <FieldGroup className='gap-3'>
+            <Field data-invalid={Boolean(form.formState.errors.amount)}>
+              <FieldLabel htmlFor='repayment-amount'>
+                <span className='text-destructive'>*</span>
+                {t('Repayment Amount')}
+              </FieldLabel>
+              <Input
+                id='repayment-amount'
+                type='number'
+                min='0'
+                step='0.01'
+                aria-invalid={Boolean(form.formState.errors.amount)}
+                {...form.register('amount')}
+              />
+              <FieldError>
+                {form.formState.errors.amount?.message
+                  ? t(form.formState.errors.amount.message)
+                  : undefined}
+              </FieldError>
+            </Field>
 
-        <DialogFooter>
-          <Button
-            variant='outline'
-            onClick={() => onOpenChange(false)}
-            disabled={loading}
-          >
-            {t('Cancel')}
-          </Button>
-          <Button onClick={submit} disabled={loading}>
-            {t('Confirm')}
-          </Button>
-        </DialogFooter>
+            <Field>
+              <FieldLabel htmlFor='repayment-remark'>{t('Remark')}</FieldLabel>
+              <Textarea
+                id='repayment-remark'
+                rows={3}
+                {...form.register('remark')}
+              />
+            </Field>
+          </FieldGroup>
+
+          <DialogFooter>
+            <Button
+              type='button'
+              variant='outline'
+              onClick={() => onOpenChange(false)}
+              disabled={form.formState.isSubmitting}
+            >
+              {t('Cancel')}
+            </Button>
+            <Button type='submit' disabled={form.formState.isSubmitting}>
+              {t('Confirm')}
+            </Button>
+          </DialogFooter>
+        </form>
       </DialogContent>
     </Dialog>
   )

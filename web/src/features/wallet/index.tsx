@@ -25,6 +25,7 @@ import { useSystemConfig } from '@/hooks/use-system-config'
 import { getSelf } from '@/lib/api'
 
 import { AffiliateRewardsCard } from './components/affiliate-rewards-card'
+import { CreditStatementCard } from './components/credit-statement-card'
 import { BillingHistoryDialog } from './components/dialogs/billing-history-dialog'
 import { CreemConfirmDialog } from './components/dialogs/creem-confirm-dialog'
 import { PaymentConfirmDialog } from './components/dialogs/payment-confirm-dialog'
@@ -295,6 +296,8 @@ export function Wallet(props: WalletProps) {
               loading={userLoading}
               onViewQuotaHistory={() => setQuotaHistoryOpen(true)}
             />
+
+            <CreditStatementCard />
 
             <div
               className={
