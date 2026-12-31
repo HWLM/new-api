@@ -1295,7 +1295,7 @@ func updateAdminPermissionsForUserInTx(c *gin.Context, tx *gorm.DB, userID int, 
 type ManageRequest struct {
 	Id     int    `json:"id"`
 	Action string `json:"action"`
-	Value  int    `json:"value"`
+	Value  int64  `json:"value"`
 	Mode   string `json:"mode"`
 
 	// 以下三个字段供 action=add_quota 的 add / subtract 模式使用。
@@ -1307,11 +1307,35 @@ type ManageRequest struct {
 	Ratio          float64 `json:"ratio,omitempty"`           // 充值比例（0.1 ~ 100），仅 add 模式使用
 	// QuotaDeltaTarget 仅授信 subtract（TOKENS 展示模式）使用：以授予额度（token/quota）为权威的冲回目标。
 	// 缺省或 <=0 表示按 RechargeAmount（元）分摊；提供时金额由服务端按原授予基线反算，不再取整到元。
-	QuotaDeltaTarget *int `json:"quota_delta_target,omitempty"`
+	QuotaDeltaTarget *int64 `json:"quota_delta_target,omitempty"`
 
 	// Remark 仅 action=add_quota 使用：管理员为本次额度调整录入的备注，
 	// 会追加到日志 content 中并写入 Other.admin_info.remark，供管理员在记录详情中查看。
 	Remark string `json:"remark,omitempty"`
+}
+
+func adminQuotaLimit() int64 {
+	limit := common.MaxAdminQuota
+	if maxInt := int64(^uint(0) >> 1); limit > maxInt {
+		limit = maxInt
+	}
+	return limit
+}
+
+func adminQuotaInRange(quota int64) bool {
+	limit := adminQuotaLimit()
+	return quota >= -limit && quota <= limit
+}
+
+func adminQuotaChangeAllowed(current, delta int64) bool {
+	limit := adminQuotaLimit()
+	if current < -limit || current > limit || delta < -limit || delta > limit {
+		return false
+	}
+	if delta > 0 {
+		return current <= limit-delta
+	}
+	return current >= -limit-delta
 }
 
 const manageQuotaRemarkMaxLen = 500
@@ -1328,7 +1352,7 @@ const creditAmountTolerance = 1e-9
 // 回调可能被 SQLite 重试；缓存和审计由调用方在提交后处理。
 // amount<0 或 targetQuota>0 表示冲回：targetQuota>0 时以授予额度（token/quota）为权威目标，
 // 否则以金额（元，amount 的绝对值）为权威；返回本次实际额度变动（appliedDelta）与实际金额（appliedAmount，正数元）。
-func changeUserCreditQuota(userId, quotaDelta int, amount float64, targetQuota int, operatorId int, remark string) (beforeQuota, cycleNo, appliedDelta int, appliedAmount float64, err error) {
+func changeUserCreditQuota(userId int, quotaDelta int64, amount float64, targetQuota int64, operatorId int, remark string) (beforeQuota int64, cycleNo int, appliedDelta int64, appliedAmount float64, err error) {
 	err = model.RunCreditTransaction(userId, func(tx *gorm.DB) error {
 		round, err := model.GetCreditRoundInTx(tx, userId)
 		if err != nil {
@@ -1354,15 +1378,15 @@ func changeUserCreditQuota(userId, quotaDelta int, amount float64, targetQuota i
 				return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
 			}
 			// 该轮剩余可冲回的授予额度 R（按 Σamount / Σquota_delta 折算）。
-			var remainingQuota int
+			var remainingQuota int64
 			if round.TotalQuota > 0 {
-				quota, clamp := common.QuotaRoundChecked((round.Outstanding / round.TotalCredit) * float64(round.TotalQuota))
-				if clamp != nil || quota < 0 {
+				quota, err := common.QuotaRoundInt64Checked((round.Outstanding / round.TotalCredit) * float64(round.TotalQuota))
+				if err != nil || quota < 0 {
 					return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
 				}
 				remainingQuota = quota
 			}
-			var reversalQuota int
+			var reversalQuota int64
 			reversalAmount := -amount
 			if targetQuota > 0 {
 				// A1：以授予额度为权威目标；金额由原授予基线反算（不取整到元）。
@@ -1380,8 +1404,8 @@ func changeUserCreditQuota(userId, quotaDelta int, amount float64, targetQuota i
 					return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
 				}
 				if round.TotalQuota > 0 {
-					quota, clamp := common.QuotaRoundChecked((-amount / round.TotalCredit) * float64(round.TotalQuota))
-					if clamp != nil || quota < 0 {
+					quota, err := common.QuotaRoundInt64Checked((-amount / round.TotalCredit) * float64(round.TotalQuota))
+					if err != nil || quota < 0 {
 						return &creditWriteError{http.StatusBadRequest, "CREDIT_REVERSAL_EXCEED", fmt.Sprintf("冲回金额超过当前可冲回上限 %v", round.Outstanding)}
 					}
 					reversalQuota = quota
@@ -1411,7 +1435,10 @@ func changeUserCreditQuota(userId, quotaDelta int, amount float64, targetQuota i
 		if err := tx.Select("id", "quota").First(&current, userId).Error; err != nil {
 			return err
 		}
-		beforeQuota = current.Quota
+		beforeQuota = int64(current.Quota)
+		if !adminQuotaChangeAllowed(beforeQuota, quotaDelta) {
+			return &creditWriteError{http.StatusBadRequest, "CREDIT_QUOTA_LIMIT", "调整后的额度超出管理员人工调整上限"}
+		}
 		totalExpr := gorm.Expr("CASE WHEN total_quota IS NULL THEN NULL ELSE total_quota + ? END", quotaDelta)
 		if quotaDelta < 0 {
 			totalExpr = gorm.Expr("CASE WHEN total_quota IS NULL THEN NULL WHEN total_quota + ? < 0 THEN 0 ELSE total_quota + ? END", quotaDelta, quotaDelta)
@@ -1423,7 +1450,7 @@ func changeUserCreditQuota(userId, quotaDelta int, amount float64, targetQuota i
 		}
 		if err := model.CreateCreditRecordInTx(tx, &model.CreditRecord{
 			UserId: userId, Type: model.CreditRecordTypeCredit, CycleNo: cycleNo,
-			Amount: recordAmount, QuotaDelta: int64(quotaDelta), OperatorId: operatorId, Remark: remark,
+			Amount: recordAmount, QuotaDelta: quotaDelta, OperatorId: operatorId, Remark: remark,
 		}); err != nil {
 			return err
 		}
@@ -1465,22 +1492,40 @@ func ManageUser(c *gin.Context) {
 		})
 		return
 	}
-	// 授信参数及缺失类型必须在事务门禁前拒绝；不影响合法非授信调整。
-	if req.Action == "add_quota" && (req.Mode == "add" || req.Mode == "subtract") {
-		invalid := req.Mode == "add" && !slices.Contains(model.ManageQuotaAddTypes(), req.QuotaType)
-		if req.QuotaType == model.QuotaTypeCredit {
-			invalid = invalid || math.IsNaN(req.RechargeAmount) || math.IsInf(req.RechargeAmount, 0)
-			if req.Mode == "add" {
-				invalid = invalid || req.RechargeAmount <= 0 ||
-					math.IsNaN(req.Ratio) || math.IsInf(req.Ratio, 0) || req.Ratio < manageQuotaRatioMin || req.Ratio > manageQuotaRatioMax
+	// 管理端人工调整使用 64 位安全范围；参数及缺失类型必须在事务门禁前拒绝，
+	// 不影响合法的非授信调整。
+	if req.Action == "add_quota" {
+		invalid := false
+		switch req.Mode {
+		case "add":
+			invalid = !slices.Contains(model.ManageQuotaAddTypes(), req.QuotaType)
+			invalid = invalid || math.IsNaN(req.RechargeAmount) || math.IsInf(req.RechargeAmount, 0) || req.RechargeAmount <= 0
+			invalid = invalid || math.IsNaN(req.Ratio) || math.IsInf(req.Ratio, 0) ||
+				req.Ratio < manageQuotaRatioMin || req.Ratio > manageQuotaRatioMax
+		case "subtract":
+			invalid = !adminQuotaInRange(req.Value)
+			if req.QuotaType == "" {
+				invalid = invalid || req.Value <= 0
 			} else {
-				// A1：TOKENS 冲回传 quota_delta_target（授予额度为权威），此时不要求金额 > 0；
-				// 但负数金额一律非法（C：target 路径同样拒绝）。
-				targetProvided := req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget > 0
-				invalid = invalid || (req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget < 0) ||
-					(targetProvided && req.RechargeAmount < 0) ||
-					(!targetProvided && req.RechargeAmount <= 0)
+				invalid = invalid || !slices.Contains(model.ManageQuotaSubtractTypes(), req.QuotaType)
+				if req.QuotaType == model.QuotaTypeCredit {
+					// A1：TOKENS 冲回传 quota_delta_target（授予额度为权威），此时不要求金额 > 0；
+					// 但负数金额一律非法（C：target 路径同样拒绝）。
+					targetProvided := req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget > 0
+					invalid = invalid || math.IsNaN(req.RechargeAmount) || math.IsInf(req.RechargeAmount, 0)
+					invalid = invalid || (req.QuotaDeltaTarget != nil &&
+						(!adminQuotaInRange(*req.QuotaDeltaTarget) || *req.QuotaDeltaTarget < 0))
+					invalid = invalid || (targetProvided && req.RechargeAmount < 0) ||
+						(!targetProvided && req.RechargeAmount <= 0)
+				} else {
+					invalid = invalid || math.IsNaN(req.RechargeAmount) || math.IsInf(req.RechargeAmount, 0) ||
+						req.Value <= 0 || req.RechargeAmount <= 0
+				}
 			}
+		case "override":
+			invalid = !adminQuotaInRange(req.Value)
+		default:
+			invalid = true
 		}
 		if invalid {
 			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": common.TranslateMessage(c, i18n.MsgInvalidParams)})
@@ -1574,7 +1619,7 @@ func ManageUser(c *gin.Context) {
 			remarkSuffix = fmt.Sprintf("，备注：%s", remark)
 		}
 		// R-008 F：授信冲回成功时把事务内实际冲回的额度/金额回传给前端（正数）。
-		creditAppliedQuota := 0
+		creditAppliedQuota := int64(0)
 		creditAppliedAmount := 0.0
 		hasCreditApplied := false
 		switch req.Mode {
@@ -1604,9 +1649,10 @@ func ManageUser(c *gin.Context) {
 				}
 				divisor *= localPrice
 			}
-			// 后端权威换算，使用集中饱和工具避免浮点结果转 int 溢出回绕。
-			quotaValue, quotaClamp := common.QuotaRoundChecked((req.RechargeAmount / divisor) * common.QuotaPerUnit)
-			if quotaClamp != nil {
+			// 管理员人工调整使用 64 位安全换算；超过 int32 但仍在
+			// MaxAdminQuota 内的金额按旧系统体验一次入账。
+			quotaValue, err := common.QuotaRoundInt64Checked((req.RechargeAmount / divisor) * common.QuotaPerUnit)
+			if err != nil {
 				common.ApiErrorI18n(c, i18n.MsgInvalidParams)
 				return
 			}
@@ -1614,7 +1660,11 @@ func ManageUser(c *gin.Context) {
 				common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
 				return
 			}
-			oldQuota := user.Quota
+			oldQuota := int64(user.Quota)
+			if quotaValue > adminQuotaLimit() || !adminQuotaChangeAllowed(oldQuota, quotaValue) {
+				common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+				return
+			}
 			if req.QuotaType == model.QuotaTypeCredit {
 				oldQuota, _, _, _, err = changeUserCreditQuota(user.Id, quotaValue, req.RechargeAmount, 0, c.GetInt("id"), remark)
 				if err != nil {
@@ -1633,25 +1683,25 @@ func ManageUser(c *gin.Context) {
 			rechargeAfterRatioAmount := req.RechargeAmount / divisor
 			logMsg := fmt.Sprintf("管理员%s用户额度 %s（页面输入金额 %.2f ¥，比例 %.2f，余额 %s → %s）%s",
 				actionVerb,
-				logger.LogQuota(quotaValue),
+				logger.LogQuota64(quotaValue),
 				req.RechargeAmount, req.Ratio,
-				logger.LogQuota(oldQuota), logger.LogQuota(oldQuota+quotaValue),
+				logger.LogQuota64(oldQuota), logger.LogQuota64(oldQuota+quotaValue),
 				remarkSuffix)
 			if appliesLocalPrice {
 				logMsg = fmt.Sprintf("管理员%s用户额度 %s（页面输入金额 %.2f ¥，比例 %.2f，价格 %.2f，余额 %s → %s）%s",
 					actionVerb,
-					logger.LogQuota(quotaValue),
+					logger.LogQuota64(quotaValue),
 					req.RechargeAmount, req.Ratio, localPrice,
-					logger.LogQuota(oldQuota), logger.LogQuota(oldQuota+quotaValue),
+					logger.LogQuota64(oldQuota), logger.LogQuota64(oldQuota+quotaValue),
 					remarkSuffix)
 			}
-			beforeQuota := int64(oldQuota)
-			afterQuota := int64(oldQuota + quotaValue)
+			beforeQuota := oldQuota
+			afterQuota := oldQuota + quotaValue
 			model.RecordManageLog(user.Id, logMsg,
 				model.OperationTypeQuota, req.QuotaType, quotaValue, adminInfo,
 				&rechargeInputAmount, &rechargeAfterRatioAmount, &beforeQuota, &afterQuota)
 			recordManageAuditFor(c, user.Id, "user.quota_add", map[string]interface{}{
-				"quota": logger.LogQuota(quotaValue),
+				"quota": logger.LogQuota64(quotaValue),
 			})
 		case "subtract":
 			// 带类型的减少：登记来源分类，并在 logs 写一条金额为负的记录，
@@ -1674,17 +1724,18 @@ func ManageUser(c *gin.Context) {
 					common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
 					return
 				}
-				oldQuota := user.Quota
+				oldQuota := int64(user.Quota)
 				appliedQuota := req.Value
 				appliedAmount := req.RechargeAmount
 				if req.QuotaType == model.QuotaTypeCredit {
 					// 冲回绑定原授予额度：服务端在事务内按该轮 Σamount / Σquota_delta 分摊；
 					// TOKENS 展示模式传 quota_delta_target（授予额度为权威），其余以金额（元）为权威。
-					targetQuota := 0
+					targetQuota := int64(0)
 					if req.QuotaDeltaTarget != nil && *req.QuotaDeltaTarget > 0 {
 						targetQuota = *req.QuotaDeltaTarget
 					}
-					var cycleNo, appliedDelta int
+					var cycleNo int
+					var appliedDelta int64
 					var appliedCreditAmount float64
 					oldQuota, cycleNo, appliedDelta, appliedCreditAmount, err = changeUserCreditQuota(user.Id, 0, -req.RechargeAmount, targetQuota, c.GetInt("id"), remark)
 					if err != nil {
@@ -1707,24 +1758,30 @@ func ManageUser(c *gin.Context) {
 					creditAppliedQuota = appliedQuota
 					creditAppliedAmount = appliedAmount
 					hasCreditApplied = true
-				} else if err := model.DecreaseUserQuotaAndTotal(user.Id, req.Value); err != nil {
-					common.ApiError(c, err)
-					return
+				} else {
+					if !adminQuotaChangeAllowed(oldQuota, -appliedQuota) {
+						common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+						return
+					}
+					if err := model.DecreaseUserQuotaAndTotal(user.Id, req.Value); err != nil {
+						common.ApiError(c, err)
+						return
+					}
 				}
 				// 负金额：与 add 的 recharge_input_amount 共用一列，靠符号区分加减；记实际冲回金额。
 				rechargeInputAmount := -appliedAmount
-				beforeQuota := int64(oldQuota)
-				afterQuota := int64(oldQuota - appliedQuota)
+				beforeQuota := oldQuota
+				afterQuota := oldQuota - appliedQuota
 				model.RecordManageLog(user.Id,
 					fmt.Sprintf("管理员减少用户额度（%s） %s（实际冲回金额 %.2f 元，余额 %s → %s）",
 						req.QuotaType,
-						logger.LogQuota(appliedQuota),
+						logger.LogQuota64(appliedQuota),
 						appliedAmount,
-						logger.LogQuota(oldQuota), logger.LogQuota(oldQuota-appliedQuota)),
+						logger.LogQuota64(oldQuota), logger.LogQuota64(oldQuota-appliedQuota)),
 					model.OperationTypeQuota, req.QuotaType, -appliedQuota, adminInfo,
 					&rechargeInputAmount, nil, &beforeQuota, &afterQuota)
 				recordManageAuditFor(c, user.Id, "user.quota_subtract", map[string]interface{}{
-					"quota":      logger.LogQuota(appliedQuota),
+					"quota":      logger.LogQuota64(appliedQuota),
 					"quota_type": req.QuotaType,
 				})
 			} else {
@@ -1734,32 +1791,36 @@ func ManageUser(c *gin.Context) {
 					common.ApiErrorI18n(c, i18n.MsgUserQuotaChangeZero)
 					return
 				}
+				if !adminQuotaChangeAllowed(int64(user.Quota), -req.Value) {
+					common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+					return
+				}
 				if err := model.DecreaseUserQuotaAndTotal(user.Id, req.Value); err != nil {
 					common.ApiError(c, err)
 					return
 				}
 				beforeQuota := int64(user.Quota)
-				afterQuota := int64(user.Quota - req.Value)
+				afterQuota := beforeQuota - req.Value
 				model.RecordManageLog(user.Id,
-					fmt.Sprintf("管理员减少用户额度 %s%s", logger.LogQuota(req.Value), remarkSuffix), model.OperationTypeQuota, "", -req.Value, adminInfo, nil, nil, &beforeQuota, &afterQuota)
+					fmt.Sprintf("管理员减少用户额度 %s%s", logger.LogQuota64(req.Value), remarkSuffix), model.OperationTypeQuota, "", -req.Value, adminInfo, nil, nil, &beforeQuota, &afterQuota)
 				recordManageAuditFor(c, user.Id, "user.quota_subtract", map[string]interface{}{
-					"quota": logger.LogQuota(req.Value),
+					"quota": logger.LogQuota64(req.Value),
 				})
 			}
 		case "override":
-			oldQuota := user.Quota
+			oldQuota := int64(user.Quota)
 			if err := model.OverrideUserQuotaAndTotal(user.Id, oldQuota, req.Value); err != nil {
 				common.ApiError(c, err)
 				return
 			}
-			beforeQuota := int64(oldQuota)
-			afterQuota := int64(req.Value)
+			beforeQuota := oldQuota
+			afterQuota := req.Value
 			model.RecordManageLog(user.Id,
-				fmt.Sprintf("管理员覆盖用户额度从 %s 为 %s%s", logger.LogQuota(oldQuota), logger.LogQuota(req.Value), remarkSuffix),
+				fmt.Sprintf("管理员覆盖用户额度从 %s 为 %s%s", logger.LogQuota64(oldQuota), logger.LogQuota64(req.Value), remarkSuffix),
 				model.OperationTypeQuota, "", req.Value-oldQuota, adminInfo, nil, nil, &beforeQuota, &afterQuota)
 			recordManageAuditFor(c, user.Id, "user.quota_override", map[string]interface{}{
-				"from": logger.LogQuota(oldQuota),
-				"to":   logger.LogQuota(req.Value),
+				"from": logger.LogQuota64(oldQuota),
+				"to":   logger.LogQuota64(req.Value),
 			})
 		default:
 			common.ApiErrorI18n(c, i18n.MsgInvalidParams)
