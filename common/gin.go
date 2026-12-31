@@ -95,6 +95,30 @@ func GetBodyStorage(c *gin.Context) (BodyStorage, error) {
 	return bs, nil
 }
 
+// ReplaceBodyStorage replaces the cached request body storage and resets
+// c.Request.Body / ContentLength so both struct-unmarshaling and body
+// pass-through paths observe the updated payload.
+func ReplaceBodyStorage(c *gin.Context, data []byte) error {
+	newStorage, err := CreateBodyStorage(data)
+	if err != nil {
+		return err
+	}
+	if old, exists := c.Get(KeyBodyStorage); exists && old != nil {
+		if bs, ok := old.(BodyStorage); ok {
+			_ = bs.Close()
+		}
+	}
+	c.Set(KeyBodyStorage, newStorage)
+	if _, exists := c.Get(KeyRequestBody); exists {
+		c.Set(KeyRequestBody, nil)
+	}
+	if c.Request != nil {
+		c.Request.Body = io.NopCloser(newStorage)
+		c.Request.ContentLength = int64(len(data))
+	}
+	return nil
+}
+
 // CleanupBodyStorage 清理请求体存储（应在请求结束时调用）
 func CleanupBodyStorage(c *gin.Context) {
 	if storage, exists := c.Get(KeyBodyStorage); exists && storage != nil {

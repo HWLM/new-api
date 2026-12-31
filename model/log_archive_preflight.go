@@ -144,6 +144,23 @@ func CheckLogArchiveVipCoverage() LogArchiveVipCoverage {
 			}
 		}
 	}
+	vipDailyDates := make(map[string]struct{})
+	if DB.Migrator().HasTable(&VipDailyConsumption{}) {
+		var daily []string
+		if err := DB.Table("vip_daily_consumptions").
+			Where("stat_date >= ? AND stat_date < ?", cov.EarliestArchiveDay, hotStartDate).
+			Pluck("DISTINCT CAST(stat_date AS TEXT)", &daily).Error; err != nil {
+			common.SysError("failed to read vip_daily_consumption coverage: " + err.Error())
+		} else {
+			for _, raw := range daily {
+				date := raw
+				if len(date) > 10 {
+					date = date[:10]
+				}
+				vipDailyDates[date] = struct{}{}
+			}
+		}
+	}
 	for day := earliestDayStart; day < hotStart; day += LogSecondsPerDay {
 		date := LogStatsDateLowerBound(day)
 		activity, hasDaily := dailyActivity[date]
@@ -154,14 +171,26 @@ func CheckLogArchiveVipCoverage() LogArchiveVipCoverage {
 			}
 			continue
 		}
-		if _, ok := hourlyDates[date]; !ok && activity {
+		if !activity {
+			continue
+		}
+		if _, ok := vipDailyDates[date]; !ok {
+			cov.MissingDailyDays++
+			if cov.FirstMissingDay == "" {
+				cov.FirstMissingDay = date
+			}
+			continue
+		}
+		if _, ok := hourlyDates[date]; !ok {
 			cov.MissingHourlyDays++
 			if cov.FirstMissingDay == "" {
 				cov.FirstMissingDay = date
 			}
 		}
 	}
-	cov.OK = cov.DailyCovered && cov.HourlyCovered && cov.MissingDailyDays == 0 && cov.MissingHourlyDays == 0
+	cov.DailyCovered = cov.MissingDailyDays == 0
+	cov.HourlyCovered = cov.MissingHourlyDays == 0
+	cov.OK = cov.DailyCovered && cov.HourlyCovered
 	return cov
 }
 

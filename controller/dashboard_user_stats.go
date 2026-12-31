@@ -825,12 +825,20 @@ func aggregateRechargeByDateFromLogs(f *chartFilter, histEnd string) (map[string
 	now := time.Now().Unix()
 	for _, rng := range missing {
 		route := model.RouteLogTimeWindow(now, rng.start, rng.end-1)
-		parts := make([]scanPart, 0, 2)
-		if route.Hot != nil {
-			parts = append(parts, scanPart{table: "logs", rng: *route.Hot})
+		parts := make([]scanPart, 0, len(route.HotRanges)+len(route.ColdRanges)+2)
+		for _, r := range route.HotRanges {
+			parts = append(parts, scanPart{table: "logs", rng: r})
 		}
-		if route.Cold != nil {
-			parts = append(parts, scanPart{table: model.LogArchiveTableName, rng: *route.Cold})
+		for _, r := range route.ColdRanges {
+			parts = append(parts, scanPart{table: model.LogArchiveTableName, rng: r})
+		}
+		if len(parts) == 0 {
+			if route.Hot != nil {
+				parts = append(parts, scanPart{table: "logs", rng: *route.Hot})
+			}
+			if route.Cold != nil {
+				parts = append(parts, scanPart{table: model.LogArchiveTableName, rng: *route.Cold})
+			}
 		}
 		for _, part := range parts {
 			tx := model.LOG_DB.Table(part.table).

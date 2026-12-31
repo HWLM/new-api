@@ -24,6 +24,7 @@ func ClaudeCountTokens(c *gin.Context) {
 		return
 	}
 
+	request.Model = common.NormalizeClaudeCodeLongContextModel(request.Model)
 	inputTokens := service.EstimateClaudeInputTokens(&request)
 	logger.LogInfo(c.Request.Context(), fmt.Sprintf(
 		"Claude count_tokens estimated locally: model=%s input_tokens=%d",

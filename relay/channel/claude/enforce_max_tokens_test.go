@@ -355,3 +355,37 @@ func TestEnforceStreamStepKiroCompatOffSkipsThinkingStream(t *testing.T) {
 	assert.False(t, claudeInfo.Done)
 	assert.Contains(t, w.Body.String(), "tiny budget.")
 }
+
+func TestEnforceStreamStepPreservesKiroCacheUsageInMessageDelta(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		messageStart   = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":1100,"output_tokens":0}}}`
+		textBlockStart = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		textDelta      = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"This is a very long piece of English text that should span many more tokens than the tiny budget."}}`
+	)
+
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	setCallerMaxTokens(c, 5)
+	info := testKiroCompatEnforceInfo(true, 64)
+	info.KiroClaudeCache = &relaycommon.KiroClaudeCacheState{
+		TotalSimulatedInput:         1000,
+		SimulatedUncachedInput:      100,
+		SimulatedCacheReadInput:     700,
+		SimulatedCacheCreationInput: 200,
+		SimulatedEphemeral5mInput:   200,
+	}
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	for _, event := range []string{messageStart, textBlockStart, textDelta} {
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+	}
+
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyEnforceMaxTokensStopped))
+	body := w.Body.String()
+	assert.Contains(t, body, `"stop_reason":"max_tokens"`)
+	assert.Contains(t, body, `"cache_read_input_tokens":770`)
+	assert.Contains(t, body, `"cache_creation_input_tokens":220`)
+	assert.Contains(t, body, `"ephemeral_5m_input_tokens":220`)
+}

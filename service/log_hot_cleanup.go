@@ -48,31 +48,58 @@ type LogHotCleanupPayload struct {
 	BatchSize int `json:"batch_size,omitempty"`
 }
 
+// LogHotCleanupAbnormalDay 记录整日核对异常、本次被跳过的自然日。
+type LogHotCleanupAbnormalDay struct {
+	Date   string `json:"date"`
+	Reason string `json:"reason"`
+}
+
 // LogHotCleanupState 是热表清理任务的断点（存 system_tasks.state，不新建状态表）。
 type LogHotCleanupState struct {
-	Phase          string `json:"phase"`          // verify / delete / vacuum / done
-	DayStart       int64  `json:"dayStart"`       // 当前处理自然日起点（Unix 秒）
-	DayEnd         int64  `json:"dayEnd"`         // 当前处理自然日终点（右开）
-	VerifyPassed   bool   `json:"verifyPassed"`   // 当天整日校验是否已通过
-	DeleteCursorID int64  `json:"deleteCursorID"` // 当天已删除到的 id
-	Unfinished     bool   `json:"unfinished"`     // 跨天续跑标记
-	DeletedRows    int64  `json:"deletedRows"`    // 累计已删除行数
-	VerifiedDays   int64  `json:"verifiedDays"`   // 累计已校验通过并清理完成的自然日数
-	CurrentDate    string `json:"currentDate,omitempty"`
-	LagAlert       bool   `json:"lagAlert,omitempty"` // 本轮启动时检测到热表存在多日积压过期数据（落后告警）
+	Phase          string                     `json:"phase"`          // verify / delete / vacuum / done
+	DayStart       int64                      `json:"dayStart"`       // 当前处理自然日起点（Unix 秒）
+	DayEnd         int64                      `json:"dayEnd"`         // 当前处理自然日终点（右开）
+	VerifyPassed   bool                       `json:"verifyPassed"`   // 当天整日校验是否已通过
+	DeleteCursorID int64                      `json:"deleteCursorID"` // 当天已删除到的 id
+	Unfinished     bool                       `json:"unfinished"`     // 跨天续跑标记
+	DeletedRows    int64                      `json:"deletedRows"`    // 累计已删除行数
+	VerifiedDays   int64                      `json:"verifiedDays"`   // 累计已校验通过并清理完成的自然日数
+	CurrentDate    string                     `json:"currentDate,omitempty"`
+	LagAlert       bool                       `json:"lagAlert,omitempty"`   // 本轮启动时检测到热表存在多日积压过期数据（落后告警）
+	ScanBefore     int64                      `json:"scanBefore,omitempty"` // 倒序扫描上界：只找 created_at < ScanBefore 的过期日（异常日跳过后防止重复命中）
+	AbnormalDays   []LogHotCleanupAbnormalDay `json:"abnormalDays,omitempty"`
 }
 
 // LogHotCleanupResult 是任务结果。
 type LogHotCleanupResult struct {
-	ExpiredSnapshots int64  `json:"expired_snapshots"`
-	DeletedRows      int64  `json:"deleted_rows"`
-	VerifiedDays     int64  `json:"verified_days"`
-	LastDay          string `json:"last_day,omitempty"`
-	Unfinished       bool   `json:"unfinished"`
-	Vacuum           string `json:"vacuum,omitempty"`
-	Skipped          bool   `json:"skipped,omitempty"`
-	Reason           string `json:"reason,omitempty"`
-	FinishedAt       int64  `json:"finished_at"`
+	DeletedRows      int64                      `json:"deleted_rows"`
+	VerifiedDays     int64                      `json:"verified_days"`
+	LastDay          string                     `json:"last_day,omitempty"`
+	Unfinished       bool                       `json:"unfinished"`
+	Vacuum           string                     `json:"vacuum,omitempty"`
+	Skipped          bool                       `json:"skipped,omitempty"`
+	Reason           string                     `json:"reason,omitempty"`
+	AbnormalDays     []LogHotCleanupAbnormalDay `json:"abnormal_days,omitempty"`
+	AbnormalDayCount int                        `json:"abnormal_day_count"`
+	FinishedAt       int64                      `json:"finished_at"`
+}
+
+// logHotCleanupDayMismatchError 标记整日核对发现的数据不一致（可跳过当天继续其他日期），
+// 与数据库查询失败等基础设施错误区分开。
+type logHotCleanupDayMismatchError struct {
+	msg string
+}
+
+func (e logHotCleanupDayMismatchError) Error() string { return e.msg }
+
+func addLogHotCleanupAbnormalDay(state *LogHotCleanupState, date, reason string) {
+	for i := range state.AbnormalDays {
+		if state.AbnormalDays[i].Date == date {
+			state.AbnormalDays[i].Reason = reason
+			return
+		}
+	}
+	state.AbnormalDays = append(state.AbnormalDays, LogHotCleanupAbnormalDay{Date: date, Reason: reason})
 }
 
 type logHotCleanupHandler struct{}
@@ -80,9 +107,10 @@ type logHotCleanupHandler struct{}
 func (logHotCleanupHandler) Type() string { return model.SystemTaskTypeLogHotCleanup }
 
 func (logHotCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runnerID string) {
-	runLogHotCleanupWithClock(ctx, task, runnerID,
+	runLogHotCleanupWithOptions(ctx, task, runnerID,
 		func() int64 { return common.GetTimestamp() },
 		model.LogArchiveRoutingAvailable,
+		model.LogHotDeleteEnabled,
 		runLogArchiveVacuum)
 }
 
@@ -357,7 +385,7 @@ func verifyLogHotCleanupIDBatch(ctx context.Context, columns []string, ids []int
 		return err
 	}
 	if len(mismatch) > 0 {
-		return fmt.Errorf("log batch verify mismatch before delete: ids=%v", mismatch)
+		return logHotCleanupDayMismatchError{msg: fmt.Sprintf("log batch verify mismatch before delete: ids=%v", mismatch)}
 	}
 	return nil
 }
@@ -522,13 +550,14 @@ func verifyLogDayHotEqualsCold(ctx context.Context, dayStart, dayEnd int64, colu
 		return err
 	}
 	if hot != cold {
-		return fmt.Errorf(
+		reason := fmt.Sprintf(
 			"log day verify mismatch date=%s hot=[count=%d quota=%d prompt=%d completion=%d claude_cache=%d sum_id=%d min_id=%d max_id=%d] "+
 				"cold=[count=%d quota=%d prompt=%d completion=%d claude_cache=%d sum_id=%d min_id=%d max_id=%d]",
 			model.LogStatsDateLowerBound(dayStart),
 			hot.RowCount, hot.QuotaSum, hot.PromptTokensSum, hot.CompletionTokensSum, hot.ClaudeCacheTokensSum, hot.IdSum, hot.IdMin, hot.IdMax,
 			cold.RowCount, cold.QuotaSum, cold.PromptTokensSum, cold.CompletionTokensSum, cold.ClaudeCacheTokensSum, cold.IdSum, cold.IdMin, cold.IdMax,
 		)
+		return logHotCleanupDayMismatchError{msg: reason}
 	}
 	hotTypes, err := queryLogDayTypeCounts(ctx, "logs", dayStart, dayEnd)
 	if err != nil {
@@ -539,20 +568,20 @@ func verifyLogDayHotEqualsCold(ctx context.Context, dayStart, dayEnd int64, colu
 		return err
 	}
 	if !logDayTypeCountsEqual(hotTypes, coldTypes) {
-		return fmt.Errorf(
+		return logHotCleanupDayMismatchError{msg: fmt.Sprintf(
 			"log day verify type count mismatch date=%s hot=%v cold=%v",
 			model.LogStatsDateLowerBound(dayStart), hotTypes, coldTypes,
-		)
+		)}
 	}
 	diffIDs, err := findLogHotCleanupDayMismatchIDs(ctx, columns, dayStart, dayEnd, 20)
 	if err != nil {
 		return err
 	}
 	if len(diffIDs) > 0 {
-		return fmt.Errorf(
+		return logHotCleanupDayMismatchError{msg: fmt.Sprintf(
 			"log day full-row verify mismatch date=%s hot_ids=%v (cold missing or field differs)",
 			model.LogStatsDateLowerBound(dayStart), diffIDs,
-		)
+		)}
 	}
 	return nil
 }
@@ -615,6 +644,20 @@ func earliestLogCreatedBefore(ctx context.Context, before int64) (int64, error) 
 		return 0, fmt.Errorf("find earliest log before %d: %w", before, err)
 	}
 	return earliest, nil
+}
+
+// latestLogCreatedBefore 返回热表中早于 before 的最新一条日志时间；没有则 0。
+// 倒序清理用它从当前热窗边界前一自然日开始往回处理。
+func latestLogCreatedBefore(ctx context.Context, before int64) (int64, error) {
+	var latest int64
+	err := model.LOG_DB.WithContext(ctx).Table("logs").
+		Select("COALESCE(MAX(created_at), 0)").
+		Where("created_at < ?", before).
+		Scan(&latest).Error
+	if err != nil {
+		return 0, fmt.Errorf("find latest log before %d: %w", before, err)
+	}
+	return latest, nil
 }
 
 // countLogDayRows 统计热表某自然日的条数（用于跳过已空 / 无数据的自然日）。
@@ -744,13 +787,15 @@ func finishLogHotCleanupUnfinished(ctx context.Context, task *model.SystemTask, 
 		}
 	}
 	result := LogHotCleanupResult{
-		DeletedRows:  deletedThisRun,
-		VerifiedDays: state.VerifiedDays,
-		LastDay:      state.CurrentDate,
-		Unfinished:   true,
-		Vacuum:       vacuumStatus,
-		Reason:       lagReason,
-		FinishedAt:   common.GetTimestamp(),
+		DeletedRows:      deletedThisRun,
+		VerifiedDays:     state.VerifiedDays,
+		LastDay:          state.CurrentDate,
+		Unfinished:       true,
+		Vacuum:           vacuumStatus,
+		Reason:           lagReason,
+		AbnormalDays:     state.AbnormalDays,
+		AbnormalDayCount: len(state.AbnormalDays),
+		FinishedAt:       common.GetTimestamp(),
 	}
 	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, lagReason); err != nil {
 		logSystemTaskLockError(ctx, task, err)
@@ -759,7 +804,15 @@ func finishLogHotCleanupUnfinished(ctx context.Context, task *model.SystemTask, 
 
 // runLogHotCleanupWithClock 是 handler 主体；时钟 / 冷表开关 / VACUUM 可注入便于测试
 // （06:00 停止、开关关闭跳过、VACUUM 失败不阻塞结论）。
+// 该入口默认允许删除（供已有单测使用）；生产 handler 使用 runLogHotCleanupWithOptions 并注入删除开关。
 func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runnerID string, nowFn func() int64, archiveAvailable func() bool, vacuumFn func(context.Context) (string, error)) {
+	runLogHotCleanupWithOptions(ctx, task, runnerID, nowFn, archiveAvailable, func() bool { return true }, vacuumFn)
+}
+
+// runLogHotCleanupWithOptions 是热表归档清理任务主体：
+//   - archiveAvailable=false 或 deleteEnabled=false 时跳过，不删除任何数据；
+//   - 运行中删除开关被关闭时保存断点停止，不再删除、不执行 VACUUM。
+func runLogHotCleanupWithOptions(ctx context.Context, task *model.SystemTask, runnerID string, nowFn func() int64, archiveAvailable func() bool, deleteEnabled func() bool, vacuumFn func(context.Context) (string, error)) {
 	payload := LogHotCleanupPayload{}
 	if err := task.DecodePayload(&payload); err != nil {
 		failSystemTask(task, runnerID, err)
@@ -769,10 +822,18 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 	if batchSize < logHotCleanupMinBatchSize || batchSize > logHotCleanupMaxBatchSize {
 		batchSize = logHotCleanupDefaultBatchSize
 	}
+	if deleteEnabled == nil {
+		deleteEnabled = func() bool { return false }
+	}
 
 	// 冷表路由不可用（开关关闭或非 PG 日志库）时直接结束，不做任何清理。
-	if !archiveAvailable() {
+	if archiveAvailable == nil || !archiveAvailable() {
 		finishLogHotCleanupSkipped(task, runnerID, "log_archive_read_enabled is off")
+		return
+	}
+	// 热表删除开关默认关闭：未开启时即使任务被手动/历史排队创建，也不删除热表数据。
+	if !deleteEnabled() {
+		finishLogHotCleanupSkipped(task, runnerID, "log_hot_delete_enabled is off")
 		return
 	}
 
@@ -787,11 +848,14 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 		}
 	}
 	// 断点若停在「已选日但尚未通过整日校验」（未删任何行）：清掉已选日期，
-	// 让本轮从热表最早早于热窗的自然日重新选起，避免中断期间新增的更早过期日被遗漏。
+	// 本轮从倒序扫描重新选日；若上次任务在日间断点，ScanBefore 会归零，先重新校验上次异常日期。
 	if state.DayStart > 0 && !state.VerifyPassed && state.DeleteCursorID == 0 {
 		state.DayStart = 0
 		state.DayEnd = 0
 		state.CurrentDate = ""
+	}
+	if state.DayStart == 0 {
+		state.ScanBefore = 0
 	}
 	// 运行期间保持 unfinished=true（只在本窗口真正 done 时清 false）：
 	// 任何中途失败/崩溃/lock lost 后，最新任务行上仍有可恢复断点。
@@ -837,8 +901,12 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 			logSystemTaskLockError(ctx, task, err)
 			return
 		}
-		// 运行中开关被关闭（或日志库不再满足冷表路由条件）：立即停止并保存断点，不再删除，也不 VACUUM。
-		if !archiveAvailable() {
+		// 运行中冷表开关或热表删除开关被关闭：立即停止并保存断点，不再删除，也不 VACUUM。
+		if archiveAvailable == nil || !archiveAvailable() {
+			finishLogHotCleanupUnfinished(ctx, task, runnerID, state, deletedThisRun, false, "", vacuumFn)
+			return
+		}
+		if !deleteEnabled() {
 			finishLogHotCleanupUnfinished(ctx, task, runnerID, state, deletedThisRun, false, "", vacuumFn)
 			return
 		}
@@ -858,46 +926,40 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 			}
 		}
 
-		// 1. 选日期：继续断点日期，或取热表里最早早于热窗的日志所在自然日。
+		// 1. 选日期：继续断点日期，或从热窗前一自然日往旧倒序取最新一条过期日志所在自然日。
 		if state.DayStart == 0 {
-			earliest, err := earliestLogCreatedBefore(ctx, hotStart)
+			scanBefore := hotStart
+			if state.ScanBefore > 0 && state.ScanBefore < scanBefore {
+				scanBefore = state.ScanBefore
+			}
+			latest, err := latestLogCreatedBefore(ctx, scanBefore)
 			if err != nil {
 				failSystemTask(task, runnerID, err)
 				return
 			}
-			if earliest == 0 || earliest >= hotStart {
-				// 热表已没有早于热窗的数据：把已连续 ready 边界到 hotStart 之间的空白日期补齐为
-				// ready，覆盖仅存在冷表的历史日期与无数据空白日，随后才路由到冷表。
-				if boundary, ok := model.LogArchiveReadyBefore(); ok && boundary < hotStart {
-					if err := model.MarkLogArchiveDaysReadyBetween(ctx, boundary, hotStart); err != nil {
-						failSystemTask(task, runnerID, fmt.Errorf("mark archive days ready before hotStart: %w", err))
-						return
-					}
-				}
+			if latest == 0 || latest >= scanBefore {
 				state.Phase = logHotCleanupPhaseDone
 				break
 			}
-			// 选中的最早有待清理数据日之前可能隔着无数据的空白日期：把 ready 边界到该日之间的
-			// 空白日补齐为 ready，保持连续边界不被空白日阻断。
-			if boundary, ok := model.LogArchiveReadyBefore(); ok && boundary < model.LogDayStartUnix(earliest) {
-				if err := model.MarkLogArchiveDaysReadyBetween(ctx, boundary, model.LogDayStartUnix(earliest)); err != nil {
-					failSystemTask(task, runnerID, fmt.Errorf("mark archive gap days ready: %w", err))
-					return
-				}
-			}
-			state.DayStart = model.LogDayStartUnix(earliest)
+			state.DayStart = model.LogDayStartUnix(latest)
 			state.DayEnd = state.DayStart + model.LogSecondsPerDay
 			state.VerifyPassed = false
 			state.DeleteCursorID = 0
 			state.CurrentDate = model.LogStatsDateLowerBound(state.DayStart)
-			// 落后检测（条件 b）：正常每日清理后过期数据只落在 [hotStart-1天, hotStart) 这 1 天；
-			// 若存在早于 hotStart-1天 的过期数据，说明之前有日期没清完（多日积压），写 warn 日志并标记告警。
-			if earliest < hotStart-model.LogSecondsPerDay && !state.LagAlert {
-				state.LagAlert = true
-				logger.LogWarn(ctx, fmt.Sprintf("system task log_hot_cleanup lag: %s earliest=%d hotStart=%d",
-					logHotCleanupLagReasonBacklog, earliest, hotStart))
-				if logHotCleanupStateError(ctx, task, runnerID, state) {
+			// 落后检测：仍按最早过期日是否早于 hotStart-1天 判断是否存在多日积压。
+			if !state.LagAlert {
+				earliest, err := earliestLogCreatedBefore(ctx, hotStart)
+				if err != nil {
+					failSystemTask(task, runnerID, err)
 					return
+				}
+				if earliest > 0 && earliest < hotStart-model.LogSecondsPerDay {
+					state.LagAlert = true
+					logger.LogWarn(ctx, fmt.Sprintf("system task log_hot_cleanup lag: %s earliest=%d hotStart=%d",
+						logHotCleanupLagReasonBacklog, earliest, hotStart))
+					if logHotCleanupStateError(ctx, task, runnerID, state) {
+						return
+					}
 				}
 			}
 		}
@@ -923,13 +985,25 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 			return
 		}
 		if hotCount == 0 {
-			// 热表已空：无论冷表是否有数据（业务迁移任务可能已复制，或无数据空白日），
-			// 该日都不再有热表数据，标记 ready 让查询路由转向冷表并保持连续边界。
-			if err := model.MarkLogArchiveDayReady(ctx, state.DayStart); err != nil {
-				failSystemTask(task, runnerID, fmt.Errorf("mark archive day ready [%d,%d): %w", state.DayStart, state.DayEnd, err))
+			// 热表当天数据已不存在：检查冷表是否已有该日数据。
+			// 冷表有数据时按校验可读后标记 ready，避免该日未 ready 被路由回空热表而查不到；
+			// 冷表也没有数据（空白日）则只推进游标跳过。
+			coldCount, err := countLogDayRows(ctx, model.LogArchiveTableName, state.DayStart, state.DayEnd)
+			if err != nil {
+				failSystemTask(task, runnerID, err)
 				return
 			}
-			// 该日已空（历史空档 / 收尾）：清掉已选日期，回到循环顶部重新取最早早于热窗的自然日。
+			if coldCount > 0 {
+				if verifyErr := model.VerifyLogArchiveDayCompleteness(state.DayStart); verifyErr != nil {
+					addLogHotCleanupAbnormalDay(&state, state.CurrentDate, verifyErr.Error())
+					logger.LogWarn(ctx, fmt.Sprintf("system task log_hot_cleanup abnormal day skipped date=%s: %s",
+						state.CurrentDate, verifyErr.Error()))
+				} else if err := model.MarkLogArchiveDayReady(ctx, state.DayStart); err != nil {
+					failSystemTask(task, runnerID, fmt.Errorf("mark archive day ready [%d,%d): %w", state.DayStart, state.DayEnd, err))
+					return
+				}
+			}
+			state.ScanBefore = state.DayStart
 			state.DayStart = 0
 			state.DayEnd = 0
 			state.CurrentDate = ""
@@ -955,12 +1029,38 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				return
 			}
 			if err := verifyLogDayHotEqualsCold(ctx, state.DayStart, state.DayEnd, columns); err != nil {
-				// 校验不一致或冷表缺失该日数据：立即停止并标记失败，绝不删除任何数据；
-				// 清掉 unfinished（不自动续跑），等待人工核查冷表。
-				state.Unfinished = false
-				_ = model.UpdateSystemTaskState(task.TaskID, runnerID, state)
-				failSystemTask(task, runnerID, err)
-				return
+				var mismatch logHotCleanupDayMismatchError
+				if errors.As(err, &mismatch) {
+					// 已 ready 的日期说明冷表副本已校验完整，当前热表只是残留行；
+					// 不把整天判为异常，进入删除阶段，由按批校验只删除与冷表一致的行。
+					if ready, hasState := model.LogArchiveDayReadyStatus(state.DayStart); hasState && ready {
+						logger.LogWarn(ctx, fmt.Sprintf("system task log_hot_cleanup ready day residual hot rows date=%s: %s",
+							state.CurrentDate, mismatch.Error()))
+					} else {
+						// 数据核对不一致：跳过当天（不标 ready、不删热表），记录异常原因继续处理其他日期。
+						abnormal := LogHotCleanupAbnormalDay{Date: state.CurrentDate, Reason: mismatch.Error()}
+						addLogHotCleanupAbnormalDay(&state, abnormal.Date, abnormal.Reason)
+						logger.LogWarn(ctx, fmt.Sprintf("system task log_hot_cleanup abnormal day skipped date=%s: %s",
+							abnormal.Date, abnormal.Reason))
+						state.ScanBefore = state.DayStart
+						state.DayStart = 0
+						state.DayEnd = 0
+						state.CurrentDate = ""
+						state.VerifyPassed = false
+						state.DeleteCursorID = 0
+						state.Phase = logHotCleanupPhaseVerify
+						if logHotCleanupStateError(ctx, task, runnerID, state) {
+							return
+						}
+						continue
+					}
+				} else {
+					// 基础设施错误（数据库查询失败等）：仍然失败停机，避免把整段日期误判为异常。
+					state.Unfinished = false
+					_ = model.UpdateSystemTaskState(task.TaskID, runnerID, state)
+					failSystemTask(task, runnerID, err)
+					return
+				}
 			}
 			// 整日校验通过：该日冷表副本完整，先标记 ready 再删除热表。
 			// 查询路由只信任 ready 的日期，未 ready 前继续读热表，消除归档空档。
@@ -992,7 +1092,11 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				logSystemTaskLockError(ctx, task, err)
 				return
 			}
-			if !archiveAvailable() {
+			if archiveAvailable == nil || !archiveAvailable() {
+				finishLogHotCleanupUnfinished(ctx, task, runnerID, state, deletedThisRun, false, "", vacuumFn)
+				return
+			}
+			if !deleteEnabled() {
 				finishLogHotCleanupUnfinished(ctx, task, runnerID, state, deletedThisRun, false, "", vacuumFn)
 				return
 			}
@@ -1002,10 +1106,7 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				return
 			}
 			if len(ids) == 0 {
-				// 当天清理完成：清掉已选日期，回到循环顶部重新取最早早于热窗的自然日，
-				// 这样中断期间新增的更早过期日也会继续处理，直到没有更早数据。
-				// 注意：该判定在 06:00 截止判定之前——最后一批已删完时即使已到 06:00，
-				// 也会先发现无更多待删 id 而正常完成，不误报「06:00 截止未清完」。
+				// 当天清理完成：清掉已选日期，倒序扫描继续处理更早的过期日。
 				state.VerifiedDays++
 				state.DayStart = 0
 				state.DayEnd = 0
@@ -1025,8 +1126,40 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 				return
 			}
 			if err := verifyLogHotCleanupIDBatch(ctx, columns, ids); err != nil {
-				state.Unfinished = false
-				_ = model.UpdateSystemTaskState(task.TaskID, runnerID, state)
+				var mismatch logHotCleanupDayMismatchError
+				if errors.As(err, &mismatch) {
+					if ready, hasState := model.LogArchiveDayReadyStatus(state.DayStart); hasState && ready {
+						// 已 ready 日期的残留热表行：跳过当前不一致批次（推进游标），
+						// 继续删除后面与冷表一致的热表批次，避免剩余热表行永远无人清理。
+						logger.LogWarn(ctx, fmt.Sprintf("system task log_hot_cleanup ready day residual batch skipped date=%s ids=%v: %s",
+							state.CurrentDate, ids, mismatch.Error()))
+						state.DeleteCursorID = int64(ids[len(ids)-1])
+						if logHotCleanupStateError(ctx, task, runnerID, state) {
+							return
+						}
+						continue
+					}
+					// 待删批次与冷表不一致：记录异常日并跳过该日剩余删除，不删除不一致行。
+					addLogHotCleanupAbnormalDay(&state, state.CurrentDate, mismatch.Error())
+					logger.LogWarn(ctx, fmt.Sprintf("system task log_hot_cleanup abnormal day skipped date=%s: %s",
+						state.CurrentDate, mismatch.Error()))
+					state.ScanBefore = state.DayStart
+					state.DayStart = 0
+					state.DayEnd = 0
+					state.CurrentDate = ""
+					state.VerifyPassed = false
+					state.DeleteCursorID = 0
+					state.Phase = logHotCleanupPhaseVerify
+					if logHotCleanupStateError(ctx, task, runnerID, state) {
+						return
+					}
+					break
+				}
+				// 基础设施错误：保留当前断点（Unfinished=true、VerifyPassed、DeleteCursorID），
+				// 下次任务从当前批次继续尝试删除。
+				if logHotCleanupStateError(ctx, task, runnerID, state) {
+					return
+				}
 				failSystemTask(task, runnerID, err)
 				return
 			}
@@ -1045,35 +1178,17 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 		}
 	}
 
-	// 快照覆盖 VIP 回填的 90 个完整自然日和当天，不能随 30 天热窗同步删除。
-	// 每天即使没有新归档行也要扫到期快照；超窗后留给次日继续。
-	now := nowFn()
-	cutoff := model.LogTodayStartUnix(now) - 90*model.LogSecondsPerDay
-	deadline := model.LogTodayStartUnix(now) + logHotCleanupDeadlineHour*3600
-	var expiredSnapshots int64
-	for now < deadline && archiveAvailable() {
-		deleted, err := model.DeleteArchivedCreditSnapshotBatch(ctx, cutoff, batchSize)
-		if err != nil {
-			failSystemTask(task, runnerID, fmt.Errorf("清理过期授信快照: %w", err))
-			return
-		}
-		expiredSnapshots += deleted
-		if deleted < int64(batchSize) {
-			break
-		}
-		now = nowFn()
-	}
-
 	// 6. 收尾：清理完成（无论是否早于 06:00）且本次或历史已删除过数据时，
 	// 执行 VACUUM (ANALYZE) public.logs + ANALYZE public.logs_archive。
 	// 06:00 到点未清完的路径已在 finishLogHotCleanupUnfinished 中照样执行 VACUUM。
+	// 过期授信快照清理已拆到独立任务 credit_snapshot_cleanup，不随本任务停用。
 	vacuumStatus := "skipped"
 	if state.Phase == logHotCleanupPhaseVacuum || deletedThisRun > 0 || state.DeletedRows > 0 {
 		state.Phase = logHotCleanupPhaseVacuum
 		if logHotCleanupStateError(ctx, task, runnerID, state) {
 			return
 		}
-		if !archiveAvailable() {
+		if archiveAvailable == nil || !archiveAvailable() || !deleteEnabled() {
 			// 运行中开关被关闭：不执行 VACUUM。
 			vacuumStatus = "skipped_disabled"
 		} else if status, err := vacuumFn(ctx); err != nil {
@@ -1100,9 +1215,10 @@ func runLogHotCleanupWithClock(ctx context.Context, task *model.SystemTask, runn
 		VerifiedDays:     state.VerifiedDays,
 		LastDay:          state.CurrentDate,
 		Unfinished:       false,
-		ExpiredSnapshots: expiredSnapshots,
 		Vacuum:           vacuumStatus,
 		Reason:           lagReason,
+		AbnormalDays:     state.AbnormalDays,
+		AbnormalDayCount: len(state.AbnormalDays),
 		FinishedAt:       common.GetTimestamp(),
 	}
 	if err := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusSucceeded, result, lagReason); err != nil {

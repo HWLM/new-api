@@ -111,6 +111,7 @@ const OPERATIONS_SECTIONS = [
       <LogSettingsSection
         defaultEnabled={Boolean(settings.LogConsumeEnabled)}
         defaultArchiveReadEnabled={Boolean(settings.log_archive_read_enabled)}
+        defaultHotDeleteEnabled={Boolean(settings.log_hot_delete_enabled)}
       />
     ),
   },

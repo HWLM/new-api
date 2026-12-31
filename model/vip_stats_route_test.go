@@ -137,13 +137,17 @@ func TestSeedArchiveAndStatsDayStatesFromExisting(t *testing.T) {
 	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&Log{
 		UserId: 1, Type: LogTypeConsume, Quota: 1, CreatedAt: oldDay + 10, Other: `{}`,
 	}).Error)
+	require.NoError(t, DB.Where("stat_date = ?", LogStatsDateLowerBound(oldDay)).Delete(&DailySummary{}).Error)
+	require.NoError(t, DB.Create(&DailySummary{
+		StatDate: LogStatsDateLowerBound(oldDay), Quota: 1, RequestCount: 1,
+	}).Error)
 	require.NoError(t, SeedLogArchiveDaysReadyForExistingArchive(t.Context()))
 	ready, hasState := LogArchiveDayReadyStatus(oldDay)
 	assert.True(t, hasState)
 	assert.True(t, ready)
 	readyBlank, hasStateBlank := LogArchiveDayReadyStatus(oldDay + LogSecondsPerDay)
 	assert.True(t, hasStateBlank)
-	assert.True(t, readyBlank, "空白日也应标记 ready，保证 ready 前缀连续")
+	assert.False(t, readyBlank, "热表和冷表都为空的空白日不应自动标记 ready")
 
 	statsDay := todayStart - 3*LogSecondsPerDay
 	date := LogStatsDateLowerBound(statsDay)

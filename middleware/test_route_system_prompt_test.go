@@ -128,4 +128,27 @@ func TestShouldInvokeTestRouteJudgeUpToFourNonToolUserTurns(t *testing.T) {
 	assert.False(t, shouldInvokeTestRouteJudge(enabled, followUp5))
 	assert.False(t, shouldInvokeTestRouteJudge(enabled, toolSession))
 	assert.False(t, shouldInvokeTestRouteJudge(enabled, responsesFollowUp))
+
+	// All-turns mode bypasses <=4 turns, tool history, and previous_response_id,
+	// while still skipping pure tool_result continuation turns and empty user turns.
+	allTurns := dto.ChannelSettings{TestRouteJudgeEnabled: true, TestRouteJudgeAllTurns: true}
+	pureToolResultTurn := []byte(`{"messages":[
+		{"role":"user","content":"fix bug"},
+		{"role":"assistant","content":[{"type":"tool_use","id":"1","name":"read","input":{}}]},
+		{"role":"user","content":[{"type":"tool_result","tool_use_id":"1","content":"ok"}]}
+	]}`)
+	openaiToolResultTurn := []byte(`{"messages":[
+		{"role":"user","content":"fix bug"},
+		{"role":"assistant","content":"","tool_calls":[{"id":"1","type":"function","function":{"name":"read","arguments":"{}"}}]},
+		{"role":"tool","tool_call_id":"1","content":"ok"}
+	]}`)
+	noUserTextTurn := []byte(`{"messages":[{"role":"system","content":"sys"}]}`)
+
+	assert.True(t, shouldInvokeTestRouteJudge(allTurns, newSingle))
+	assert.True(t, shouldInvokeTestRouteJudge(allTurns, followUp5))
+	assert.True(t, shouldInvokeTestRouteJudge(allTurns, toolSession))
+	assert.True(t, shouldInvokeTestRouteJudge(allTurns, responsesFollowUp))
+	assert.False(t, shouldInvokeTestRouteJudge(allTurns, pureToolResultTurn))
+	assert.False(t, shouldInvokeTestRouteJudge(allTurns, openaiToolResultTurn))
+	assert.False(t, shouldInvokeTestRouteJudge(allTurns, noUserTextTurn))
 }

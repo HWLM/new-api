@@ -374,3 +374,28 @@ func TestHandleClaudeResponseDataRewritesKiroIdentity(t *testing.T) {
 		assert.Equal(t, "OK. I'm Claude, built on Claude (Anthropic).", gjson.Get(w.Body.String(), "choices.0.message.content").String())
 	})
 }
+
+func TestHandleStreamFinalResponseFlushesHeldKiroIdentityTail(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/messages", nil)
+	info := kiroIdentityTestRelayInfo(true)
+	claudeInfo := &ClaudeResponseInfo{Usage: &dto.Usage{}}
+
+	events := []string{
+		`{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-sonnet-4-6","usage":{"input_tokens":10,"output_tokens":0}}}`,
+		`{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		`{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello, I am Kir"}}`,
+	}
+	for _, event := range events {
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+	}
+	require.NotEmpty(t, info.KiroClaudeIdentity.Pending, "trailing prefix should be held while stream is open")
+
+	// Simulate abnormal upstream EOF without content_block_stop/message_stop.
+	HandleStreamFinalResponse(c, info, claudeInfo)
+
+	assert.Empty(t, info.KiroClaudeIdentity.Pending)
+	assert.Contains(t, w.Body.String(), "I am Kir")
+}

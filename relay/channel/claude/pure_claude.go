@@ -72,11 +72,17 @@ func rejectPureClaudeOpus55EnabledThinking(model string, request *dto.ClaudeRequ
 	)
 }
 
-// applyPureClaudeDefaultThinking enables adaptive thinking for Opus 5.5 when
-// the caller did not specify thinking, so upstream returns a thinking block and
-// its signature. An explicit "disabled" stays off.
+// applyPureClaudeDefaultThinking enables adaptive thinking for models whose
+// thinking policy requires thinking (AlwaysAdaptive or BetweenToolsOnly, such
+// as Opus 5.5, Sonnet 5.5, Opus/Sonnet 5.6, Fable 5+, Mythos 5+) when the
+// caller did not specify thinking, so upstream returns a thinking block and
+// its signature. An explicit "disabled" stays off (or is rejected by validation).
 func applyPureClaudeDefaultThinking(model string, request *dto.ClaudeRequest) {
-	if request == nil || request.Thinking != nil || !pureClaudeIsOpus55Model(model) {
+	if request == nil || request.Thinking != nil {
+		return
+	}
+	policy := resolvePureClaudeModelProfile(model).thinkingPolicy
+	if policy != pureClaudeThinkingPolicyAlwaysAdaptive && policy != pureClaudeThinkingPolicyBetweenToolsOnly {
 		return
 	}
 	request.Thinking = &dto.Thinking{Type: "adaptive"}

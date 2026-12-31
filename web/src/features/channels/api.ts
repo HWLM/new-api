@@ -38,6 +38,7 @@ import type {
   SearchChannelsParams,
   SearchChannelsResponse,
   TagOperationParams,
+  TestRouteJudgeQuestion,
 } from './types'
 
 const channelActionConfig = (
@@ -640,6 +641,13 @@ export type TestRouteJudgeStatus = {
   has_model: boolean
 }
 
+export type TestRouteJudgeQuestionScore = {
+  id: string
+  name: string
+  score: number
+  hit: boolean
+}
+
 export type TestRouteMatchResponse = {
   hit: boolean
   line: number
@@ -647,6 +655,9 @@ export type TestRouteMatchResponse = {
   judge_called?: boolean
   judge_score?: number
   judge_threshold?: number
+  judge_matched_question_id?: string
+  judge_matched_question_name?: string
+  judge_question_scores?: TestRouteJudgeQuestionScore[]
   judge_duration_ms?: number
   judge_skipped?: string
   judge_error?: string
@@ -677,6 +688,7 @@ export async function matchTestRouteRules(
   options?: {
     judge_enabled?: boolean
     judge_prompt?: string
+    judge_questions?: TestRouteJudgeQuestion[]
     judge_threshold?: number
   }
 ): Promise<TestRouteMatchResponse> {
@@ -688,7 +700,9 @@ export async function matchTestRouteRules(
       ...(options?.judge_enabled
         ? {
             judge_enabled: true,
-            judge_prompt: options.judge_prompt ?? '',
+            ...(options.judge_questions && options.judge_questions.length > 0
+              ? { judge_questions: options.judge_questions }
+              : { judge_prompt: options.judge_prompt ?? '' }),
             judge_threshold: options.judge_threshold ?? 0,
           }
         : {}),

@@ -44,6 +44,13 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		return types.NewError(fmt.Errorf("failed to copy request to ClaudeRequest: %w", err), types.ErrorCodeInvalidRequest, types.ErrOptionWithSkipRetry())
 	}
 
+	stripTestRouteThinking := claudechannel.ShouldStripTestRouteThinking(c, info)
+	if stripTestRouteThinking {
+		if claudechannel.StripClaudeRequestThinkingBlocks(request) {
+			logger.LogInfo(c, fmt.Sprintf("test route: stripped historical thinking blocks for target channel %d", info.ChannelId))
+		}
+	}
+
 	// 记录调用方显式传的 max_tokens（未传则为 0），供 enforce-max-tokens 截断用。
 	// 必须在应用默认 max_tokens 之前记录，否则无法区分「调用方传了短预算」和「没传」。
 	if request.MaxTokens != nil && *request.MaxTokens > 0 {
@@ -172,32 +179,55 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	var requestBody io.Reader
 	var cacheRequest *dto.ClaudeRequest
+	identityInjected := false
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
 		cacheRequest = request
 		storage, err := common.GetBodyStorage(c)
 		if err != nil {
 			return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 		}
-		if claudechannel.ClaudeIDSanitizationEnabled(info) && info.RelayFormat == types.RelayFormatClaude {
+		needRawMutation := stripTestRouteThinking || (claudechannel.ClaudeIDSanitizationEnabled(info) && info.RelayFormat == types.RelayFormatClaude)
+		if needRawMutation {
 			rawBody, err := storage.Bytes()
 			if err != nil {
 				return types.NewErrorWithStatusCode(err, types.ErrorCodeReadRequestBodyFailed, http.StatusBadRequest, types.ErrOptionWithSkipRetry())
 			}
-			restored := claudechannel.RestoreClaudeRequestToolIDs(c, info, rawBody)
-			info.UpstreamRequestBodySize = int64(len(restored))
-			requestBody = bytes.NewReader(restored)
+			if stripTestRouteThinking {
+				rawBody, _ = claudechannel.StripClaudeRawBodyThinkingBlocks(rawBody)
+			}
+			if claudechannel.ClaudeIDSanitizationEnabled(info) && info.RelayFormat == types.RelayFormatClaude {
+				rawBody = claudechannel.RestoreClaudeRequestToolIDs(c, info, rawBody)
+			}
+			info.UpstreamRequestBodySize = int64(len(rawBody))
+			requestBody = bytes.NewReader(rawBody)
 		} else {
 			info.UpstreamRequestBodySize = storage.Size()
 			requestBody = common.ReaderOnly(storage)
 		}
 	} else {
+		// Snapshot the caller's request BEFORE ConvertClaudeRequest mutates
+		// system/tools/documents (e.g. tool_choice rewrite, json_schema
+		// injection, identity_override, PDF text extraction) so simulated
+		// prompt-cache prefix hashes stay stable across turns even when
+		// tool_choice or structured-output flags change.
+		if info.RelayFormat == types.RelayFormatClaude &&
+			info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat {
+			if preConvertCopy, copyErr := common.DeepCopy(request); copyErr == nil {
+				cacheRequest = preConvertCopy
+			}
+		}
 		convertedRequest, err := adaptor.ConvertClaudeRequest(c, info, request)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
-		if converted, ok := convertedRequest.(*dto.ClaudeRequest); ok {
-			cacheRequest = converted
+		if cacheRequest == nil {
+			if converted, ok := convertedRequest.(*dto.ClaudeRequest); ok {
+				cacheRequest = converted
+			}
+		}
+		if info.ChannelSetting.PureClaude && info.ChannelSetting.IdentityOverride {
+			identityInjected = true
 		}
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
@@ -234,6 +264,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat &&
 		cacheRequest != nil {
 		service.PrepareKiroClaudeCache(c.Request.Context(), info, cacheRequest)
+		if identityInjected && info.KiroClaudeCache != nil {
+			info.KiroClaudeCache.IdentityOverrideTokens = claudechannel.PureClaudeIdentityOverrideTokens(info, cacheRequest.Model)
+		}
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")

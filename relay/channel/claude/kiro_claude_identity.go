@@ -533,3 +533,34 @@ func applyKiroClaudeIdentityStreamEvent(c *gin.Context, info *relaycommon.RelayI
 	}
 	return nil
 }
+
+// flushKiroClaudeIdentityStreamPending emits any trailing text still held in
+// the streaming identity-rewrite lookahead buffer when the upstream stream ends
+// unexpectedly without a content_block_stop/message_delta/message_stop event.
+func flushKiroClaudeIdentityStreamPending(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	if !kiroClaudeIdentityRewriteEnabled(info) || kiroIdentityStreamTerminated(c) {
+		return
+	}
+	state := info.KiroClaudeIdentity
+	if state == nil || state.Flushing || state.Pending == "" {
+		return
+	}
+	text := flushKiroClaudeIdentityText(state, kiroClaudeIdentityProvider(info))
+	if text == "" {
+		return
+	}
+	index := state.TextIndex
+	event := dto.ClaudeResponse{
+		Type:  "content_block_delta",
+		Index: &index,
+		Delta: &dto.ClaudeMediaMessage{Type: "text_delta", Text: &text},
+	}
+	payload, err := common.Marshal(event)
+	if err != nil {
+		return
+	}
+	state.Flushing = true
+	_ = HandleStreamResponseData(c, info, claudeInfo, string(payload))
+	state.Flushing = false
+	state.HasTextBlock = false
+}

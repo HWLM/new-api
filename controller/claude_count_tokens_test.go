@@ -87,3 +87,20 @@ func TestClaudeCountTokensEstimatesImageContent(t *testing.T) {
 	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
 	assert.Greater(t, response.InputTokens, 0)
 }
+
+func TestClaudeCountTokensAccepts1MSuffixModel(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	context, _ := gin.CreateTestContext(recorder)
+	context.Request = httptest.NewRequest(
+		http.MethodPost,
+		"/v1/messages/count_tokens",
+		strings.NewReader(`{"model":"claude-sonnet-5[1m]","messages":[{"role":"user","content":"count"}]}`),
+	)
+	context.Request.Header.Set("Content-Type", "application/json")
+
+	ClaudeCountTokens(context)
+
+	assert.Equal(t, http.StatusOK, recorder.Code)
+	assert.JSONEq(t, `{"input_tokens":4}`, recorder.Body.String())
+}

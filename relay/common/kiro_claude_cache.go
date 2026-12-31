@@ -25,6 +25,13 @@ type KiroClaudeCacheState struct {
 	SimulatedEphemeral1hInput   int
 	Breakpoints                 []KiroClaudeCacheBreakpoint
 
+	// IdentityOverrideTokens is the estimated token count of the internal
+	// identity prompt injected by ApplyPureClaudeIdentityOverride. When set,
+	// it is subtracted from upstream-reported total input_tokens before
+	// resolving the simulated cache split so callers are not charged for the
+	// proxy's own identity instruction.
+	IdentityOverrideTokens int
+
 	Resolved                 bool
 	InputTokens              int
 	CacheReadInputTokens     int

@@ -938,19 +938,25 @@ func LookupRefundStatusByRequestIDs(ctx context.Context, requestIDs []string) ([
 		tables = append(tables, LogArchiveTableName)
 	}
 	rows := make([]refundStatusScanRow, 0, len(requestIDs))
-	readyBefore, hasReadyBoundary := LogArchiveReadyBefore()
 	for _, table := range tables {
-		var part []refundStatusScanRow
 		q := LOG_DB.WithContext(ctx).
 			Table(table).
 			Select("id, request_id, type, quota, other").
 			Where("request_id IN ?", requestIDs).
 			Order("id ASC")
-		if table == LogArchiveTableName && hasReadyBoundary {
-			q = q.Where("created_at < ?", readyBefore)
+		if table == LogArchiveTableName {
+			for _, rng := range logArchiveColdQueryRanges() {
+				var part []refundStatusScanRow
+				err := applyLogTimeRange(q.Session(&gorm.Session{}), "created_at", rng).Scan(&part).Error
+				if err != nil {
+					return nil, fmt.Errorf("lookup refund status by request_ids (n=%d table=%s): %w", len(requestIDs), table, err)
+				}
+				rows = append(rows, part...)
+			}
+			continue
 		}
-		err := q.Scan(&part).Error
-		if err != nil {
+		var part []refundStatusScanRow
+		if err := q.Scan(&part).Error; err != nil {
 			return nil, fmt.Errorf("lookup refund status by request_ids (n=%d table=%s): %w", len(requestIDs), table, err)
 		}
 		rows = append(rows, part...)
@@ -1141,25 +1147,41 @@ func GetLogByTokenId(tokenId int) (logs []*Log, err error) {
 	}
 	seen := make(map[int]struct{}, common.MaxRecentItems)
 	merged := make([]*Log, 0, common.MaxRecentItems)
-	readyBefore, hasReadyBoundary := LogArchiveReadyBefore()
 	for _, table := range tables {
+		if table == LogArchiveTableName {
+			for _, rng := range logArchiveColdQueryRanges() {
+				var part []*Log
+				q := LOG_DB.Table(table).
+					Where("token_id = ?", tokenId).
+					Order(order).
+					Limit(common.MaxRecentItems)
+				if err = applyLogTimeRange(q, "created_at", rng).Find(&part).Error; err != nil {
+					return nil, err
+				}
+				for _, lg := range part {
+					if _, ok := seen[lg.Id]; ok {
+						continue
+					}
+					seen[lg.Id] = struct{}{}
+					merged = append(merged, lg)
+				}
+			}
+			continue
+		}
 		var part []*Log
-		q := LOG_DB.Table(table).
+		if err = LOG_DB.Table(table).
 			Where("token_id = ?", tokenId).
 			Order(order).
-			Limit(common.MaxRecentItems)
-		if table == LogArchiveTableName && hasReadyBoundary {
-			q = q.Where("created_at < ?", readyBefore)
-		}
-		if err = q.Find(&part).Error; err != nil {
+			Limit(common.MaxRecentItems).
+			Find(&part).Error; err != nil {
 			return nil, err
 		}
-		for _, log := range part {
-			if _, ok := seen[log.Id]; ok {
+		for _, lg := range part {
+			if _, ok := seen[lg.Id]; ok {
 				continue
 			}
-			seen[log.Id] = struct{}{}
-			merged = append(merged, log)
+			seen[lg.Id] = struct{}{}
+			merged = append(merged, lg)
 		}
 	}
 	sort.SliceStable(merged, func(i, j int) bool {
@@ -1222,7 +1244,11 @@ func RecordLogWithAdminInfo(userId int, logType int, content string, adminInfo m
 // quotaType 进一步区分 add 模式下的来源（充值/赠送），仅在 add 模式传入，否则传空。
 // rechargeInputAmount / rechargeAfterRatioAmount 仅在「调整额度 add 模式」下传入有效值，
 // 分别对应前端页面填写的原始金额与按充值比例换算之后的金额；其他场景传 nil 留空。
-func RecordManageLog(userId int, content string, opType string, quotaType string, quota int, adminInfo map[string]interface{}, rechargeInputAmount *float64, rechargeAfterRatioAmount *float64, beforeQuota *int64, afterQuota *int64) {
+func RecordManageLog(userId int, content string, opType string, quotaType string, quota int64, adminInfo map[string]interface{}, rechargeInputAmount *float64, rechargeAfterRatioAmount *float64, beforeQuota *int64, afterQuota *int64) {
+	if !common.QuotaFitsInt(quota) {
+		common.SysError(fmt.Sprintf("failed to record manage log: quota %d exceeds platform integer range", quota))
+		return
+	}
 	username, _ := GetUsernameById(userId, false)
 	log := &Log{
 		UserId:                   userId,
@@ -1230,7 +1256,7 @@ func RecordManageLog(userId int, content string, opType string, quotaType string
 		CreatedAt:                common.GetTimestamp(),
 		Type:                     LogTypeManage,
 		Content:                  content,
-		Quota:                    quota,
+		Quota:                    int(quota),
 		BeforeQuota:              beforeQuota,
 		AfterQuota:               afterQuota,
 		RechargeInputAmount:      rechargeInputAmount,
@@ -1631,13 +1657,26 @@ var ErrLogHistoryDetailRangeTooWide = errors.New("历史日志明细单次最多
 
 // validateLogHistoryDetailRange 校验冷表段跨度不超过 31 天；不涉及冷表段时直接放行。
 func validateLogHistoryDetailRange(route LogTimeRoute) error {
-	if route.Cold == nil || route.Cold.IsEmpty() {
-		return nil
+	coldRanges := route.ColdRanges
+	if len(coldRanges) == 0 && route.Cold != nil {
+		coldRanges = []LogTimeRange{*route.Cold}
 	}
-	if route.Cold.Start <= 0 {
-		return ErrLogHistoryDetailRangeTooWide
+	var minStart, maxEnd int64
+	for _, r := range coldRanges {
+		if r.IsEmpty() {
+			continue
+		}
+		if r.Start <= 0 {
+			return ErrLogHistoryDetailRangeTooWide
+		}
+		if minStart == 0 || r.Start < minStart {
+			minStart = r.Start
+		}
+		if r.End > maxEnd {
+			maxEnd = r.End
+		}
 	}
-	if route.Cold.End-route.Cold.Start > LogHistoryDetailMaxDays*LogSecondsPerDay {
+	if minStart > 0 && maxEnd-minStart > LogHistoryDetailMaxDays*LogSecondsPerDay {
 		return ErrLogHistoryDetailRangeTooWide
 	}
 	return nil
@@ -1721,15 +1760,30 @@ type logListPart struct {
 }
 
 // logListParts 按「created_at DESC, id DESC」的全局顺序返回该路由要查的分段：
-// 热表段全部晚于冷表段（冷表段上界 = hotStart <= 热表段下界），所以 DESC 顺序是热表在前。
+// 多个冷热区间按时间从新到旧排序，查询时前面的分段总是比后面的新。
 func logListParts(route LogTimeRoute) []logListPart {
-	parts := make([]logListPart, 0, 2)
-	if route.Hot != nil && !route.Hot.IsEmpty() {
-		parts = append(parts, logListPart{table: "logs", rng: *route.Hot})
+	parts := make([]logListPart, 0, len(route.HotRanges)+len(route.ColdRanges)+2)
+	for _, r := range route.HotRanges {
+		if !r.IsEmpty() {
+			parts = append(parts, logListPart{table: "logs", rng: r})
+		}
 	}
-	if route.Cold != nil && !route.Cold.IsEmpty() {
-		parts = append(parts, logListPart{table: LogArchiveTableName, rng: *route.Cold})
+	for _, r := range route.ColdRanges {
+		if !r.IsEmpty() {
+			parts = append(parts, logListPart{table: LogArchiveTableName, rng: r})
+		}
 	}
+	if len(parts) == 0 {
+		if route.Hot != nil && !route.Hot.IsEmpty() {
+			parts = append(parts, logListPart{table: "logs", rng: *route.Hot})
+		}
+		if route.Cold != nil && !route.Cold.IsEmpty() {
+			parts = append(parts, logListPart{table: LogArchiveTableName, rng: *route.Cold})
+		}
+	}
+	sort.SliceStable(parts, func(i, j int) bool {
+		return parts[i].rng.Start > parts[j].rng.Start
+	})
 	return parts
 }
 
@@ -1918,7 +1972,7 @@ func resolveLogAggregateRoute(now, startTimestamp, endTimestamp int64) LogAggreg
 	}
 	route.Stats = statsRanges
 	for _, r := range missingRanges {
-		appendAggregateLiveSegment(&route, r)
+		appendAggregateLiveSegment(&route, now, r)
 	}
 	return route
 }
@@ -2060,7 +2114,7 @@ func fetchLogListRowsFromTable(table string, scope logListScope, rng LogTimeRang
 	return logs, err
 }
 
-// fetchLogListOffset 按路由取 offset 页：热表段全部排在冷表段之前，先数热表段条数再定位。
+// fetchLogListOffset 按路由取 offset 页：按时间从新到旧的各分段依次计数并跨段定位。
 func fetchLogListOffset(scope logListScope, route LogTimeRoute, offset, limit int, orderByID bool) ([]*Log, error) {
 	if limit <= 0 || offset < 0 {
 		return nil, nil
@@ -2068,31 +2122,34 @@ func fetchLogListOffset(scope logListScope, route LogTimeRoute, offset, limit in
 	if route.Target == LogRouteTargetNone {
 		return nil, nil
 	}
-	if route.Hot != nil && route.Cold == nil {
-		return fetchLogListRowsFromTable("logs", scope, *route.Hot, offset, limit, orderByID)
+	parts := logListParts(route)
+	if len(parts) == 0 {
+		return nil, nil
 	}
-	if route.Cold != nil && route.Hot == nil {
-		return fetchLogListRowsFromTable(LogArchiveTableName, scope, *route.Cold, offset, limit, orderByID)
+	remainingOffset := offset
+	remainingLimit := limit
+	out := make([]*Log, 0, limit)
+	for _, part := range parts {
+		if remainingLimit <= 0 {
+			break
+		}
+		n, err := countLogRowsInTable(part.table, scope, part.rng)
+		if err != nil {
+			return nil, err
+		}
+		if int64(remainingOffset) >= n {
+			remainingOffset -= int(n)
+			continue
+		}
+		rows, err := fetchLogListRowsFromTable(part.table, scope, part.rng, remainingOffset, remainingLimit, orderByID)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, rows...)
+		remainingOffset = 0
+		remainingLimit -= len(rows)
 	}
-	hotCount, err := countLogRowsInTable("logs", scope, *route.Hot)
-	if err != nil {
-		return nil, err
-	}
-	if int64(offset) >= hotCount {
-		return fetchLogListRowsFromTable(LogArchiveTableName, scope, *route.Cold, offset-int(hotCount), limit, orderByID)
-	}
-	hotRows, err := fetchLogListRowsFromTable("logs", scope, *route.Hot, offset, limit, orderByID)
-	if err != nil {
-		return nil, err
-	}
-	if len(hotRows) >= limit {
-		return hotRows, nil
-	}
-	coldRows, err := fetchLogListRowsFromTable(LogArchiveTableName, scope, *route.Cold, 0, limit-len(hotRows), orderByID)
-	if err != nil {
-		return nil, err
-	}
-	return append(hotRows, coldRows...), nil
+	return out, nil
 }
 
 // fetchLogListCursorRows 按游标取一页。
@@ -2422,31 +2479,30 @@ func GetUserQuotaHistoryFilteredRange(userId int, filterType int, filterQuotaTyp
 		return rows, err
 	}
 
-	if len(parts) == 1 {
-		logs, err = fetchPart(parts[0], startIdx, num)
-		return logs, total, err
+	remainingOffset := startIdx
+	remainingLimit := num
+	result := make([]*Log, 0, num)
+	for _, part := range parts {
+		if remainingLimit <= 0 {
+			break
+		}
+		n, countErr := countPart(part)
+		if countErr != nil {
+			return nil, 0, countErr
+		}
+		if int64(remainingOffset) >= n {
+			remainingOffset -= int(n)
+			continue
+		}
+		rows, fetchErr := fetchPart(part, remainingOffset, remainingLimit)
+		if fetchErr != nil {
+			return nil, 0, fetchErr
+		}
+		result = append(result, rows...)
+		remainingOffset = 0
+		remainingLimit -= len(rows)
 	}
-	// 热表数据时间都晚于冷表，按 created_at DESC, id DESC 排序时热表在前。
-	hotCount, countErr := countPart(parts[0])
-	if countErr != nil {
-		return nil, 0, countErr
-	}
-	if int64(startIdx) >= hotCount {
-		logs, err = fetchPart(parts[1], startIdx-int(hotCount), num)
-		return logs, total, err
-	}
-	hotRows, fetchErr := fetchPart(parts[0], startIdx, num)
-	if fetchErr != nil {
-		return nil, 0, fetchErr
-	}
-	if len(hotRows) >= num {
-		return hotRows, total, nil
-	}
-	coldRows, fetchErr := fetchPart(parts[1], 0, num-len(hotRows))
-	if fetchErr != nil {
-		return nil, 0, fetchErr
-	}
-	return append(hotRows, coldRows...), total, nil
+	return result, total, nil
 }
 
 // GetUserQuotaHistoryNewerDelta 计算比 beforeId 更新的额度变动（默认最近 30 天窗口）。

@@ -602,6 +602,13 @@ func TestLogListRejectsHistoryRangeOver31Days(t *testing.T) {
 	now := common.GetTimestamp()
 	hotStart := LogHotStartUnix(now)
 
+	// 冷表路由启用且状态表尚无 ready 记录时，回退逻辑会检查冷表该范围是否有数据；
+	// 这里补几条冷表数据覆盖查询区间，验证 31 天限制。
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&[]Log{
+		{Id: 9101, UserId: 1, Type: LogTypeConsume, Quota: 1, CreatedAt: hotStart - 5*LogSecondsPerDay, Other: `{}`},
+		{Id: 9102, UserId: 1, Type: LogTypeConsume, Quota: 1, CreatedAt: hotStart - 1, Other: `{}`},
+	}).Error)
+
 	// 冷表段 35 天 → 超限
 	start := hotStart - 40*LogSecondsPerDay
 	end := hotStart - 5*LogSecondsPerDay

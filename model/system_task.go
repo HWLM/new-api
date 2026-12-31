@@ -27,6 +27,9 @@ const (
 	// 日志冷热分层改造新增的每日任务类型（方案 §10 / §11 / §12）。
 	SystemTaskTypeLogStatsDailyRefresh = "log_stats_daily_refresh"
 	SystemTaskTypeLogHotCleanup        = "log_hot_cleanup"
+	// SystemTaskTypeCreditSnapshotCleanup 独立每日清理 90 天前且已迁入冷表的授信快照，
+	// 与热表删除开关解耦，不随 log_hot_cleanup 一起停用。
+	SystemTaskTypeCreditSnapshotCleanup = "credit_snapshot_cleanup"
 )
 
 var ErrSystemTaskLockLost = errors.New("system task lock lost")

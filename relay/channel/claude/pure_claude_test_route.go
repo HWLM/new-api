@@ -628,7 +628,14 @@ func ExtractRecentUserTexts(body []byte, maxTurns int) []string {
 	}
 	texts := extractNonEmptyUserTextsFromArray(body, "messages")
 	if len(texts) == 0 {
-		texts = extractNonEmptyUserTextsFromArray(body, "input")
+		input := gjson.GetBytes(body, "input")
+		if input.Type == gjson.String {
+			if strings.TrimSpace(input.String()) != "" {
+				texts = []string{input.String()}
+			}
+		} else if input.IsArray() {
+			texts = extractNonEmptyUserTextsFromArray(body, "input")
+		}
 	}
 	if len(texts) <= maxTurns {
 		return texts

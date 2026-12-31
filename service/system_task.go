@@ -92,6 +92,7 @@ func init() {
 	RegisterSystemTaskHandler(logCleanupHandler{})
 	RegisterSystemTaskHandler(logStatsDailyRefreshHandler{})
 	RegisterSystemTaskHandler(logHotCleanupHandler{})
+	RegisterSystemTaskHandler(creditSnapshotCleanupHandler{})
 }
 
 type LogCleanupPayload struct {
@@ -211,8 +212,13 @@ func runSystemTaskDailyTriggerPass(now time.Time) {
 	} else if model.LogStatsDailyEnabled() {
 		logger.LogWarn(context.Background(), "system task daily trigger skipped: log_stats_daily_enabled is on but log_stats_daily table is missing")
 	}
-	if inLogHotCleanupTriggerWindow(shanghaiNow) && model.LogArchiveRoutingAvailable() {
+	if inLogHotCleanupTriggerWindow(shanghaiNow) && model.LogArchiveRoutingAvailable() && model.LogHotDeleteEnabled() {
 		ensureDailySystemTask(model.SystemTaskTypeLogHotCleanup, todayStart, LogHotCleanupPayload{})
+	}
+	// 过期授信快照清理独立于热表删除开关：只要冷表读取可用就每天清理，
+	// 避免业务侧暂不删热表时 90 天前的归档快照长期堆积。
+	if model.LogArchiveRoutingAvailable() && model.LogArchiveTableAvailable() {
+		ensureDailySystemTask(model.SystemTaskTypeCreditSnapshotCleanup, todayStart, CreditSnapshotCleanupPayload{})
 	}
 }
 

@@ -8,6 +8,7 @@ import (
 	"github.com/QuantumNous/new-api/logger"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -49,6 +50,23 @@ func ApplyPureClaudeIdentityOverride(request *dto.ClaudeRequest, info *relaycomm
 	}
 	appendPureClaudeSystemText(request, pureClaudeIdentityInstruction)
 	return true
+}
+
+// PureClaudeIdentityOverrideTokens returns the estimated token count of the
+// internal identity instruction injected when pure_claude + identity_override
+// are active on the channel, or 0 otherwise.
+func PureClaudeIdentityOverrideTokens(info *relaycommon.RelayInfo, model string) int {
+	if !pureClaudeIdentityOverrideEnabled(info) {
+		return 0
+	}
+	if model == "" && info != nil {
+		if info.ChannelMeta != nil && info.UpstreamModelName != "" {
+			model = info.UpstreamModelName
+		} else {
+			model = info.OriginModelName
+		}
+	}
+	return service.CountTextToken(pureClaudeIdentityInstruction, model)
 }
 
 // resetPureClaudeIdentityDetector starts a fresh detection state for a new

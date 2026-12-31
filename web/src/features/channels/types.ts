@@ -80,6 +80,12 @@ export type Channel = z.infer<typeof channelSchema>
 // Channel Settings Types
 // ============================================================================
 
+export interface TestRouteJudgeQuestion {
+  id?: string
+  name?: string
+  prompt: string
+}
+
 export interface ChannelSettings {
   force_format?: boolean
   thinking_to_content?: boolean
@@ -101,9 +107,12 @@ export interface ChannelSettings {
   test_route_enabled?: boolean
   test_route_channel_id?: number
   test_route_fallback_on_error?: boolean
+  test_route_strip_thinking_signature?: boolean
   test_route_rules?: string
   test_route_judge_enabled?: boolean
+  test_route_judge_all_turns?: boolean
   test_route_judge_prompt?: string
+  test_route_judge_questions?: TestRouteJudgeQuestion[]
   test_route_judge_threshold?: number
 }
 

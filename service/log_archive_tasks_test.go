@@ -345,7 +345,9 @@ func TestDailyTriggerCreatesTasksOncePerDay(t *testing.T) {
 		common.OptionMap = map[string]string{}
 	}
 	prevValue, had := common.OptionMap[model.OptionKeyLogArchiveReadEnabled]
+	prevDeleteValue, hadDelete := common.OptionMap[model.OptionKeyLogHotDeleteEnabled]
 	delete(common.OptionMap, model.OptionKeyLogArchiveReadEnabled)
+	delete(common.OptionMap, model.OptionKeyLogHotDeleteEnabled)
 	common.OptionMapRWMutex.Unlock()
 	t.Cleanup(func() {
 		common.SetDatabaseTypes(prevMain, prevLog)
@@ -354,6 +356,11 @@ func TestDailyTriggerCreatesTasksOncePerDay(t *testing.T) {
 			common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = prevValue
 		} else {
 			delete(common.OptionMap, model.OptionKeyLogArchiveReadEnabled)
+		}
+		if hadDelete {
+			common.OptionMap[model.OptionKeyLogHotDeleteEnabled] = prevDeleteValue
+		} else {
+			delete(common.OptionMap, model.OptionKeyLogHotDeleteEnabled)
 		}
 		common.OptionMapRWMutex.Unlock()
 	})
@@ -377,9 +384,16 @@ func TestDailyTriggerCreatesTasksOncePerDay(t *testing.T) {
 	runSystemTaskDailyTriggerPass(buildTime(3, 0))
 	assert.Equal(t, int64(0), countSystemTasks(t, model.SystemTaskTypeLogHotCleanup))
 
-	// 打开冷表开关：03:00 创建清理任务（允许窗口 02:00–06:00 内）
+	// 打开冷表开关但仍未打开热表删除开关：03:00 窗口内不创建清理任务
 	common.OptionMapRWMutex.Lock()
 	common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = "true"
+	common.OptionMapRWMutex.Unlock()
+	runSystemTaskDailyTriggerPass(buildTime(3, 0))
+	assert.Equal(t, int64(0), countSystemTasks(t, model.SystemTaskTypeLogHotCleanup), "删除开关关闭时不创建清理任务")
+
+	// 打开热表删除开关：03:00 创建清理任务（允许窗口 02:00–06:00 内）
+	common.OptionMapRWMutex.Lock()
+	common.OptionMap[model.OptionKeyLogHotDeleteEnabled] = "true"
 	common.OptionMapRWMutex.Unlock()
 	runSystemTaskDailyTriggerPass(buildTime(3, 0))
 	assert.Equal(t, int64(1), countSystemTasks(t, model.SystemTaskTypeLogHotCleanup))
@@ -429,7 +443,9 @@ func TestDailyTriggerCleanupWindowBoundaries(t *testing.T) {
 			common.OptionMap = map[string]string{}
 		}
 		prevValue, had := common.OptionMap[model.OptionKeyLogArchiveReadEnabled]
+		prevDeleteValue, hadDelete := common.OptionMap[model.OptionKeyLogHotDeleteEnabled]
 		common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = "true"
+		common.OptionMap[model.OptionKeyLogHotDeleteEnabled] = "true"
 		common.OptionMapRWMutex.Unlock()
 		t.Cleanup(func() {
 			common.SetDatabaseTypes(prevMain, prevLog)
@@ -438,6 +454,11 @@ func TestDailyTriggerCleanupWindowBoundaries(t *testing.T) {
 				common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = prevValue
 			} else {
 				delete(common.OptionMap, model.OptionKeyLogArchiveReadEnabled)
+			}
+			if hadDelete {
+				common.OptionMap[model.OptionKeyLogHotDeleteEnabled] = prevDeleteValue
+			} else {
+				delete(common.OptionMap, model.OptionKeyLogHotDeleteEnabled)
 			}
 			common.OptionMapRWMutex.Unlock()
 		})
@@ -579,8 +600,8 @@ func TestLogHotCleanupSnapshotRetention(t *testing.T) {
 	require.NoError(t, db.Create(&[]model.CreditLogSnapshot{
 		{LogId: 701, CreatedAt: cutoff - 1}, {LogId: 702, CreatedAt: cutoff}, {LogId: 703, CreatedAt: cutoff - 1},
 	}).Error)
-	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogHotCleanup, LogHotCleanupPayload{}, "expire")
-	runLogHotCleanupWithClock(context.Background(), task, "expire", func() int64 { return now }, func() bool { return true }, nil)
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeCreditSnapshotCleanup, CreditSnapshotCleanupPayload{}, "expire")
+	runCreditSnapshotCleanupTaskWithClock(context.Background(), task, "expire", now, func() bool { return true })
 	finished := reloadTaskForTest(t, task.TaskID)
 	require.Equal(t, model.SystemTaskStatusSucceeded, finished.Status, finished.Error)
 	var ids []int
@@ -590,6 +611,27 @@ func TestLogHotCleanupSnapshotRetention(t *testing.T) {
 	setPostgresArchiveRoutingForServiceTest(t, false)
 	_, err := StartLogCleanupTask(now)
 	require.ErrorContains(t, err, "禁止旧日志清理")
+}
+
+// 删除开关关闭时，log_hot_cleanup 直接跳过，不删除热表数据。
+func TestLogHotCleanupSkipsWhenDeleteDisabled(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+	realNow := common.GetTimestamp()
+	todayStart := model.LogTodayStartUnix(realNow)
+	hotStart := model.LogHotStartUnix(realNow)
+	now := todayStart + 3*3600
+	dayA := hotStart - 3*model.LogSecondsPerDay
+	require.NoError(t, model.LOG_DB.Create(&model.Log{
+		Id: 801, UserId: 1, Type: model.LogTypeConsume, Quota: 10, CreatedAt: dayA + 100, Other: `{}`,
+	}).Error)
+
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogHotCleanup, LogHotCleanupPayload{}, "delete-off")
+	runLogHotCleanupWithOptions(context.Background(), task, "delete-off",
+		func() int64 { return now }, func() bool { return true }, func() bool { return false }, nil)
+	finished := reloadTaskForTest(t, task.TaskID)
+	require.Equal(t, model.SystemTaskStatusSucceeded, finished.Status, finished.Error)
+	assert.Equal(t, []int{801}, listLogIDsForTest(t, "logs"), "删除开关关闭时不删热表")
 }
 
 func TestLogHotCleanupCopiesVerifiesDeletesAndKeepsHotWindow(t *testing.T) {
@@ -672,13 +714,18 @@ func TestLogHotCleanupVerifyMismatchFailsWithoutDeleting(t *testing.T) {
 		})
 
 	reloaded := reloadTaskForTest(t, task.TaskID)
-	require.Equal(t, model.SystemTaskStatusFailed, reloaded.Status)
-	assert.Contains(t, reloaded.Error, "verify mismatch")
-	assert.Equal(t, []int{501}, listLogIDsForTest(t, "logs"), "校验失败绝不删除热表数据")
+	require.Equal(t, model.SystemTaskStatusSucceeded, reloaded.Status, reloaded.Error)
+	result := LogHotCleanupResult{}
+	require.NoError(t, common.UnmarshalJsonStr(reloaded.Result, &result))
+	require.Equal(t, 1, result.AbnormalDayCount)
+	require.Len(t, result.AbnormalDays, 1)
+	assert.Equal(t, model.LogStatsDateLowerBound(dayA), result.AbnormalDays[0].Date)
+	assert.Contains(t, result.AbnormalDays[0].Reason, "verify mismatch")
+	assert.Equal(t, []int{501}, listLogIDsForTest(t, "logs"), "异常日绝不删除热表数据")
 	assert.Equal(t, 0, vacuumCalls)
 	state := LogHotCleanupState{}
 	require.NoError(t, reloaded.DecodeState(&state))
-	assert.False(t, state.Unfinished, "整日校验失败不自动续跑")
+	assert.False(t, state.Unfinished)
 }
 
 // 整日校验加强（用户 2026-12-25 确认）：总数与汇总指标一致、但按 type 分组行数分布不同
@@ -732,13 +779,18 @@ func TestLogHotCleanupVerifyTypeCountMismatchFailsWithoutDeleting(t *testing.T) 
 		})
 
 	reloaded := reloadTaskForTest(t, task.TaskID)
-	require.Equal(t, model.SystemTaskStatusFailed, reloaded.Status)
-	assert.Contains(t, reloaded.Error, "type count mismatch")
+	require.Equal(t, model.SystemTaskStatusSucceeded, reloaded.Status, reloaded.Error)
+	result := LogHotCleanupResult{}
+	require.NoError(t, common.UnmarshalJsonStr(reloaded.Result, &result))
+	require.Equal(t, 1, result.AbnormalDayCount)
+	require.Len(t, result.AbnormalDays, 1)
+	assert.Equal(t, model.LogStatsDateLowerBound(dayA), result.AbnormalDays[0].Date)
+	assert.Contains(t, result.AbnormalDays[0].Reason, "type count mismatch")
 	assert.Equal(t, []int{701, 702}, listLogIDsForTest(t, "logs"), "type 分布不一致校验失败，绝不删除热表数据")
 	assert.Equal(t, 0, vacuumCalls)
 	state := LogHotCleanupState{}
 	require.NoError(t, reloaded.DecodeState(&state))
-	assert.False(t, state.Unfinished, "整日校验失败不自动续跑")
+	assert.False(t, state.Unfinished)
 }
 
 // type IS NULL 的历史行：按 type 分组统计不得把 NULL 直接扫描进 int 报错导致整日校验失败、
@@ -792,6 +844,54 @@ func TestLogHotCleanupTreatsNullTypeAsZero(t *testing.T) {
 	assert.Equal(t, 1, vacuumCalls)
 	assert.Empty(t, listLogIDsForTest(t, "logs"), "校验通过后热表该日数据已清理")
 	assert.Equal(t, []int{801, 802}, listLogIDsForTest(t, model.LogArchiveTableName))
+}
+
+// 倒序清理遇到异常日跳过并继续处理更早日期；下一次任务重新校验异常日，修复后可正常删除。
+func TestLogHotCleanupSkipsAbnormalDayAndContinuesOlder(t *testing.T) {
+	truncate(t)
+	seedLogStatsDailyArchiveTableForTest(t)
+
+	realNow := common.GetTimestamp()
+	todayStart := model.LogTodayStartUnix(realNow)
+	hotStart := model.LogHotStartUnix(realNow)
+	now := todayStart + 3*3600
+	dayOlder := hotStart - 3*model.LogSecondsPerDay
+	dayNewer := hotStart - 2*model.LogSecondsPerDay
+
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{Id: 1101, UserId: 1, Type: model.LogTypeConsume, Quota: 10, CreatedAt: dayOlder + 100, Other: `{}`},
+		{Id: 1201, UserId: 1, Type: model.LogTypeConsume, Quota: 20, CreatedAt: dayNewer + 100, Other: `{}`},
+	}).Error)
+	require.NoError(t, model.LOG_DB.Table(model.LogArchiveTableName).Create(&[]model.Log{
+		{Id: 1101, UserId: 1, Type: model.LogTypeConsume, Quota: 10, CreatedAt: dayOlder + 100, Other: `{}`},
+		{Id: 1201, UserId: 1, Type: model.LogTypeConsume, Quota: 999, CreatedAt: dayNewer + 100, Other: `{}`},
+	}).Error)
+
+	task := createAndClaimTaskForTest(t, model.SystemTaskTypeLogHotCleanup, LogHotCleanupPayload{}, "abnormal-continue")
+	runLogHotCleanupWithClock(context.Background(), task, "abnormal-continue",
+		func() int64 { return now }, func() bool { return true }, func(context.Context) (string, error) { return "ok", nil })
+	reloaded := reloadTaskForTest(t, task.TaskID)
+	require.Equal(t, model.SystemTaskStatusSucceeded, reloaded.Status, reloaded.Error)
+	result := LogHotCleanupResult{}
+	require.NoError(t, common.UnmarshalJsonStr(reloaded.Result, &result))
+	require.Equal(t, 1, result.AbnormalDayCount)
+	require.Len(t, result.AbnormalDays, 1)
+	assert.Equal(t, model.LogStatsDateLowerBound(dayNewer), result.AbnormalDays[0].Date)
+	assert.Equal(t, int64(1), result.VerifiedDays)
+	assert.Equal(t, []int{1201}, listLogIDsForTest(t, "logs"), "异常日保留，较早的正常日已删除")
+	assert.Equal(t, []int{1101, 1201}, listLogIDsForTest(t, model.LogArchiveTableName))
+
+	// 修复异常日后，下一次任务重新校验该日并完成删除。
+	require.NoError(t, model.LOG_DB.Table(model.LogArchiveTableName).Where("id = ?", 1201).Update("quota", 20).Error)
+	task2 := createAndClaimTaskForTest(t, model.SystemTaskTypeLogHotCleanup, LogHotCleanupPayload{}, "abnormal-retry")
+	runLogHotCleanupWithClock(context.Background(), task2, "abnormal-retry",
+		func() int64 { return now }, func() bool { return true }, func(context.Context) (string, error) { return "ok", nil })
+	reloaded2 := reloadTaskForTest(t, task2.TaskID)
+	require.Equal(t, model.SystemTaskStatusSucceeded, reloaded2.Status, reloaded2.Error)
+	result2 := LogHotCleanupResult{}
+	require.NoError(t, common.UnmarshalJsonStr(reloaded2.Result, &result2))
+	assert.Equal(t, 0, result2.AbnormalDayCount)
+	assert.Empty(t, listLogIDsForTest(t, "logs"))
 }
 
 // 冷表路由开关关闭：任务直接以成功（跳过）结束，不做任何复制 / 删除。
@@ -860,7 +960,7 @@ func TestLogHotCleanupStopsAtDeadlineAndResumesNextRun(t *testing.T) {
 	firstState := LogHotCleanupState{}
 	require.NoError(t, reloaded.DecodeState(&firstState))
 	assert.True(t, firstState.Unfinished)
-	assert.Equal(t, dayA, firstState.DayStart, "断点停在最早未处理的自然日")
+	assert.Equal(t, dayB, firstState.DayStart, "倒序断点停在最新待处理自然日")
 	assert.Equal(t, 4, len(listLogIDsForTest(t, "logs")), "06:00 后不取新批次，不删除")
 	assert.Equal(t, 0, vacuumCalls)
 
@@ -2099,8 +2199,13 @@ func TestLogHotCleanupFullRowMismatchFailsWithoutDeleting(t *testing.T) {
 		})
 
 	reloaded := reloadTaskForTest(t, task.TaskID)
-	require.Equal(t, model.SystemTaskStatusFailed, reloaded.Status)
-	assert.Contains(t, reloaded.Error, "full-row verify mismatch")
+	require.Equal(t, model.SystemTaskStatusSucceeded, reloaded.Status, reloaded.Error)
+	result := LogHotCleanupResult{}
+	require.NoError(t, common.UnmarshalJsonStr(reloaded.Result, &result))
+	require.Equal(t, 1, result.AbnormalDayCount)
+	require.Len(t, result.AbnormalDays, 1)
+	assert.Equal(t, model.LogStatsDateLowerBound(dayA), result.AbnormalDays[0].Date)
+	assert.Contains(t, result.AbnormalDays[0].Reason, "full-row verify mismatch")
 	assert.Equal(t, []int{901}, listLogIDsForTest(t, "logs"), "全字段校验失败绝不删除热表数据")
 }
 

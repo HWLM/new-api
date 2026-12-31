@@ -9,6 +9,7 @@ import (
 	"github.com/gin-gonic/gin"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/relaykit/types"
 )
@@ -53,50 +54,24 @@ func TestShouldFallbackFromTestRouteTarget(t *testing.T) {
 	}
 }
 
-func TestShouldFallbackToTestRouteOriginalOnlyForRedirectedTarget(t *testing.T) {
+func TestMarkTestRouteStripThinking(t *testing.T) {
 	c := newTestRouteFallbackContext()
-	markTestRouteRedirect(c, 1, 2)
+	markTestRouteStripThinking(c, 2, true)
+	if got := common.GetContextKeyInt(c, constant.ContextKeyTestRouteStripThinkingTargetChannelId); got != 2 {
+		t.Fatalf("strip target channel when enabled = %d, want 2", got)
+	}
 
-	// Another channel failing (e.g. the original channel on a later retry) must not trigger the fallback.
-	if ShouldFallbackToTestRouteOriginal(c, 1, upstreamError(503)) {
-		t.Fatal("expected no fallback for a channel other than the test-route target")
-	}
-	// The target failing with a client-caused error keeps the error.
-	if ShouldFallbackToTestRouteOriginal(c, 2, upstreamError(400)) {
-		t.Fatal("expected no fallback for a 400 from the target channel")
-	}
-	if !ShouldFallbackToTestRouteOriginal(c, 2, upstreamError(503)) {
-		t.Fatal("expected fallback for a 503 from the target channel")
+	markTestRouteStripThinking(c, 2, false)
+	if got := common.GetContextKeyInt(c, constant.ContextKeyTestRouteStripThinkingTargetChannelId); got != 0 {
+		t.Fatalf("strip target channel when disabled = %d, want 0", got)
 	}
 }
 
-func TestShouldFallbackToTestRouteOriginalWithoutRedirect(t *testing.T) {
+func TestTestRouteErrorFallbackDoesNotSetStripThinkingMarker(t *testing.T) {
 	c := newTestRouteFallbackContext()
-	if ShouldFallbackToTestRouteOriginal(c, 2, upstreamError(503)) {
-		t.Fatal("expected no fallback when the request was never redirected")
-	}
-}
-
-func TestTakeTestRouteFallbackChannelIDIsConsumedOnce(t *testing.T) {
-	c := newTestRouteFallbackContext()
-	markTestRouteRedirect(c, 1, 2)
-
-	if got := TakeTestRouteFallbackChannelID(c); got != 1 {
-		t.Fatalf("first take = %d, want original channel 1", got)
-	}
-	// Second take returns nothing: A -> B -> A, never back to B.
-	if got := TakeTestRouteFallbackChannelID(c); got != 0 {
-		t.Fatalf("second take = %d, want 0", got)
-	}
-	if ShouldFallbackToTestRouteOriginal(c, 2, upstreamError(503)) {
-		t.Fatal("expected the marker to be cleared after the fallback was taken")
-	}
-}
-
-func TestTakeTestRouteFallbackChannelIDWithoutRedirect(t *testing.T) {
-	c := newTestRouteFallbackContext()
-	if got := TakeTestRouteFallbackChannelID(c); got != 0 {
-		t.Fatalf("take without redirect = %d, want 0", got)
+	markTestRouteErrorFallback(c, 1, 2)
+	if got := common.GetContextKeyInt(c, constant.ContextKeyTestRouteStripThinkingTargetChannelId); got != 0 {
+		t.Fatalf("error fallback must not set strip-thinking marker, got %d", got)
 	}
 }
 

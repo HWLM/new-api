@@ -32,6 +32,51 @@ func TestRouteLogTimeWindowUsesArchiveReadyDays(t *testing.T) {
 	assert.Less(t, route.Hot.Start, hotStart+1)
 }
 
+// 倒序清理/异常日跳过会产生非连续的 ready 日期：路由必须按自然日分别落冷表或热表。
+func TestRouteLogTimeWindowPerDayReadyRanges(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
+	require.NoError(t, EnsureLogArchiveStateTables(LOG_DB))
+
+	now := common.GetTimestamp()
+	todayStart := LogTodayStartUnix(now)
+	hotStart := LogHotStartUnix(now)
+	day1 := hotStart - 3*LogSecondsPerDay
+	day2 := hotStart - 2*LogSecondsPerDay
+	day3 := hotStart - LogSecondsPerDay
+	require.NoError(t, MarkLogArchiveDayReady(t.Context(), day1))
+	require.NoError(t, MarkLogArchiveDayReady(t.Context(), day3))
+
+	route := RouteLogTimeWindow(now, day1, todayStart-1)
+	require.Len(t, route.ColdRanges, 2)
+	assert.Equal(t, LogTimeRange{Start: day1, End: day2}, route.ColdRanges[0])
+	assert.Equal(t, LogTimeRange{Start: day3, End: hotStart}, route.ColdRanges[1])
+	require.Len(t, route.HotRanges, 2)
+	assert.Equal(t, LogTimeRange{Start: day2, End: day3}, route.HotRanges[0])
+	assert.Equal(t, LogTimeRange{Start: hotStart, End: todayStart}, route.HotRanges[1])
+	assert.Nil(t, route.Hot, "多段路由不设置单段兼容指针")
+	assert.Nil(t, route.Cold)
+}
+
+// 查询起点不是自然日零点时，起始当天已 ready 仍应按冷表路由，不能因为 day_start < startTimestamp 被丢弃。
+func TestRouteLogTimeWindowStartMidDayReadyDay(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
+	require.NoError(t, EnsureLogArchiveStateTables(LOG_DB))
+
+	now := common.GetTimestamp()
+	hotStart := LogHotStartUnix(now)
+	dayA := hotStart - 3*LogSecondsPerDay
+	require.NoError(t, MarkLogArchiveDayReady(t.Context(), dayA))
+
+	queryStart := dayA + 3600
+	route := RouteLogTimeWindow(now, queryStart, hotStart-1)
+	require.Len(t, route.ColdRanges, 1)
+	assert.Equal(t, LogTimeRange{Start: queryStart, End: dayA + LogSecondsPerDay}, route.ColdRanges[0])
+}
+
 // 状态表存在但目标日期未 ready 时，不能因为时间早于 hotStart 就只读冷表。
 func TestLogHistoryReadTableForDayRequiresReady(t *testing.T) {
 	truncateTables(t)

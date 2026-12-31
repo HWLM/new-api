@@ -87,10 +87,13 @@ type LogSettingsFormValues = z.infer<typeof logSettingsSchema>
 type LogSettingsSectionProps = {
   defaultEnabled: boolean
   defaultArchiveReadEnabled?: boolean
+  defaultHotDeleteEnabled?: boolean
 }
 
 // options 表里的冷表路由开关 key（后端 model.OptionKeyLogArchiveReadEnabled）。
 const LOG_ARCHIVE_READ_OPTION_KEY = 'log_archive_read_enabled'
+// options 表里的热表过期日志删除开关 key（后端 model.OptionKeyLogHotDeleteEnabled）。
+const LOG_HOT_DELETE_OPTION_KEY = 'log_hot_delete_enabled'
 
 type ServerLogInfo = {
   enabled: boolean
@@ -146,6 +149,7 @@ function isActiveLogCleanupTask(task: LogCleanupTask | null) {
 export function LogSettingsSection({
   defaultEnabled,
   defaultArchiveReadEnabled = false,
+  defaultHotDeleteEnabled = false,
 }: LogSettingsSectionProps) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
@@ -153,6 +157,10 @@ export function LogSettingsSection({
     boolean | null
   >(null)
   const [isSavingArchiveRead, setIsSavingArchiveRead] = useState(false)
+  const [hotDeletePendingValue, setHotDeletePendingValue] = useState<
+    boolean | null
+  >(null)
+  const [isSavingHotDelete, setIsSavingHotDelete] = useState(false)
   const form = useForm<LogSettingsFormValues>({
     resolver: zodResolver(logSettingsSchema),
     defaultValues: {
@@ -295,6 +303,22 @@ export function LogSettingsSection({
       /* 错误提示由 useUpdateOption 统一处理 */
     } finally {
       setIsSavingArchiveRead(false)
+    }
+  }
+
+  const handleConfirmHotDeleteToggle = async () => {
+    if (hotDeletePendingValue === null) return
+    setIsSavingHotDelete(true)
+    try {
+      await updateOption.mutateAsync({
+        key: LOG_HOT_DELETE_OPTION_KEY,
+        value: hotDeletePendingValue,
+      })
+      setHotDeletePendingValue(null)
+    } catch {
+      /* 错误提示由 useUpdateOption 统一处理 */
+    } finally {
+      setIsSavingHotDelete(false)
     }
   }
 
@@ -460,24 +484,59 @@ export function LogSettingsSection({
             </h4>
             <p className='text-muted-foreground text-sm'>
               {t(
-                'When enabled, historical log queries read the logs_archive table and the daily hot-table cleanup task runs after verifying the archive data. Only enable this after the business side has completed the archive data migration and verification.'
+                'When enabled, historical log queries older than 30 days read the logs_archive table. Only enable this after the business side has completed the cold archive data migration and verification.'
               )}
             </p>
             {defaultArchiveReadEnabled && (
               <p className='text-amber-600 text-xs dark:text-amber-500'>
                 {t(
-                  'Cold archive reading is enabled. Historical queries older than 30 days read logs_archive; the daily cleanup task deletes verified logs from the hot table.'
+                  'Cold archive reading is enabled. Historical queries older than 30 days read logs_archive; hot-table data remains intact until hot log deletion is enabled.'
                 )}
               </p>
             )}
           </div>
           <Switch
             checked={defaultArchiveReadEnabled}
-            disabled={isSavingArchiveRead}
+            disabled={isSavingArchiveRead || defaultHotDeleteEnabled}
             onCheckedChange={(checked) => setArchiveReadPendingValue(checked)}
             aria-label={t(
               'Enable cold log archive reading (logs_archive)'
             )}
+          />
+        </div>
+      </SettingsControlGroup>
+
+      <SettingsControlGroup className='space-y-3'>
+        <div className='flex items-start justify-between gap-4'>
+          <div className='space-y-1'>
+            <h4 className='text-sm font-medium'>
+              {t('Enable hot log deletion (log_hot_cleanup)')}
+            </h4>
+            <p className='text-muted-foreground text-sm'>
+              {t(
+                'When enabled together with cold archive reading, the daily cleanup task is created during 02:00–06:00 (Asia/Shanghai) to verify archived logs and delete logs older than 30 days from the hot logs table. Keep this off until the business side confirms the hot-table data can be deleted.'
+              )}
+            </p>
+            {defaultHotDeleteEnabled && (
+              <p className='text-amber-600 text-xs dark:text-amber-500'>
+                {t(
+                  'Hot log deletion is enabled. The daily cleanup task will delete verified logs older than 30 days from the hot logs table in batches.'
+                )}
+              </p>
+            )}
+            {!defaultArchiveReadEnabled && (
+              <p className='text-muted-foreground text-xs'>
+                {t(
+                  'Enable cold log archive reading first before enabling hot log deletion.'
+                )}
+              </p>
+            )}
+          </div>
+          <Switch
+            checked={defaultHotDeleteEnabled}
+            disabled={isSavingHotDelete || !defaultArchiveReadEnabled}
+            onCheckedChange={(checked) => setHotDeletePendingValue(checked)}
+            aria-label={t('Enable hot log deletion (log_hot_cleanup)')}
           />
         </div>
       </SettingsControlGroup>
@@ -498,10 +557,10 @@ export function LogSettingsSection({
             <AlertDialogDescription>
               {archiveReadPendingValue
                 ? t(
-                    'Only enable this after the business side has completed the cold archive data migration and verification. Once enabled, queries older than 30 days read logs_archive, and the daily cleanup task will remove verified logs from the hot table.'
+                    'Only enable this after the business side has completed the cold archive data migration and verification. Once enabled, queries older than 30 days read logs_archive. Hot-table log deletion is controlled separately.'
                   )
                 : t(
-                    'Once disabled, historical queries fall back to the logs table and the daily hot-table cleanup task is skipped. Data already moved out of the logs table will no longer be visible in history queries.'
+                    'Once disabled, historical queries fall back to the logs table. Data already moved out of the logs table will no longer be visible in history queries.'
                   )}
             </AlertDialogDescription>
           </AlertDialogHeader>
@@ -519,6 +578,46 @@ export function LogSettingsSection({
               {archiveReadPendingValue
                 ? t('Enable')
                 : t('Disable')}
+            </AlertDialogAction>
+          </AlertDialogFooter>
+        </AlertDialogContent>
+      </AlertDialog>
+
+      <AlertDialog
+        open={hotDeletePendingValue !== null}
+        onOpenChange={(open) => {
+          if (!open && !isSavingHotDelete) setHotDeletePendingValue(null)
+        }}
+      >
+        <AlertDialogContent>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {hotDeletePendingValue
+                ? t('Enable hot log deletion?')
+                : t('Disable hot log deletion?')}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {hotDeletePendingValue
+                ? t(
+                    'Only enable this after confirming that historical logs are safely stored in logs_archive and it is time to delete them from the hot logs table. Once enabled, a daily cleanup task is created automatically during 02:00–06:00 (Asia/Shanghai) and removes verified logs older than 30 days from the hot table in batches.'
+                  )
+                : t(
+                    'Once disabled, no new hot-table cleanup task is created and a running task stops at the next checkpoint without deleting more rows. Data already deleted from the hot logs table will not be restored.'
+                  )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogCancel disabled={isSavingHotDelete}>
+              {t('Cancel')}
+            </AlertDialogCancel>
+            <AlertDialogAction
+              variant={
+                hotDeletePendingValue ? 'default' : 'destructive'
+              }
+              onClick={handleConfirmHotDeleteToggle}
+              disabled={isSavingHotDelete}
+            >
+              {hotDeletePendingValue ? t('Enable') : t('Disable')}
             </AlertDialogAction>
           </AlertDialogFooter>
         </AlertDialogContent>

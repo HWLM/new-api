@@ -83,20 +83,40 @@ type ChannelSettings struct {
 	// affinity skips regular retries. Only effective when TestRouteEnabled is on
 	// and TestRouteChannelId > 0. Off by default.
 	TestRouteFallbackOnError bool `json:"test_route_fallback_on_error,omitempty"`
+	// TestRouteStripThinkingSignature removes historical assistant thinking and
+	// redacted_thinking blocks when a request is redirected to TestRouteChannelId
+	// via regex or Jev judge matching, preventing 400 "Invalid signature in
+	// thinking block" when the target channel verifies signatures issued by the
+	// original channel. Applies only to regex/Jev redirects (not error fallback)
+	// and is never applied if the request falls back to the original channel.
+	// Off by default.
+	TestRouteStripThinkingSignature bool `json:"test_route_strip_thinking_signature,omitempty"`
 	// TestRouteRules overrides the built-in test-request detection rules for this
 	// channel. Empty string means use the default rules; otherwise it is multi-line
 	// rule text (one Go RE2 regexp per line, "#" comments, or minN: multi-condition
 	// lines). See relay/channel/claude/pure_claude_test_route.go.
 	TestRouteRules string `json:"test_route_rules,omitempty"`
 	// TestRouteJudgeEnabled enables invoking the global judge service (Jev) as a
-	// fallback check on new conversations when TestRouteRules does not match.
-	// Multi-turn follow-ups skip the judge and only run regex matching. Only
+	// fallback check when TestRouteRules does not match. By default only plain
+	// chats with <= 4 user turns and no tool history invoke the judge; enable
+	// TestRouteJudgeAllTurns to run on every non-tool-result user turn. Only
 	// effective when TestRouteEnabled is on, and only allowed when the global
 	// judge service URL, API key and model are all configured.
 	TestRouteJudgeEnabled bool `json:"test_route_judge_enabled,omitempty"`
-	// TestRouteJudgePrompt overrides the built-in judge prompt used to classify
-	// whether a request is a test probe. Empty string uses the built-in default.
+	// TestRouteJudgeAllTurns bypasses the <= 4 non-tool user turns eligibility
+	// cap so the judge runs on every user turn when regex rules miss (still
+	// skips pure tool_result continuation turns with no new user text).
+	// Off by default.
+	TestRouteJudgeAllTurns bool `json:"test_route_judge_all_turns,omitempty"`
+	// TestRouteJudgePrompt is the legacy single judge prompt used to classify
+	// whether a request is a test probe when TestRouteJudgeQuestions is empty.
+	// Empty string uses the built-in default questions.
 	TestRouteJudgePrompt string `json:"test_route_judge_prompt,omitempty"`
+	// TestRouteJudgeQuestions defines custom independent yes/no (noul) questions
+	// sent to Jev in a single request; the highest noul score across questions is
+	// compared against TestRouteJudgeThreshold. Empty slice uses legacy
+	// TestRouteJudgePrompt (if non-empty) or the built-in default questions.
+	TestRouteJudgeQuestions []TestRouteJudgeQuestion `json:"test_route_judge_questions,omitempty"`
 	// TestRouteJudgeThreshold overrides the noul score threshold (0, 1] for the
 	// judge service. Zero/unset uses 0.60.
 	TestRouteJudgeThreshold float64 `json:"test_route_judge_threshold,omitempty"`
@@ -106,6 +126,14 @@ type ChannelSettings struct {
 	// HTTP2ConnectionShards spreads HTTP/2 traffic across N independent transports
 	// (1-8). Zero/unset means 1. Ignored when HTTPProtocol is "http1".
 	HTTP2ConnectionShards int `json:"http2_connection_shards,omitempty"`
+}
+
+// TestRouteJudgeQuestion defines one independent yes/no (noul) question sent to
+// the Jev judge service when test-route regex rules do not match.
+type TestRouteJudgeQuestion struct {
+	ID     string `json:"id,omitempty"`
+	Name   string `json:"name,omitempty"`
+	Prompt string `json:"prompt"`
 }
 
 const (

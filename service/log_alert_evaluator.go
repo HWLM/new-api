@@ -6,6 +6,7 @@ import (
 	"encoding/hex"
 	"fmt"
 	"os"
+	"sort"
 	"strings"
 	"sync"
 	"time"
@@ -324,13 +325,22 @@ func buildLogAlertScanParts(nowUnix, windowFrom, windowTo int64) []logAlertScanP
 		return nil
 	}
 	route := model.RouteLogTimeWindow(nowUnix, windowFrom, windowTo-1)
-	parts := make([]logAlertScanPart, 0, 2)
-	if route.Cold != nil {
-		parts = append(parts, logAlertScanPart{table: model.LogArchiveTableName, rng: *route.Cold})
+	parts := make([]logAlertScanPart, 0, len(route.ColdRanges)+len(route.HotRanges)+2)
+	for _, r := range route.ColdRanges {
+		parts = append(parts, logAlertScanPart{table: model.LogArchiveTableName, rng: r})
 	}
-	if route.Hot != nil {
-		parts = append(parts, logAlertScanPart{table: "logs", rng: *route.Hot})
+	for _, r := range route.HotRanges {
+		parts = append(parts, logAlertScanPart{table: "logs", rng: r})
 	}
+	if len(parts) == 0 {
+		if route.Cold != nil {
+			parts = append(parts, logAlertScanPart{table: model.LogArchiveTableName, rng: *route.Cold})
+		}
+		if route.Hot != nil {
+			parts = append(parts, logAlertScanPart{table: "logs", rng: *route.Hot})
+		}
+	}
+	sort.SliceStable(parts, func(i, j int) bool { return parts[i].rng.Start < parts[j].rng.Start })
 	return parts
 }
 

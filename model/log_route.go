@@ -25,6 +25,8 @@ const (
 	OptionKeyLogArchiveReadEnabled = "log_archive_read_enabled"
 	// OptionKeyLogStatsDailyEnabled 日汇总读取开关，默认关闭，首次完整回填成功后开启。
 	OptionKeyLogStatsDailyEnabled = "log_stats_daily_enabled"
+	// OptionKeyLogHotDeleteEnabled 热表过期日志删除开关，默认关闭；开启后才创建并执行 log_hot_cleanup。
+	OptionKeyLogHotDeleteEnabled = "log_hot_delete_enabled"
 
 	LogArchiveTableName    = "logs_archive"
 	LogStatsDailyTableName = "log_stats_daily"
@@ -114,6 +116,23 @@ func LogStatsDailyEnabled() bool {
 	return value == "true" || value == "1"
 }
 
+// LogHotDeleteEnabled 读取热表过期日志删除开关（options：log_hot_delete_enabled），默认关闭。
+func LogHotDeleteEnabled() bool {
+	common.OptionMapRWMutex.RLock()
+	value := common.OptionMap[OptionKeyLogHotDeleteEnabled]
+	common.OptionMapRWMutex.RUnlock()
+	value = strings.ToLower(strings.TrimSpace(value))
+	return value == "true" || value == "1"
+}
+
+// LogArchiveTableAvailable 日志库是否为 PostgreSQL 且 logs_archive 表存在。
+func LogArchiveTableAvailable() bool {
+	if LOG_DB == nil || !common.UsingLogDatabase(common.DatabaseTypePostgreSQL) {
+		return false
+	}
+	return LOG_DB.Migrator().HasTable(LogArchiveTableName)
+}
+
 // LogStatsRoutingAvailable 汇总表 log_stats_daily 是否可用于读取：
 // PostgreSQL 日志库 + 独立开关 log_stats_daily_enabled 开启（默认关闭，首次完整回填成功后开启）。
 // 表是否存在的预检在启动阶段和回填任务中执行，避免热路径每次查元数据。
@@ -183,7 +202,7 @@ func LogHistoryReadTableForDay(dayStart, now int64) string {
 		}
 		return "logs"
 	}
-	if dayStart < LogHotStartUnix(now) {
+	if dayStart < LogHotStartUnix(now) && logTableHasDay(LogArchiveTableName, dayStart) {
 		return LogArchiveTableName
 	}
 	return "logs"
@@ -243,14 +262,55 @@ func (r LogTimeRange) Overlaps(other LogTimeRange) bool {
 }
 
 // LogTimeRoute 是明细 / 聚合查询按时间窗路由的结果。
+// HotRanges / ColdRanges 支持按自然日 ready 状态拆分出的多段区间（时间升序）；
+// Hot / Cold 在仅有一段对应区间时保留兼容指针。
 type LogTimeRoute struct {
 	Target         LogRouteTarget `json:"target"`
 	Hot            *LogTimeRange  `json:"hot,omitempty"`  // logs 热表段（必带 created_at 范围）
 	Cold           *LogTimeRange  `json:"cold,omitempty"` // logs_archive 冷表段
+	HotRanges      []LogTimeRange `json:"hot_ranges,omitempty"`
+	ColdRanges     []LogTimeRange `json:"cold_ranges,omitempty"`
 	ArchiveEnabled bool           `json:"archive_enabled"`
 	HotStart       int64          `json:"hot_start"`
 	QueryStart     int64          `json:"query_start"`
 	QueryEnd       int64          `json:"query_end"`
+}
+
+func appendMergedLogTimeRange(list []LogTimeRange, r LogTimeRange) []LogTimeRange {
+	if r.IsEmpty() {
+		return list
+	}
+	if len(list) > 0 && list[len(list)-1].End == r.Start && r.Start > 0 {
+		list[len(list)-1].End = r.End
+		return list
+	}
+	return append(list, r)
+}
+
+func finalizeLogTimeRoute(route LogTimeRoute, hotRanges, coldRanges []LogTimeRange) LogTimeRoute {
+	route.HotRanges = hotRanges
+	route.ColdRanges = coldRanges
+	route.Hot = nil
+	route.Cold = nil
+	if len(hotRanges) == 1 {
+		r := hotRanges[0]
+		route.Hot = &r
+	}
+	if len(coldRanges) == 1 {
+		r := coldRanges[0]
+		route.Cold = &r
+	}
+	switch {
+	case len(hotRanges) == 0 && len(coldRanges) == 0:
+		route.Target = LogRouteTargetNone
+	case len(hotRanges) > 0 && len(coldRanges) > 0:
+		route.Target = LogRouteTargetMixed
+	case len(hotRanges) > 0:
+		route.Target = LogRouteTargetHot
+	default:
+		route.Target = LogRouteTargetCold
+	}
+	return route
 }
 
 // RouteLogTimeWindow 判定查询窗 [startTimestamp, endTimestamp]（Unix 秒，0 表示不限）的路由。
@@ -270,12 +330,9 @@ func RouteLogTimeWindow(now, startTimestamp, endTimestamp int64) LogTimeRoute {
 	if endTimestamp < 0 {
 		endTimestamp = 0
 	}
-	// 冷表读取边界：优先按已通过整日校验的归档状态；状态表尚无记录时兼容旧的 hotStart 边界。
+	// 冷表读取边界：状态表尚无 ready 记录时兼容旧的 hotStart 边界；
+	// 状态表已有 ready 记录时按自然日逐个判断（支持倒序清理与异常日跳过造成的非连续 ready）。
 	hotStart := LogHotStartUnix(now)
-	archiveReadBefore := hotStart
-	if readyBefore, ok := LogArchiveReadyBefore(); ok && readyBefore < archiveReadBefore {
-		archiveReadBefore = readyBefore
-	}
 	queryEnd := endTimestamp + 1
 	if endTimestamp == 0 {
 		queryEnd = now + 1
@@ -296,36 +353,88 @@ func RouteLogTimeWindow(now, startTimestamp, endTimestamp int64) LogTimeRoute {
 			route.Target = LogRouteTargetNone
 			return route
 		}
-		route.Hot = &LogTimeRange{Start: startTimestamp, End: fallbackEnd}
-		route.Target = LogRouteTargetHot
-		return route
+		return finalizeLogTimeRoute(route,
+			[]LogTimeRange{{Start: startTimestamp, End: fallbackEnd}}, nil)
 	}
 
-	coldEnd := queryEnd
-	if coldEnd > archiveReadBefore {
-		coldEnd = archiveReadBefore
+	oldEnd := queryEnd
+	if oldEnd > hotStart {
+		oldEnd = hotStart
 	}
-	if coldEnd > startTimestamp {
-		route.Cold = &LogTimeRange{Start: startTimestamp, End: coldEnd}
+	// ready 状态按自然日存储；查询起点不是零点时要向下对齐到当天零点，否则会漏掉起始当天已 ready 的冷表数据。
+	readyQueryStart := startTimestamp
+	if readyQueryStart > 0 {
+		readyQueryStart = LogDayStartUnix(readyQueryStart)
+	}
+	readyDays, hasState := LogArchiveReadyDayStarts(readyQueryStart, oldEnd)
+	var hotRanges, coldRanges []LogTimeRange
+	if !hasState {
+		// 状态表无 ready 记录：旧逻辑按 hotStart 切冷/热；但冷表该范围实际没有数据时，
+		// 对应时间应继续读热表，避免新过期日期在冷表缺失时被路由到冷表查空。
+		coldEnd := oldEnd
+		if coldEnd > startTimestamp && LOG_DB != nil && LOG_DB.Migrator().HasTable(LogArchiveTableName) {
+			var maxCold int64
+			q := LOG_DB.Table(LogArchiveTableName).
+				Select("COALESCE(MAX(created_at), 0)").
+				Where("created_at < ?", coldEnd)
+			if startTimestamp > 0 {
+				q = q.Where("created_at >= ?", startTimestamp)
+			}
+			if err := q.Scan(&maxCold).Error; err != nil {
+				common.SysError("failed to read logs_archive max created_at: " + err.Error())
+			} else if maxCold == 0 {
+				coldEnd = startTimestamp
+			} else {
+				dayEnd := LogDayEndUnix(maxCold)
+				if dayEnd < coldEnd {
+					coldEnd = dayEnd
+				}
+			}
+		}
+		if coldEnd > startTimestamp {
+			coldRanges = appendMergedLogTimeRange(coldRanges, LogTimeRange{Start: startTimestamp, End: coldEnd})
+		}
+		if coldEnd < oldEnd {
+			hotRanges = appendMergedLogTimeRange(hotRanges, LogTimeRange{Start: coldEnd, End: oldEnd})
+		}
+	} else {
+		cursor := startTimestamp
+		for _, day := range readyDays {
+			if day >= oldEnd {
+				break
+			}
+			dayEnd := day + LogSecondsPerDay
+			if dayEnd <= startTimestamp {
+				continue
+			}
+			dayStart := day
+			if dayStart < startTimestamp {
+				dayStart = startTimestamp
+			}
+			if dayEnd > oldEnd {
+				dayEnd = oldEnd
+			}
+			if dayStart > cursor {
+				hotRanges = appendMergedLogTimeRange(hotRanges, LogTimeRange{Start: cursor, End: dayStart})
+				cursor = dayStart
+			}
+			if dayEnd > cursor {
+				coldRanges = appendMergedLogTimeRange(coldRanges, LogTimeRange{Start: cursor, End: dayEnd})
+				cursor = dayEnd
+			}
+		}
+		if cursor < oldEnd {
+			hotRanges = appendMergedLogTimeRange(hotRanges, LogTimeRange{Start: cursor, End: oldEnd})
+		}
 	}
 	hotBegin := startTimestamp
-	if hotBegin < archiveReadBefore {
-		hotBegin = archiveReadBefore
+	if hotBegin < hotStart {
+		hotBegin = hotStart
 	}
 	if queryEnd > hotBegin {
-		route.Hot = &LogTimeRange{Start: hotBegin, End: queryEnd}
+		hotRanges = appendMergedLogTimeRange(hotRanges, LogTimeRange{Start: hotBegin, End: queryEnd})
 	}
-	switch {
-	case route.Hot == nil && route.Cold == nil:
-		route.Target = LogRouteTargetNone
-	case route.Hot != nil && route.Cold != nil:
-		route.Target = LogRouteTargetMixed
-	case route.Hot != nil:
-		route.Target = LogRouteTargetHot
-	default:
-		route.Target = LogRouteTargetCold
-	}
-	return route
+	return finalizeLogTimeRoute(route, hotRanges, coldRanges)
 }
 
 // LogAggregateRoute 描述统计聚合（可用汇总表预聚合）按时间窗的拆分结果。
@@ -388,6 +497,17 @@ func RouteLogAggregateWindow(now, startTimestamp, endTimestamp int64) LogAggrega
 		if endTimestamp != 0 {
 			fallbackEnd = endTimestamp + 1
 		}
+		if route.ArchiveEnabled {
+			// 汇总表不可用时仍按冷热路由拆分历史段，避免热表已删除的旧数据在统计中缺失。
+			endTs := int64(0)
+			if fallbackEnd > 0 {
+				endTs = fallbackEnd - 1
+			}
+			live := RouteLogTimeWindow(now, startTimestamp, endTs)
+			route.Hot = append(route.Hot, live.HotRanges...)
+			route.Cold = append(route.Cold, live.ColdRanges...)
+			return route
+		}
 		route.Hot = append(route.Hot, LogTimeRange{Start: startTimestamp, End: fallbackEnd})
 		return route
 	}
@@ -398,7 +518,7 @@ func RouteLogAggregateWindow(now, startTimestamp, endTimestamp int64) LogAggrega
 		historyEnd = statsStart
 	}
 	if historyEnd > startTimestamp {
-		appendAggregateLiveSegment(&route, LogTimeRange{Start: startTimestamp, End: historyEnd})
+		appendAggregateLiveSegment(&route, now, LogTimeRange{Start: startTimestamp, End: historyEnd})
 	}
 
 	// 汇总覆盖段（只能使用完整自然日）：
@@ -421,14 +541,14 @@ func RouteLogAggregateWindow(now, startTimestamp, endTimestamp int64) LogAggrega
 		if alignedEnd > alignedStart {
 			route.Stats = append(route.Stats, LogTimeRange{Start: alignedStart, End: alignedEnd})
 			if alignedStart > statsBegin {
-				appendAggregateLiveSegment(&route, LogTimeRange{Start: statsBegin, End: alignedStart})
+				appendAggregateLiveSegment(&route, now, LogTimeRange{Start: statsBegin, End: alignedStart})
 			}
 			if statsCoverEnd > alignedEnd {
-				appendAggregateLiveSegment(&route, LogTimeRange{Start: alignedEnd, End: statsCoverEnd})
+				appendAggregateLiveSegment(&route, now, LogTimeRange{Start: alignedEnd, End: statsCoverEnd})
 			}
 		} else {
 			// 不足一个完整自然日：整段回退明细表。
-			appendAggregateLiveSegment(&route, LogTimeRange{Start: statsBegin, End: statsCoverEnd})
+			appendAggregateLiveSegment(&route, now, LogTimeRange{Start: statsBegin, End: statsCoverEnd})
 		}
 	}
 
@@ -443,8 +563,8 @@ func RouteLogAggregateWindow(now, startTimestamp, endTimestamp int64) LogAggrega
 	return route
 }
 
-// appendAggregateLiveSegment 把不能用汇总表的区间按 hotStart 拆到 Hot（logs）/ Cold（logs_archive）。
-func appendAggregateLiveSegment(route *LogAggregateRoute, r LogTimeRange) {
+// appendAggregateLiveSegment 把不能用汇总表的区间按自然日 ready 状态拆到 Hot（logs）/ Cold（logs_archive）。
+func appendAggregateLiveSegment(route *LogAggregateRoute, now int64, r LogTimeRange) {
 	if r.IsEmpty() {
 		return
 	}
@@ -452,26 +572,16 @@ func appendAggregateLiveSegment(route *LogAggregateRoute, r LogTimeRange) {
 		route.Hot = append(route.Hot, r)
 		return
 	}
-	hotStart := route.ArchiveReadBefore
-	if hotStart <= 0 || hotStart > route.HotStart {
-		hotStart = route.HotStart
+	endTs := int64(0)
+	if r.End > 0 {
+		endTs = r.End - 1
 	}
-	if r.Start < hotStart {
-		coldEnd := r.End
-		if coldEnd == 0 || coldEnd > hotStart {
-			coldEnd = hotStart
-		}
-		if coldEnd > r.Start {
-			route.Cold = append(route.Cold, LogTimeRange{Start: r.Start, End: coldEnd})
-		}
+	live := RouteLogTimeWindow(now, r.Start, endTs)
+	for _, hr := range live.HotRanges {
+		route.Hot = append(route.Hot, hr)
 	}
-	hotBegin := r.Start
-	if hotBegin < hotStart {
-		hotBegin = hotStart
-	}
-	hotEnd := r.End
-	if hotEnd == 0 || hotEnd > hotBegin {
-		route.Hot = append(route.Hot, LogTimeRange{Start: hotBegin, End: hotEnd})
+	for _, cr := range live.ColdRanges {
+		route.Cold = append(route.Cold, cr)
 	}
 }
 

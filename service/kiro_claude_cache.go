@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -21,9 +22,10 @@ const (
 	kiroClaudeCacheOpenAIKeyPrefix = "newapi:kiro_claude_cache_oai:v1"
 	kiroClaudeCacheMinPrefixTokens = 1024
 	kiroClaudeCacheMaxBreakpoints  = 4
-	kiroClaudeCacheLookbackBlocks  = 20
-	kiroClaudeCacheTTL5mSeconds    = 300
-	kiroClaudeCacheTTL1hSeconds    = 3600
+	kiroClaudeCacheLookbackBlocks  = 256
+	kiroClaudeCacheTTL5mSeconds   = 300
+	kiroClaudeCacheTTL1hSeconds   = 3600
+	kiroClaudeBillingHeaderPrefix = "x-anthropic-billing-header:"
 )
 
 var kiroClaudeCacheCommitScript = redis.NewScript(`
@@ -143,22 +145,24 @@ func prepareKiroClaudeCacheWithMode(
 		}
 	}
 
+	minPrefixTokens := kiroClaudeMinCacheableTokens(model)
+
 	var targets []kiroClaudeBreakpointTarget
 	if openAIAutoMode {
-		targets = collectKiroOpenAIAutoBreakpoints(blocks, entries)
+		targets = collectKiroOpenAIAutoBreakpoints(blocks, entries, minPrefixTokens)
 	} else {
-		targets = collectKiroClaudeBreakpoints(request, blocks, entries)
+		targets = collectKiroClaudeBreakpoints(request, blocks, entries, minPrefixTokens)
 	}
 
 	accountedIdx := -1
 	accountedTokens := 0
 	for _, target := range targets {
 		bpIdx := target.index
-		if bpIdx <= accountedIdx || entries[bpIdx].cumulative < kiroClaudeCacheMinPrefixTokens {
+		if bpIdx <= accountedIdx || entries[bpIdx].cumulative < minPrefixTokens {
 			continue
 		}
 
-		hitIdx, hitTTL := lookupKiroClaudePrefixHit(ctx, entries, bpIdx, accountedIdx)
+		hitIdx, hitTTL := lookupKiroClaudePrefixHit(ctx, entries, bpIdx, accountedIdx, minPrefixTokens)
 		if hitIdx == bpIdx {
 			segmentTokens := entries[bpIdx].cumulative - accountedTokens
 			state.SimulatedCacheReadInput += segmentTokens
@@ -218,13 +222,14 @@ func collectKiroClaudeBreakpoints(
 	request *dto.ClaudeRequest,
 	blocks []kiroClaudeCacheBlock,
 	entries []kiroClaudePrefixEntry,
+	minPrefixTokens int,
 ) []kiroClaudeBreakpointTarget {
 	targets := make([]kiroClaudeBreakpointTarget, 0, kiroClaudeCacheMaxBreakpoints)
 	for i := range blocks {
 		if len(targets) >= kiroClaudeCacheMaxBreakpoints {
 			break
 		}
-		if blocks[i].ttl == "" || entries[i].cumulative < kiroClaudeCacheMinPrefixTokens {
+		if blocks[i].ttl == "" || entries[i].cumulative < minPrefixTokens {
 			continue
 		}
 		targets = append(targets, kiroClaudeBreakpointTarget{
@@ -237,7 +242,7 @@ func collectKiroClaudeBreakpoints(
 		if topTTL, ok := kiroClaudeCacheTTL(request.CacheControl); ok {
 			lastIdx := len(blocks) - 1
 			alreadySelected := len(targets) > 0 && targets[len(targets)-1].index == lastIdx
-			if !alreadySelected && entries[lastIdx].cumulative >= kiroClaudeCacheMinPrefixTokens {
+			if !alreadySelected && entries[lastIdx].cumulative >= minPrefixTokens {
 				targets = append(targets, kiroClaudeBreakpointTarget{
 					index: lastIdx,
 					ttl:   topTTL,
@@ -251,6 +256,7 @@ func collectKiroClaudeBreakpoints(
 func collectKiroOpenAIAutoBreakpoints(
 	blocks []kiroClaudeCacheBlock,
 	entries []kiroClaudePrefixEntry,
+	minPrefixTokens int,
 ) []kiroClaudeBreakpointTarget {
 	if len(blocks) == 0 {
 		return nil
@@ -264,14 +270,14 @@ func collectKiroOpenAIAutoBreakpoints(
 			break
 		}
 	}
-	if staticPrefixEnd >= 0 && entries[staticPrefixEnd].cumulative >= kiroClaudeCacheMinPrefixTokens {
+	if staticPrefixEnd >= 0 && entries[staticPrefixEnd].cumulative >= minPrefixTokens {
 		targets = append(targets, kiroClaudeBreakpointTarget{
 			index: staticPrefixEnd,
 			ttl:   "5m",
 		})
 	}
 	lastIdx := len(blocks) - 1
-	if lastIdx != staticPrefixEnd && entries[lastIdx].cumulative >= kiroClaudeCacheMinPrefixTokens {
+	if lastIdx != staticPrefixEnd && entries[lastIdx].cumulative >= minPrefixTokens {
 		targets = append(targets, kiroClaudeBreakpointTarget{
 			index: lastIdx,
 			ttl:   "5m",
@@ -288,6 +294,7 @@ func lookupKiroClaudePrefixHit(
 	entries []kiroClaudePrefixEntry,
 	bpIdx int,
 	accountedIdx int,
+	minPrefixTokens int,
 ) (int, string) {
 	minIdx := bpIdx - kiroClaudeCacheLookbackBlocks
 	if minIdx <= accountedIdx {
@@ -297,7 +304,7 @@ func lookupKiroClaudePrefixHit(
 	candIndices := make([]int, 0, bpIdx-minIdx+1)
 	candKeys := make([]string, 0, bpIdx-minIdx+1)
 	for i := bpIdx; i >= minIdx; i-- {
-		if entries[i].cumulative < kiroClaudeCacheMinPrefixTokens {
+		if entries[i].cumulative < minPrefixTokens {
 			break
 		}
 		candIndices = append(candIndices, i)
@@ -338,6 +345,9 @@ func appendKiroCacheBlocks(blocks []kiroClaudeCacheBlock, role string, value any
 		return blocks
 	}
 	if text, ok := value.(string); ok {
+		if role == "system" {
+			text = stripKiroCacheSystemBillingHeader(text)
+		}
 		if text == "" {
 			return blocks
 		}
@@ -359,6 +369,9 @@ func appendKiroCacheBlocks(blocks []kiroClaudeCacheBlock, role string, value any
 
 func appendKiroCacheBlockFromValue(blocks []kiroClaudeCacheBlock, role string, value any, model string) []kiroClaudeCacheBlock {
 	if text, ok := value.(string); ok {
+		if role == "system" {
+			text = stripKiroCacheSystemBillingHeader(text)
+		}
 		if text == "" {
 			return blocks
 		}
@@ -379,11 +392,70 @@ func appendKiroCacheBlockFromValue(blocks []kiroClaudeCacheBlock, role string, v
 		}
 		delete(object, "cache_control")
 	}
+	blockType, _ := object["type"].(string)
+	if role == "system" && (blockType == "" || blockType == "text") {
+		if rawText, ok := object["text"].(string); ok {
+			stripped := stripKiroCacheSystemBillingHeader(rawText)
+			if stripped != rawText {
+				if stripped == "" && ttl == "" {
+					return blocks
+				}
+				object["text"] = stripped
+			}
+		}
+	}
+	if strings.HasPrefix(role, "message:") && (blockType == "thinking" || blockType == "redacted_thinking") {
+		if ttl == "" {
+			return blocks
+		}
+		// Defensive fallback: Anthropic forbids cache_control on thinking
+		// blocks, but if a caller attaches one, strip volatile signature/data
+		// so the breakpoint remains deterministic without breaking cache hits.
+		delete(object, "signature")
+		delete(object, "data")
+	}
 	payload, err := common.Marshal(object)
 	if err != nil {
 		return blocks
 	}
 	return appendKiroCacheBlockWithTokens(blocks, role, payload, ttl, kiroCacheBlockWeightTokens(object, payload, model))
+}
+
+func isKiroCacheBillingHeaderLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if len(trimmed) < len(kiroClaudeBillingHeaderPrefix) {
+		return false
+	}
+	return strings.EqualFold(trimmed[:len(kiroClaudeBillingHeaderPrefix)], kiroClaudeBillingHeaderPrefix)
+}
+
+// stripKiroCacheSystemBillingHeader removes Claude Code's per-request
+// `x-anthropic-billing-header: ...` attribution line (which may carry a
+// volatile `cch=` hash) from system text before prompt-cache hashing.
+// Anthropic's official prompt cache ignores this header; hashing it verbatim
+// invalidates `system` and every subsequent message on every turn.
+func stripKiroCacheSystemBillingHeader(text string) string {
+	if text == "" {
+		return ""
+	}
+	if !strings.Contains(strings.ToLower(text), kiroClaudeBillingHeaderPrefix) {
+		return text
+	}
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	kept := make([]string, 0, len(lines))
+	removed := false
+	for _, line := range lines {
+		if isKiroCacheBillingHeaderLine(line) {
+			removed = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !removed {
+		return text
+	}
+	return strings.Join(kept, "\n")
 }
 
 func appendKiroCacheBlock(blocks []kiroClaudeCacheBlock, role string, payload []byte, ttl string, model string) []kiroClaudeCacheBlock {
@@ -407,12 +479,17 @@ func appendKiroCacheBlockWithTokens(blocks []kiroClaudeCacheBlock, role string, 
 
 // kiroCacheBlockWeightTokens estimates a block's relative token weight for
 // cache-breakpoint threshold (1024) and prefix-share ratio calculation without
-// letting base64 image payloads or opaque thinking signatures distort the ratio.
+// letting base64 image/document payloads (including those nested inside
+// tool_result.content) or opaque thinking signatures distort the ratio.
 func kiroCacheBlockWeightTokens(object map[string]any, payload []byte, model string) int {
 	blockType, _ := object["type"].(string)
 	switch blockType {
 	case "image":
-		return 1600
+		return kiroCacheImageWeightTokens(object)
+	case "document":
+		return kiroCacheDocumentWeightTokens(object, model)
+	case "tool_result":
+		return kiroCacheToolResultWeightTokens(object, payload, model)
 	case "thinking":
 		thinking, _ := object["thinking"].(string)
 		if thinking == "" {
@@ -423,6 +500,120 @@ func kiroCacheBlockWeightTokens(object map[string]any, payload []byte, model str
 		return 0
 	default:
 		return CountTextToken(string(payload), model)
+	}
+}
+
+func kiroCacheDocumentWeightTokens(object map[string]any, model string) int {
+	if object == nil {
+		return kiroMediaPDFPageTokens
+	}
+	extra := 0
+	if title, ok := object["title"].(string); ok && title != "" {
+		extra += CountTextToken(title, model)
+	}
+	if ctxText, ok := object["context"].(string); ok && ctxText != "" {
+		extra += CountTextToken(ctxText, model)
+	}
+	source, ok := object["source"].(map[string]any)
+	if !ok || source == nil {
+		return extra + kiroMediaPDFPageTokens
+	}
+	srcType := strings.ToLower(strings.TrimSpace(fmt.Sprint(source["type"])))
+	if _, isStr := source["type"].(string); !isStr {
+		srcType = ""
+	}
+	switch srcType {
+	case "text":
+		if data, ok := source["data"].(string); ok {
+			return extra + CountTextToken(data, model)
+		}
+		return extra
+	case "content":
+		return extra + kiroCacheNestedContentWeightTokens(source["content"], model)
+	case "base64":
+		mediaType, _ := source["media_type"].(string)
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		if strings.HasPrefix(mediaType, "image/") {
+			return extra + kiroCacheImageSourceWeightTokens(source)
+		}
+		dataStr, _ := source["data"].(string)
+		if strings.HasPrefix(mediaType, "text/") || mediaType == "application/json" {
+			if decoded, _, ok := decodeKiroMediaBase64Bounded(dataStr, kiroMediaTextDocMaxDecodeBytes); ok {
+				return extra + CountTextToken(string(decoded), model)
+			}
+			return extra + kiroMediaPDFPageTokens
+		}
+		if mediaType == "" || mediaType == "application/pdf" {
+			decoded, estDecodedLen, ok := decodeKiroMediaBase64Bounded(dataStr, kiroMediaPDFMaxDecodeB64Bytes)
+			pages := 0
+			if ok && len(decoded) > 0 {
+				pages = estimateKiroPDFPageCount(decoded)
+			}
+			if pages <= 0 {
+				pages = estimateKiroPDFPagesFromByteSize(estDecodedLen)
+			}
+			return extra + pages*kiroMediaPDFPageTokens
+		}
+		return extra + kiroMediaPDFPageTokens
+	default:
+		return extra + kiroMediaPDFPageTokens
+	}
+}
+
+func kiroCacheToolResultWeightTokens(object map[string]any, payload []byte, model string) int {
+	content, exists := object["content"]
+	if !exists || content == nil {
+		return CountTextToken(string(payload), model)
+	}
+	if _, ok := content.([]any); !ok {
+		return CountTextToken(string(payload), model)
+	}
+	return 16 + kiroCacheNestedContentWeightTokens(content, model)
+}
+
+func kiroCacheNestedContentWeightTokens(content any, model string) int {
+	switch value := content.(type) {
+	case string:
+		if value == "" {
+			return 0
+		}
+		return CountTextToken(value, model)
+	case []any:
+		total := 0
+		for _, item := range value {
+			switch elem := item.(type) {
+			case string:
+				if elem != "" {
+					total += CountTextToken(elem, model)
+				}
+			case map[string]any:
+				elemType, _ := elem["type"].(string)
+				switch elemType {
+				case "image":
+					total += kiroCacheImageWeightTokens(elem)
+				case "document":
+					total += kiroCacheDocumentWeightTokens(elem, model)
+				case "text":
+					if text, ok := elem["text"].(string); ok && text != "" {
+						total += CountTextToken(text, model)
+					}
+				default:
+					if rawElem, err := common.Marshal(elem); err == nil {
+						total += kiroCacheBlockWeightTokens(elem, rawElem, model)
+					}
+				}
+			default:
+				if rawElem, err := common.Marshal(elem); err == nil {
+					total += CountTextToken(string(rawElem), model)
+				}
+			}
+		}
+		return total
+	default:
+		if raw, err := common.Marshal(content); err == nil {
+			return CountTextToken(string(raw), model)
+		}
+		return 0
 	}
 }
 
@@ -561,6 +752,12 @@ func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstre
 		// input_tokens locally; wait for a positive upstream total.
 		return false
 	}
+	if state.IdentityOverrideTokens > 0 {
+		total -= state.IdentityOverrideTokens
+		if total < 1 {
+			total = 1
+		}
+	}
 	simulatedTotal := state.TotalSimulatedInput
 	if simulatedTotal <= 0 {
 		state.InputTokens = total
@@ -610,4 +807,85 @@ func hasUpstreamClaudeCacheUsage(usage *dto.ClaudeUsage) bool {
 	}
 	return usage.CacheCreation != nil &&
 		(usage.CacheCreation.Ephemeral5mInputTokens > 0 || usage.CacheCreation.Ephemeral1hInputTokens > 0)
+}
+
+func parseKiroClaudeModelMajorMinor(model string) (major int, minor int, ok bool) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if !strings.Contains(m, "claude") {
+		return -1, -1, false
+	}
+	parts := strings.FieldsFunc(m, func(r rune) bool {
+		return r == '-' || r == '.' || r == '_' || r == '/' || r == '@' || r == ':'
+	})
+	for i, part := range parts {
+		if len(part) == 0 || len(part) > 2 {
+			continue
+		}
+		v, err := strconv.Atoi(part)
+		if err != nil {
+			continue
+		}
+		major = v
+		minor = -1
+		if i+1 < len(parts) && len(parts[i+1]) > 0 && len(parts[i+1]) <= 2 {
+			if mv, err := strconv.Atoi(parts[i+1]); err == nil {
+				minor = mv
+			}
+		}
+		return major, minor, true
+	}
+	return -1, -1, false
+}
+
+// kiroClaudeMinCacheableTokens returns the minimum cacheable prefix length (in
+// tokens) per Claude model generation, aligned with Anthropic's Prompt Caching
+// rules and sub2api's ClaudeModelMinCacheableTokens:
+//   - 512:  opus 5 / 5.5 / 5.6+, sonnet 5.5 / 5.6+, haiku 5.5+, fable 5+, mythos 5+, 6.x+
+//   - 1024: sonnet 5, opus 4.8, opus 4.1, sonnet 4.6 / 4.5, unknown fallback
+//   - 2048: opus 4.7, mythos-preview, haiku 3 / 3.5
+//   - 4096: opus 4.6 / 4.5, haiku 4.5
+func kiroClaudeMinCacheableTokens(model string) int {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if !strings.Contains(m, "claude") {
+		return kiroClaudeCacheMinPrefixTokens
+	}
+	major, minor, ok := parseKiroClaudeModelMajorMinor(m)
+	if !ok {
+		if strings.Contains(m, "mythos") && strings.Contains(m, "preview") {
+			return 2048
+		}
+		return kiroClaudeCacheMinPrefixTokens
+	}
+	if major >= 6 {
+		return 512
+	}
+	if major == 5 {
+		if strings.Contains(m, "fable") || strings.Contains(m, "mythos") || strings.Contains(m, "opus") {
+			return 512
+		}
+		if minor >= 5 {
+			return 512
+		}
+		return 1024
+	}
+	if major == 4 {
+		if strings.Contains(m, "haiku") {
+			return 4096
+		}
+		if strings.Contains(m, "opus") {
+			switch minor {
+			case 5, 6:
+				return 4096
+			case 7:
+				return 2048
+			default:
+				return 1024
+			}
+		}
+		return 1024
+	}
+	if major == 3 && strings.Contains(m, "haiku") {
+		return 2048
+	}
+	return kiroClaudeCacheMinPrefixTokens
 }

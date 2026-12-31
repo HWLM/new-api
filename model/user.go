@@ -1085,7 +1085,7 @@ func (user *User) finishInsert(inviterId int) {
 	}
 	if inviterId != 0 && operation_setting.IsPaymentComplianceConfirmed() {
 		if common.QuotaForInvitee > 0 {
-			_ = IncreaseUserQuotaAndTotal(user.Id, common.QuotaForInvitee)
+			_ = IncreaseUserQuotaAndTotal(user.Id, int64(common.QuotaForInvitee))
 			RecordLog(user.Id, LogTypeSystem, fmt.Sprintf("使用邀请码赠送 %s", logger.LogQuota(common.QuotaForInvitee)))
 		}
 		if common.QuotaForInviter > 0 {
@@ -1147,7 +1147,7 @@ func (user *User) FinalizeOAuthUserCreation(inviterId int) {
 	}
 	if inviterId != 0 && operation_setting.IsPaymentComplianceConfirmed() {
 		if common.QuotaForInvitee > 0 {
-			_ = IncreaseUserQuotaAndTotal(user.Id, common.QuotaForInvitee)
+			_ = IncreaseUserQuotaAndTotal(user.Id, int64(common.QuotaForInvitee))
 			RecordLog(user.Id, LogTypeSystem, fmt.Sprintf("使用邀请码赠送 %s", logger.LogQuota(common.QuotaForInvitee)))
 		}
 		if common.QuotaForInviter > 0 {
@@ -1783,9 +1783,12 @@ func IncreaseUserQuota(id int, quota int, db bool) (err error) {
 	return increaseUserQuota(id, quota)
 }
 
-func IncreaseUserQuotaAndTotal(id int, quota int) error {
+func IncreaseUserQuotaAndTotal(id int, quota int64) error {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
+	}
+	if !common.QuotaFitsInt(quota) {
+		return errors.New("quota exceeds platform integer range")
 	}
 	if err := DB.Model(&User{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quota":       gorm.Expr("quota + ?", quota),
@@ -1794,7 +1797,7 @@ func IncreaseUserQuotaAndTotal(id int, quota int) error {
 		return err
 	}
 	gopool.Go(func() {
-		if err := cacheIncrUserQuota(id, int64(quota)); err != nil {
+		if err := cacheIncrUserQuota(id, quota); err != nil {
 			common.SysLog("failed to increase user quota: " + err.Error())
 		}
 	})
@@ -1826,9 +1829,12 @@ func DecreaseUserQuota(id int, quota int, db bool) (err error) {
 	return decreaseUserQuota(id, quota)
 }
 
-func DecreaseUserQuotaAndTotal(id int, quota int) error {
+func DecreaseUserQuotaAndTotal(id int, quota int64) error {
 	if quota < 0 {
 		return errors.New("quota 不能为负数！")
+	}
+	if !common.QuotaFitsInt(quota) {
+		return errors.New("quota exceeds platform integer range")
 	}
 	if err := DB.Model(&User{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quota":       gorm.Expr("quota - ?", quota),
@@ -1837,14 +1843,17 @@ func DecreaseUserQuotaAndTotal(id int, quota int) error {
 		return err
 	}
 	gopool.Go(func() {
-		if err := cacheDecrUserQuota(id, int64(quota)); err != nil {
+		if err := cacheDecrUserQuota(id, quota); err != nil {
 			common.SysLog("failed to decrease user quota: " + err.Error())
 		}
 	})
 	return nil
 }
 
-func OverrideUserQuotaAndTotal(id int, oldQuota int, newQuota int) error {
+func OverrideUserQuotaAndTotal(id int, oldQuota int64, newQuota int64) error {
+	if !common.QuotaFitsInt(oldQuota) || !common.QuotaFitsInt(newQuota) {
+		return errors.New("quota exceeds platform integer range")
+	}
 	delta := newQuota - oldQuota
 	if err := DB.Model(&User{}).Where("id = ?", id).Updates(map[string]interface{}{
 		"quota":       newQuota,
@@ -1853,7 +1862,7 @@ func OverrideUserQuotaAndTotal(id int, oldQuota int, newQuota int) error {
 		return err
 	}
 	gopool.Go(func() {
-		if err := updateUserQuotaCache(id, newQuota); err != nil {
+		if err := updateUserQuotaCache(id, int(newQuota)); err != nil {
 			common.SysLog("failed to update user quota: " + err.Error())
 		}
 	})
