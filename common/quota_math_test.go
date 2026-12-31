@@ -124,3 +124,36 @@ func TestQuotaFromDecimalChecked(t *testing.T) {
 		assert.Equal(t, QuotaClampOverflow, clamp.Kind)
 	}
 }
+
+func TestQuotaRoundInt64CheckedAllowsAdminLargeAmounts(t *testing.T) {
+	quota, err := QuotaRoundInt64Checked(250000 * 500000)
+	require.NoError(t, err)
+	assert.Equal(t, int64(125_000_000_000), quota)
+
+	quota, err = QuotaRoundInt64Checked(42.5)
+	require.NoError(t, err)
+	assert.Equal(t, int64(43), quota)
+
+	quota, err = QuotaRoundInt64Checked(-42.5)
+	require.NoError(t, err)
+	assert.Equal(t, int64(-43), quota)
+
+	quota, err = QuotaRoundInt64Checked(float64(MaxAdminQuota))
+	require.NoError(t, err)
+	assert.Equal(t, MaxAdminQuota, quota)
+}
+
+func TestQuotaRoundInt64CheckedRejectsInvalidOrOutOfRangeValues(t *testing.T) {
+	for _, value := range []float64{
+		math.NaN(),
+		math.Inf(1),
+		math.Inf(-1),
+		float64(MaxAdminQuota) + 1,
+		-(float64(MaxAdminQuota) + 1),
+		overflowingProduct,
+	} {
+		quota, err := QuotaRoundInt64Checked(value)
+		assert.Zero(t, quota, "value=%v", value)
+		assert.Error(t, err, "value=%v", value)
+	}
+}

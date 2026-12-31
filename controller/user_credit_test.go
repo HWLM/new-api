@@ -280,7 +280,7 @@ func TestT004OpenMergeSettleAndReopen(t *testing.T) {
 	_, cycle, appliedDelta, appliedAmount, err := changeUserCreditQuota(user.Id, 10, 10, 0, 9999, "")
 	require.NoError(t, err)
 	assert.Equal(t, 2, cycle)
-	assert.Equal(t, 10, appliedDelta, "add 返回事务内实际入账额度 delta（quotaDelta=10）")
+	assert.Equal(t, int64(10), appliedDelta, "add 返回事务内实际入账额度 delta（quotaDelta=10）")
 	assert.Equal(t, 10.0, appliedAmount, "add 返回事务内实际入账金额（amount=10）")
 }
 
@@ -413,7 +413,7 @@ func TestT004ConcurrentReversalsRecomputeLimit(t *testing.T) {
 	// 原授予额度 40 元 = 20,000,000 quota（ratio=1、Price=1）；每次成功冲回 30 元按比例分摊 15,000,000。
 	require.NoError(t, db.Create(&model.CreditRecord{UserId: user.Id, Type: 1, CycleNo: 1, Amount: 40, QuotaDelta: 20_000_000}).Error)
 	type reversalResult struct {
-		appliedDelta int
+		appliedDelta int64
 		err          error
 	}
 	results := make(chan reversalResult, 2)
@@ -436,7 +436,7 @@ func TestT004ConcurrentReversalsRecomputeLimit(t *testing.T) {
 	for result := range results {
 		if result.err == nil {
 			successes++
-			assert.Equal(t, -15_000_000, result.appliedDelta, "成功冲回返回事务内实际额度 delta（30/40×20,000,000）")
+			assert.Equal(t, int64(-15_000_000), result.appliedDelta, "成功冲回返回事务内实际额度 delta（30/40×20,000,000）")
 		} else {
 			var businessErr *creditWriteError
 			require.ErrorAs(t, result.err, &businessErr)

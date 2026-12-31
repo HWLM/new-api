@@ -16,6 +16,11 @@ const (
 	MinQuota = math.MinInt32
 )
 
+// MaxAdminQuota 是管理员人工调整额度允许使用的 64 位安全上限。
+// 数据库配额列按 bigint 存储，但接口和前端使用 IEEE-754 number，
+// 因此上限限制在 Number.MAX_SAFE_INTEGER，避免大整数在 JSON/前端丢精度。
+const MaxAdminQuota int64 = (1 << 53) - 1
+
 // QuotaClampKind identifies why a quota conversion had to be saturated.
 type QuotaClampKind string
 
@@ -125,6 +130,30 @@ func QuotaRound(value float64) int {
 // the value was clamped, so billing callers can audit it.
 func QuotaRoundChecked(value float64) (int, *QuotaClamp) {
 	return saturateQuota(math.Round(value), "QuotaRound")
+}
+
+// QuotaRoundInt64Checked rounds half away from zero like QuotaRoundChecked,
+// but uses the 64-bit-safe manual-adjustment limit instead of the int32
+// billing limit. NaN, infinities and out-of-range values are rejected rather
+// than saturated so a bad manual input can never write a wrapped balance.
+func QuotaRoundInt64Checked(value float64) (int64, error) {
+	if math.IsNaN(value) || math.IsInf(value, 0) {
+		return 0, fmt.Errorf("quota conversion invalid value: %v", value)
+	}
+	rounded := math.Round(value)
+	limit := float64(MaxAdminQuota)
+	if rounded > limit || rounded < -limit {
+		return 0, fmt.Errorf("quota conversion out of range: %g (limit %d)", rounded, MaxAdminQuota)
+	}
+	return int64(rounded), nil
+}
+
+// QuotaFitsInt reports whether quota can be represented by the platform int
+// used by legacy model fields. Production runs on 64-bit targets, where this
+// is true for the whole MaxAdminQuota range; on 32-bit targets it prevents a
+// silent narrowing conversion.
+func QuotaFitsInt(quota int64) bool {
+	return int64(int(quota)) == quota
 }
 
 // QuotaRoundStrict rounds an in-range value and returns a typed *QuotaClamp
