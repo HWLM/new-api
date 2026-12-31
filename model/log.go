@@ -1003,7 +1003,11 @@ func RecordLogWithAdminInfo(userId int, logType int, content string, adminInfo m
 // quotaType 进一步区分 add 模式下的来源（充值/赠送），仅在 add 模式传入，否则传空。
 // rechargeInputAmount / rechargeAfterRatioAmount 仅在「调整额度 add 模式」下传入有效值，
 // 分别对应前端页面填写的原始金额与按充值比例换算之后的金额；其他场景传 nil 留空。
-func RecordManageLog(userId int, content string, opType string, quotaType string, quota int, adminInfo map[string]interface{}, rechargeInputAmount *float64, rechargeAfterRatioAmount *float64, beforeQuota *int64, afterQuota *int64) {
+func RecordManageLog(userId int, content string, opType string, quotaType string, quota int64, adminInfo map[string]interface{}, rechargeInputAmount *float64, rechargeAfterRatioAmount *float64, beforeQuota *int64, afterQuota *int64) {
+	if !common.QuotaFitsInt(quota) {
+		common.SysError(fmt.Sprintf("failed to record manage log: quota %d exceeds platform integer range", quota))
+		return
+	}
 	username, _ := GetUsernameById(userId, false)
 	log := &Log{
 		UserId:                   userId,
@@ -1011,7 +1015,7 @@ func RecordManageLog(userId int, content string, opType string, quotaType string
 		CreatedAt:                common.GetTimestamp(),
 		Type:                     LogTypeManage,
 		Content:                  content,
-		Quota:                    quota,
+		Quota:                    int(quota),
 		BeforeQuota:              beforeQuota,
 		AfterQuota:               afterQuota,
 		RechargeInputAmount:      rechargeInputAmount,
