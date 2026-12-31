@@ -7,6 +7,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"strconv"
+	"strings"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -22,8 +23,9 @@ const (
 	kiroClaudeCacheMinPrefixTokens = 1024
 	kiroClaudeCacheMaxBreakpoints  = 4
 	kiroClaudeCacheLookbackBlocks  = 20
-	kiroClaudeCacheTTL5mSeconds    = 300
-	kiroClaudeCacheTTL1hSeconds    = 3600
+	kiroClaudeCacheTTL5mSeconds   = 300
+	kiroClaudeCacheTTL1hSeconds   = 3600
+	kiroClaudeBillingHeaderPrefix = "x-anthropic-billing-header:"
 )
 
 var kiroClaudeCacheCommitScript = redis.NewScript(`
@@ -338,6 +340,9 @@ func appendKiroCacheBlocks(blocks []kiroClaudeCacheBlock, role string, value any
 		return blocks
 	}
 	if text, ok := value.(string); ok {
+		if role == "system" {
+			text = stripKiroCacheSystemBillingHeader(text)
+		}
 		if text == "" {
 			return blocks
 		}
@@ -359,6 +364,9 @@ func appendKiroCacheBlocks(blocks []kiroClaudeCacheBlock, role string, value any
 
 func appendKiroCacheBlockFromValue(blocks []kiroClaudeCacheBlock, role string, value any, model string) []kiroClaudeCacheBlock {
 	if text, ok := value.(string); ok {
+		if role == "system" {
+			text = stripKiroCacheSystemBillingHeader(text)
+		}
 		if text == "" {
 			return blocks
 		}
@@ -379,11 +387,70 @@ func appendKiroCacheBlockFromValue(blocks []kiroClaudeCacheBlock, role string, v
 		}
 		delete(object, "cache_control")
 	}
+	blockType, _ := object["type"].(string)
+	if role == "system" && (blockType == "" || blockType == "text") {
+		if rawText, ok := object["text"].(string); ok {
+			stripped := stripKiroCacheSystemBillingHeader(rawText)
+			if stripped != rawText {
+				if stripped == "" && ttl == "" {
+					return blocks
+				}
+				object["text"] = stripped
+			}
+		}
+	}
+	if strings.HasPrefix(role, "message:") && (blockType == "thinking" || blockType == "redacted_thinking") {
+		if ttl == "" {
+			return blocks
+		}
+		// Defensive fallback: Anthropic forbids cache_control on thinking
+		// blocks, but if a caller attaches one, strip volatile signature/data
+		// so the breakpoint remains deterministic without breaking cache hits.
+		delete(object, "signature")
+		delete(object, "data")
+	}
 	payload, err := common.Marshal(object)
 	if err != nil {
 		return blocks
 	}
 	return appendKiroCacheBlockWithTokens(blocks, role, payload, ttl, kiroCacheBlockWeightTokens(object, payload, model))
+}
+
+func isKiroCacheBillingHeaderLine(line string) bool {
+	trimmed := strings.TrimSpace(line)
+	if len(trimmed) < len(kiroClaudeBillingHeaderPrefix) {
+		return false
+	}
+	return strings.EqualFold(trimmed[:len(kiroClaudeBillingHeaderPrefix)], kiroClaudeBillingHeaderPrefix)
+}
+
+// stripKiroCacheSystemBillingHeader removes Claude Code's per-request
+// `x-anthropic-billing-header: ...` attribution line (which may carry a
+// volatile `cch=` hash) from system text before prompt-cache hashing.
+// Anthropic's official prompt cache ignores this header; hashing it verbatim
+// invalidates `system` and every subsequent message on every turn.
+func stripKiroCacheSystemBillingHeader(text string) string {
+	if text == "" {
+		return ""
+	}
+	if !strings.Contains(strings.ToLower(text), kiroClaudeBillingHeaderPrefix) {
+		return text
+	}
+	normalized := strings.ReplaceAll(text, "\r\n", "\n")
+	lines := strings.Split(normalized, "\n")
+	kept := make([]string, 0, len(lines))
+	removed := false
+	for _, line := range lines {
+		if isKiroCacheBillingHeaderLine(line) {
+			removed = true
+			continue
+		}
+		kept = append(kept, line)
+	}
+	if !removed {
+		return text
+	}
+	return strings.Join(kept, "\n")
 }
 
 func appendKiroCacheBlock(blocks []kiroClaudeCacheBlock, role string, payload []byte, ttl string, model string) []kiroClaudeCacheBlock {
@@ -407,12 +474,17 @@ func appendKiroCacheBlockWithTokens(blocks []kiroClaudeCacheBlock, role string, 
 
 // kiroCacheBlockWeightTokens estimates a block's relative token weight for
 // cache-breakpoint threshold (1024) and prefix-share ratio calculation without
-// letting base64 image payloads or opaque thinking signatures distort the ratio.
+// letting base64 image/document payloads (including those nested inside
+// tool_result.content) or opaque thinking signatures distort the ratio.
 func kiroCacheBlockWeightTokens(object map[string]any, payload []byte, model string) int {
 	blockType, _ := object["type"].(string)
 	switch blockType {
 	case "image":
-		return 1600
+		return kiroCacheImageWeightTokens(object)
+	case "document":
+		return kiroCacheDocumentWeightTokens(object, model)
+	case "tool_result":
+		return kiroCacheToolResultWeightTokens(object, payload, model)
 	case "thinking":
 		thinking, _ := object["thinking"].(string)
 		if thinking == "" {
@@ -423,6 +495,120 @@ func kiroCacheBlockWeightTokens(object map[string]any, payload []byte, model str
 		return 0
 	default:
 		return CountTextToken(string(payload), model)
+	}
+}
+
+func kiroCacheDocumentWeightTokens(object map[string]any, model string) int {
+	if object == nil {
+		return kiroMediaPDFPageTokens
+	}
+	extra := 0
+	if title, ok := object["title"].(string); ok && title != "" {
+		extra += CountTextToken(title, model)
+	}
+	if ctxText, ok := object["context"].(string); ok && ctxText != "" {
+		extra += CountTextToken(ctxText, model)
+	}
+	source, ok := object["source"].(map[string]any)
+	if !ok || source == nil {
+		return extra + kiroMediaPDFPageTokens
+	}
+	srcType := strings.ToLower(strings.TrimSpace(fmt.Sprint(source["type"])))
+	if _, isStr := source["type"].(string); !isStr {
+		srcType = ""
+	}
+	switch srcType {
+	case "text":
+		if data, ok := source["data"].(string); ok {
+			return extra + CountTextToken(data, model)
+		}
+		return extra
+	case "content":
+		return extra + kiroCacheNestedContentWeightTokens(source["content"], model)
+	case "base64":
+		mediaType, _ := source["media_type"].(string)
+		mediaType = strings.ToLower(strings.TrimSpace(mediaType))
+		if strings.HasPrefix(mediaType, "image/") {
+			return extra + kiroCacheImageSourceWeightTokens(source)
+		}
+		dataStr, _ := source["data"].(string)
+		if strings.HasPrefix(mediaType, "text/") || mediaType == "application/json" {
+			if decoded, _, ok := decodeKiroMediaBase64Bounded(dataStr, kiroMediaTextDocMaxDecodeBytes); ok {
+				return extra + CountTextToken(string(decoded), model)
+			}
+			return extra + kiroMediaPDFPageTokens
+		}
+		if mediaType == "" || mediaType == "application/pdf" {
+			decoded, estDecodedLen, ok := decodeKiroMediaBase64Bounded(dataStr, kiroMediaPDFMaxDecodeB64Bytes)
+			pages := 0
+			if ok && len(decoded) > 0 {
+				pages = estimateKiroPDFPageCount(decoded)
+			}
+			if pages <= 0 {
+				pages = estimateKiroPDFPagesFromByteSize(estDecodedLen)
+			}
+			return extra + pages*kiroMediaPDFPageTokens
+		}
+		return extra + kiroMediaPDFPageTokens
+	default:
+		return extra + kiroMediaPDFPageTokens
+	}
+}
+
+func kiroCacheToolResultWeightTokens(object map[string]any, payload []byte, model string) int {
+	content, exists := object["content"]
+	if !exists || content == nil {
+		return CountTextToken(string(payload), model)
+	}
+	if _, ok := content.([]any); !ok {
+		return CountTextToken(string(payload), model)
+	}
+	return 16 + kiroCacheNestedContentWeightTokens(content, model)
+}
+
+func kiroCacheNestedContentWeightTokens(content any, model string) int {
+	switch value := content.(type) {
+	case string:
+		if value == "" {
+			return 0
+		}
+		return CountTextToken(value, model)
+	case []any:
+		total := 0
+		for _, item := range value {
+			switch elem := item.(type) {
+			case string:
+				if elem != "" {
+					total += CountTextToken(elem, model)
+				}
+			case map[string]any:
+				elemType, _ := elem["type"].(string)
+				switch elemType {
+				case "image":
+					total += kiroCacheImageWeightTokens(elem)
+				case "document":
+					total += kiroCacheDocumentWeightTokens(elem, model)
+				case "text":
+					if text, ok := elem["text"].(string); ok && text != "" {
+						total += CountTextToken(text, model)
+					}
+				default:
+					if rawElem, err := common.Marshal(elem); err == nil {
+						total += kiroCacheBlockWeightTokens(elem, rawElem, model)
+					}
+				}
+			default:
+				if rawElem, err := common.Marshal(elem); err == nil {
+					total += CountTextToken(string(rawElem), model)
+				}
+			}
+		}
+		return total
+	default:
+		if raw, err := common.Marshal(content); err == nil {
+			return CountTextToken(string(raw), model)
+		}
+		return 0
 	}
 }
 

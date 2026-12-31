@@ -2,6 +2,8 @@ package service
 
 import (
 	"context"
+	"encoding/base64"
+	"encoding/binary"
 	"encoding/json"
 	"fmt"
 	"strings"
@@ -592,4 +594,364 @@ func TestPrepareKiroClaudeCacheForOpenAIOptionB(t *testing.T) {
 	claudeInfo := kiroClaudeCacheTestInfo()
 	PrepareKiroClaudeCache(ctx, claudeInfo, claudeReq)
 	assert.Zero(t, claudeInfo.KiroClaudeCache.SimulatedCacheReadInput)
+}
+
+func TestKiroClaudeCacheIgnoresSystemBillingHeaderChanges(t *testing.T) {
+	useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	toolDesc := strings.Repeat("工", 1200)
+	sysText := strings.Repeat("系", 1200)
+	historyText := strings.Repeat("历", 1500)
+
+	makeTools := func() []any {
+		return []any{map[string]any{
+			"name":          "bash",
+			"description":   toolDesc,
+			"input_schema":  map[string]any{"type": "object"},
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}}
+	}
+
+	// Turn 1: system[0] carries Claude Code's per-request x-anthropic-billing-header with cch=.
+	turn1Req := &dto.ClaudeRequest{
+		Model: "claude-sonnet-5-5",
+		Tools: makeTools(),
+		System: []any{
+			map[string]any{
+				"type": "text",
+				"text": "x-anthropic-billing-header: cc_version=2.1.162.884; cc_entrypoint=cli; cch=d8726;",
+			},
+			map[string]any{
+				"type":          "text",
+				"text":          sysText,
+				"cache_control": map[string]any{"type": "ephemeral"},
+			},
+		},
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          historyText,
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info1, turn1Req)
+	s1 := info1.KiroClaudeCache
+	require.NotNil(t, s1)
+	assert.Zero(t, s1.SimulatedCacheReadInput)
+	assert.Equal(t, s1.TotalSimulatedInput, s1.SimulatedCacheCreationInput)
+	require.True(t, EnrichKiroClaudeUsage(info1, &dto.ClaudeUsage{InputTokens: s1.TotalSimulatedInput, OutputTokens: 10}))
+	CommitKiroClaudeCache(ctx, info1)
+
+	// Turn 2: cch changes (every-turn behavior of Claude Code) and conversation grows.
+	turn2Req := &dto.ClaudeRequest{
+		Model: "claude-sonnet-5-5",
+		Tools: makeTools(),
+		System: []any{
+			map[string]any{
+				"type": "text",
+				"text": "x-anthropic-billing-header: cc_version=2.1.162.884; cc_entrypoint=cli; cch=9f3a1;",
+			},
+			map[string]any{
+				"type":          "text",
+				"text":          sysText,
+				"cache_control": map[string]any{"type": "ephemeral"},
+			},
+		},
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": historyText}}},
+			{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "reply 1"}}},
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          "follow-up 2",
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info2 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info2, turn2Req)
+	s2 := info2.KiroClaudeCache
+	require.NotNil(t, s2)
+	assert.Equal(t, s1.TotalSimulatedInput, s2.SimulatedCacheReadInput, "tools + system + turn-1 messages must all hit despite cch change")
+	assert.Equal(t, s2.TotalSimulatedInput-s1.TotalSimulatedInput, s2.SimulatedCacheCreationInput)
+	assert.Zero(t, s2.SimulatedUncachedInput)
+	require.True(t, EnrichKiroClaudeUsage(info2, &dto.ClaudeUsage{InputTokens: s2.TotalSimulatedInput, OutputTokens: 10}))
+	CommitKiroClaudeCache(ctx, info2)
+
+	// Turn 3: billing header embedded as first line of string system (with CRLF) and without cch.
+	strTurn1 := &dto.ClaudeRequest{
+		Model:        "claude-sonnet-5-5",
+		CacheControl: json.RawMessage(`{"type":"ephemeral"}`),
+		System:       "x-anthropic-billing-header: cc_version=2.1.81.df2; cch=11111;\r\n" + sysText,
+		Messages:     []dto.ClaudeMessage{{Role: "user", Content: "ping 1"}},
+	}
+	strInfo1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, strInfo1, strTurn1)
+	require.True(t, EnrichKiroClaudeUsage(strInfo1, &dto.ClaudeUsage{InputTokens: strInfo1.KiroClaudeCache.TotalSimulatedInput, OutputTokens: 1}))
+	CommitKiroClaudeCache(ctx, strInfo1)
+
+	strTurn2 := &dto.ClaudeRequest{
+		Model:        "claude-sonnet-5-5",
+		CacheControl: json.RawMessage(`{"type":"ephemeral"}`),
+		System:       "X-Anthropic-Billing-Header: cc_version=2.1.99.abc; cch=22222;\n" + sysText,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: "ping 1"},
+			{Role: "assistant", Content: "pong 1"},
+			{Role: "user", Content: "ping 2"},
+		},
+	}
+	strInfo2 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, strInfo2, strTurn2)
+	assert.Equal(t, strInfo1.KiroClaudeCache.TotalSimulatedInput, strInfo2.KiroClaudeCache.SimulatedCacheReadInput)
+
+	// Non-billing lines (missing colon or different header name) must stay untouched.
+	assert.Equal(t, "x-anthropic-billing-header keep", stripKiroCacheSystemBillingHeader("x-anthropic-billing-header keep"))
+	assert.Equal(t, "x-anthropic-billing-header-extra: keep", stripKiroCacheSystemBillingHeader("x-anthropic-billing-header-extra: keep"))
+}
+
+func TestKiroClaudeCacheIgnoresThinkingBlocksAcrossTurns(t *testing.T) {
+	useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	sysText := strings.Repeat("思", 1200)
+
+	// Turn 1: assistant includes thinking (with signature) + redacted_thinking + tool_use.
+	turn1Req := &dto.ClaudeRequest{
+		Model: "claude-opus-5-5",
+		System: []any{map[string]any{
+			"type":          "text",
+			"text":          sysText,
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}},
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": "inspect repo"}}},
+			{Role: "assistant", Content: []any{
+				map[string]any{"type": "thinking", "thinking": "deep thought 1", "signature": "sig-aaa-111"},
+				map[string]any{"type": "redacted_thinking", "data": "opaque-111"},
+				map[string]any{"type": "tool_use", "id": "toolu_1", "name": "ls", "input": map[string]any{}},
+			}},
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "tool_result",
+				"tool_use_id":   "toolu_1",
+				"content":       "main.go",
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info1, turn1Req)
+	s1 := info1.KiroClaudeCache
+	require.NotNil(t, s1)
+	require.True(t, EnrichKiroClaudeUsage(info1, &dto.ClaudeUsage{InputTokens: s1.TotalSimulatedInput, OutputTokens: 10}))
+	CommitKiroClaudeCache(ctx, info1)
+
+	// Turn 2: signature changes on prior thinking block -> still hits full Turn 1 prefix.
+	turn2Req := &dto.ClaudeRequest{
+		Model:  "claude-opus-5-5",
+		System: turn1Req.System,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": "inspect repo"}}},
+			{Role: "assistant", Content: []any{
+				map[string]any{"type": "thinking", "thinking": "deep thought 1", "signature": "sig-replaced-222"},
+				map[string]any{"type": "redacted_thinking", "data": "opaque-222"},
+				map[string]any{"type": "tool_use", "id": "toolu_1", "name": "ls", "input": map[string]any{}},
+			}},
+			{Role: "user", Content: []any{map[string]any{"type": "tool_result", "tool_use_id": "toolu_1", "content": "main.go"}}},
+			{Role: "assistant", Content: []any{
+				map[string]any{"type": "thinking", "thinking": "deep thought 2", "signature": "sig-bbb"},
+				map[string]any{"type": "text", "text": "found main.go"},
+			}},
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          "now run tests",
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info2 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info2, turn2Req)
+	s2 := info2.KiroClaudeCache
+	require.NotNil(t, s2)
+	assert.Equal(t, s1.TotalSimulatedInput, s2.SimulatedCacheReadInput)
+	assert.Equal(t, s2.TotalSimulatedInput-s1.TotalSimulatedInput, s2.SimulatedCacheCreationInput)
+	require.True(t, EnrichKiroClaudeUsage(info2, &dto.ClaudeUsage{InputTokens: s2.TotalSimulatedInput, OutputTokens: 10}))
+	CommitKiroClaudeCache(ctx, info2)
+
+	// Turn 3: client strips all prior-turn thinking blocks on new user turn -> still hits Turn 2 prefix.
+	turn3Req := &dto.ClaudeRequest{
+		Model:  "claude-opus-5-5",
+		System: turn1Req.System,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": "inspect repo"}}},
+			{Role: "assistant", Content: []any{
+				map[string]any{"type": "tool_use", "id": "toolu_1", "name": "ls", "input": map[string]any{}},
+			}},
+			{Role: "user", Content: []any{map[string]any{"type": "tool_result", "tool_use_id": "toolu_1", "content": "main.go"}}},
+			{Role: "assistant", Content: []any{
+				map[string]any{"type": "text", "text": "found main.go"},
+			}},
+			{Role: "user", Content: []any{map[string]any{"type": "text", "text": "now run tests"}}},
+			{Role: "assistant", Content: []any{map[string]any{"type": "text", "text": "all passed"}}},
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "text",
+				"text":          "great, summarize",
+				"cache_control": map[string]any{"type": "ephemeral"},
+			}}},
+		},
+	}
+	info3 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info3, turn3Req)
+	s3 := info3.KiroClaudeCache
+	require.NotNil(t, s3)
+	assert.Equal(t, s2.TotalSimulatedInput, s3.SimulatedCacheReadInput)
+	assert.Equal(t, s3.TotalSimulatedInput-s2.TotalSimulatedInput, s3.SimulatedCacheCreationInput)
+}
+
+func TestKiroCacheBlockWeightTokensHandlesNestedToolResultImagesAndDocuments(t *testing.T) {
+	hugeBase64 := strings.Repeat("A", 200000)
+
+	toolResultWithImage := map[string]any{
+		"type":        "tool_result",
+		"tool_use_id": "toolu_img_1",
+		"content": []any{
+			map[string]any{"type": "text", "text": "screenshot captured"},
+			map[string]any{
+				"type": "image",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": "image/png",
+					"data":       hugeBase64,
+				},
+			},
+		},
+	}
+	rawImg, err := common.Marshal(toolResultWithImage)
+	require.NoError(t, err)
+	imgWeight := kiroCacheBlockWeightTokens(toolResultWithImage, rawImg, "claude-sonnet-5-5")
+	assert.GreaterOrEqual(t, imgWeight, 1600)
+	assert.Less(t, imgWeight, 1700, "nested base64 image in tool_result must not inflate weight")
+
+	toolResultWithDoc := map[string]any{
+		"type":        "tool_result",
+		"tool_use_id": "toolu_doc_1",
+		"content": []any{
+			map[string]any{
+				"type": "document",
+				"source": map[string]any{
+					"type":       "base64",
+					"media_type": "application/pdf",
+					"data":       hugeBase64,
+				},
+			},
+		},
+	}
+	rawDoc, err := common.Marshal(toolResultWithDoc)
+	require.NoError(t, err)
+	docWeight := kiroCacheBlockWeightTokens(toolResultWithDoc, rawDoc, "claude-sonnet-5-5")
+	// 200,000 base64 chars -> 150,000 decoded bytes -> 150,000 / 51,200 (50 KiB) = 2 pages -> 3200 + 16 overhead
+	assert.Equal(t, 16+2*kiroMediaPDFPageTokens, docWeight)
+
+	// Real PNG header (100x100 -> ceil(10000/750) = 14 tokens) & large PNG (3000x2000 -> scaled <= 1.2MP -> 1600 tokens)
+	makePNG := func(w, h uint32) string {
+		hdr := make([]byte, 24)
+		copy(hdr[0:8], []byte{0x89, 'P', 'N', 'G', '\r', '\n', 0x1a, '\n'})
+		copy(hdr[12:16], []byte("IHDR"))
+		binary.BigEndian.PutUint32(hdr[16:20], w)
+		binary.BigEndian.PutUint32(hdr[20:24], h)
+		return base64.StdEncoding.EncodeToString(hdr)
+	}
+	smallPNG := map[string]any{
+		"type": "image",
+		"source": map[string]any{
+			"type":       "base64",
+			"media_type": "image/png",
+			"data":       makePNG(100, 100),
+		},
+	}
+	assert.Equal(t, 14, kiroCacheBlockWeightTokens(smallPNG, nil, "claude-sonnet-5-5"))
+
+	largePNG := map[string]any{
+		"type": "image",
+		"source": map[string]any{
+			"type":       "base64",
+			"media_type": "image/png",
+			"data":       makePNG(3000, 2000),
+		},
+	}
+	assert.Equal(t, 1600, kiroCacheBlockWeightTokens(largePNG, nil, "claude-sonnet-5-5"))
+
+	// Real 5-page PDF header (/Type /Pages /Count 5 -> 5 * 1600 = 8000 tokens)
+	pdf5p := []byte("%PDF-1.7\n1 0 obj\n<< /Type /Pages /Kids [2 0 R] /Count 5 >>\nendobj\n%%EOF")
+	pdfDoc := map[string]any{
+		"type": "document",
+		"source": map[string]any{
+			"type":       "base64",
+			"media_type": "application/pdf",
+			"data":       base64.StdEncoding.EncodeToString(pdf5p),
+		},
+	}
+	assert.Equal(t, 5*kiroMediaPDFPageTokens, kiroCacheBlockWeightTokens(pdfDoc, nil, "claude-sonnet-5-5"))
+
+	// Base64 text/plain document counts decoded text, not base64
+	textDoc := map[string]any{
+		"type":  "document",
+		"title": "readme",
+		"source": map[string]any{
+			"type":       "base64",
+			"media_type": "text/plain",
+			"data":       base64.StdEncoding.EncodeToString([]byte("hello world")),
+		},
+	}
+	assert.Equal(t, CountTextToken("readme", "claude-sonnet-5-5")+CountTextToken("hello world", "claude-sonnet-5-5"), kiroCacheBlockWeightTokens(textDoc, nil, "claude-sonnet-5-5"))
+
+	// End-to-end scaling check: a screenshot in Turn 2 must not crush the Turn-1 cache_read share.
+	useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	prefixText := strings.Repeat("前", 5000)
+
+	turn1Req := &dto.ClaudeRequest{
+		Model: "claude-sonnet-5-5",
+		System: []any{map[string]any{
+			"type":          "text",
+			"text":          prefixText,
+			"cache_control": map[string]any{"type": "ephemeral"},
+		}},
+		Messages: []dto.ClaudeMessage{{Role: "user", Content: "take screenshot"}},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info1, turn1Req)
+	require.True(t, EnrichKiroClaudeUsage(info1, &dto.ClaudeUsage{InputTokens: 10000, OutputTokens: 10}))
+	CommitKiroClaudeCache(ctx, info1)
+
+	turn2Req := &dto.ClaudeRequest{
+		Model:  "claude-sonnet-5-5",
+		System: turn1Req.System,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: "take screenshot"},
+			{Role: "assistant", Content: []any{map[string]any{"type": "tool_use", "id": "toolu_img_1", "name": "screenshot", "input": map[string]any{}}}},
+			{Role: "user", Content: []any{map[string]any{
+				"type":          "tool_result",
+				"tool_use_id":   "toolu_img_1",
+				"cache_control": map[string]any{"type": "ephemeral"},
+				"content": []any{
+					map[string]any{"type": "text", "text": "ok"},
+					map[string]any{
+						"type": "image",
+						"source": map[string]any{
+							"type":       "base64",
+							"media_type": "image/png",
+							"data":       hugeBase64,
+						},
+					},
+				},
+			}}},
+		},
+	}
+	info2 := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, info2, turn2Req)
+	usage2 := &dto.ClaudeUsage{InputTokens: 11700, OutputTokens: 10}
+	require.True(t, EnrichKiroClaudeUsage(info2, usage2))
+	// Prefix (~10000) out of ~11700 should stay > 8000 cache_read (previously crushed to < 1500 by base64 inflation).
+	assert.Greater(t, usage2.CacheReadInputTokens, 8000)
+	assert.Less(t, usage2.CacheCreationInputTokens, 3500)
 }
