@@ -34,7 +34,7 @@ const (
 	// OptionKeyVipHourlyStatLastBucket 形如 "2026-06-17#14"，表示已成功统计的最近一个完整小时桶
 	OptionKeyVipHourlyStatLastBucket = "vip_hourly_stat_last_bucket"
 
-	vipHourlyStatTickInterval = 1 * time.Minute
+	vipHourlyStatTickInterval  = 1 * time.Minute
 	vipHourlyStatTriggerMinute = 5 // 每小时第 5 分钟跑「上一小时」
 )
 
@@ -70,7 +70,7 @@ func runVipHourlyStatIfDue() {
 	}
 	defer vipHourlyStatRunning.Store(false)
 
-	now := time.Now()
+	now := time.Now().In(model.LogShanghaiLocation())
 	if now.Minute() < vipHourlyStatTriggerMinute {
 		return // 还没到 :05
 	}
@@ -98,7 +98,7 @@ func runVipHourlyStatIfDue() {
 // 参数：startDate / endDate （YYYY-MM-DD），日期闭区间。每天回填 0~23 共 24 个小时桶。
 // 注意：被聚合的"VIP 客户"是当前时刻的 VIP，不是历史 VIP。
 func BackfillVipHourlyStats(startDate, endDate string) (map[string]int, error) {
-	loc := time.Now().Location()
+	loc := model.LogShanghaiLocation()
 	start, err := time.ParseInLocation("2006-01-02", startDate, loc)
 	if err != nil {
 		return nil, fmt.Errorf("startDate 格式错误：%w", err)
@@ -112,6 +112,9 @@ func BackfillVipHourlyStats(startDate, endDate string) (map[string]int, error) {
 	}
 	if end.Sub(start) > 90*24*time.Hour {
 		return nil, fmt.Errorf("回填区间不能超过 90 天")
+	}
+	if err := validateVipBackfillArchiveWindow(startDate, endDate); err != nil {
+		return nil, err
 	}
 	result := make(map[string]int)
 	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {

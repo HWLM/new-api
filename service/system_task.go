@@ -25,6 +25,11 @@ const (
 	// pass runs, independent of how often the runner wakes to claim tasks.
 	systemTaskSchedulerInterval = 15 * time.Second
 	systemTaskStaleLockInterval = 30 * time.Second
+
+	// 首次 30 天回填失败后的当天有限重试：避免失败任务被"今天已建过"永久挡住，
+	// 同时防止 30 秒调度周期下对永久故障无限重试。
+	logStatsDailyFirstBackfillMaxAttempts   = 3
+	logStatsDailyFirstBackfillRetryInterval = 5 * time.Minute
 )
 
 // SystemTaskHandler executes a claimed task of a specific type. Run owns the
@@ -85,6 +90,9 @@ func (logCleanupHandler) Run(ctx context.Context, task *model.SystemTask, runner
 
 func init() {
 	RegisterSystemTaskHandler(logCleanupHandler{})
+	RegisterSystemTaskHandler(logStatsDailyRefreshHandler{})
+	RegisterSystemTaskHandler(logHotCleanupHandler{})
+	RegisterSystemTaskHandler(creditSnapshotCleanupHandler{})
 }
 
 type LogCleanupPayload struct {
@@ -162,10 +170,192 @@ func StartSystemTaskRunner() {
 				runPass()
 			}
 		})
+		startSystemTaskDailyTrigger()
 	})
 }
 
+// 每日任务轻量触发器（方案 §12）：不改 ScheduledSystemTaskHandler 语义，
+// 在允许时间窗内创建当天的一次性任务，实际执行仍由 system_task 抢占与租约锁保障。
+// 窗口错过也会补建：refresh 任意时间（当天未建过即可）、cleanup 在 02:00–06:00 内。
+const (
+	systemTaskDailyTriggerInterval = 30 * time.Second
+
+	logHotCleanupTriggerStartHour = 2 // 02:00–06:00 允许创建/补建 log_hot_cleanup（冷表开关开启时）
+	logHotCleanupTriggerEndHour   = 6
+)
+
+// startSystemTaskDailyTrigger 启动轻量每日触发器 goroutine（在 StartSystemTaskRunner 启动流程中调用）。
+func startSystemTaskDailyTrigger() {
+	gopool.Go(func() {
+		ticker := time.NewTicker(systemTaskDailyTriggerInterval)
+		defer ticker.Stop()
+		for range ticker.C {
+			runSystemTaskDailyTriggerPass(time.Now())
+		}
+	})
+}
+
+// runSystemTaskDailyTriggerPass 按上海时间判定是否创建当天的一次性任务（窗口错过可补建）：
+//   - log_stats_daily_refresh：当天还没建过（无 pending/running 且当天未创建）时任意时间都可补建；
+//   - log_hot_cleanup：允许窗口 02:00–06:00 内未建过时补建（冷表开关关闭不建）。
+func runSystemTaskDailyTriggerPass(now time.Time) {
+	shanghaiNow := now.In(model.LogShanghaiLocation())
+	todayStart := model.LogDayStartUnix(shanghaiNow.Unix())
+	if model.LogStatsBackfillAvailable() {
+		// 汇总表 log_stats_daily 仅 PG 日志库使用：非 PG 或表不存在时不创建刷新任务。
+		payload := LogStatsDailyRefreshPayload{}
+		if logStatsDailyFirstRunBackfillNeeded() {
+			// 首次运行同时回填最近 30 个完整自然日（方案 §16 步骤 1 初始回填）。
+			payload.BackfillDays = logStatsDailyBackfillDays
+		}
+		ensureLogStatsDailyRefreshTask(todayStart, payload, now.Unix())
+	} else if model.LogStatsDailyEnabled() {
+		logger.LogWarn(context.Background(), "system task daily trigger skipped: log_stats_daily_enabled is on but log_stats_daily table is missing")
+	}
+	if inLogHotCleanupTriggerWindow(shanghaiNow) && model.LogArchiveRoutingAvailable() && model.LogHotDeleteEnabled() {
+		ensureDailySystemTask(model.SystemTaskTypeLogHotCleanup, todayStart, LogHotCleanupPayload{})
+	}
+	// 过期授信快照清理独立于热表删除开关：只要冷表读取可用就每天清理，
+	// 避免业务侧暂不删热表时 90 天前的归档快照长期堆积。
+	if model.LogArchiveRoutingAvailable() && model.LogArchiveTableAvailable() {
+		ensureDailySystemTask(model.SystemTaskTypeCreditSnapshotCleanup, todayStart, CreditSnapshotCleanupPayload{})
+	}
+}
+
+// inLogHotCleanupTriggerWindow 清理任务允许创建/补建的时间窗：[02:00, 06:00) 上海时间。
+func inLogHotCleanupTriggerWindow(now time.Time) bool {
+	elapsed := time.Duration(now.Hour())*time.Hour + time.Duration(now.Minute())*time.Minute + time.Duration(now.Second())*time.Second
+	return elapsed >= time.Duration(logHotCleanupTriggerStartHour)*time.Hour &&
+		elapsed < time.Duration(logHotCleanupTriggerEndHour)*time.Hour
+}
+
+// logStatsDailyFirstRunBackfillNeeded 首次运行判定：尚未记录完整回填水位时返回 true，
+// 由触发器任务顺带完成最近 30 个完整自然日回填（方案 §16 步骤 1）。
+// 水位只在 30 天回填/自动补缺成功完成后写入；首次失败不会留下水位，当天会在指数退避后
+// 做有限次重试，仍未成功则由下一个自然日的每日触发继续回填。
+func logStatsDailyFirstRunBackfillNeeded() bool {
+	_, ok := logStatsDailyWatermarkDay(common.GetTimestamp())
+	return !ok
+}
+
+// EnqueueLogStatsDailyBackfill 手动创建一次「回填最近 days 个完整自然日汇总」任务
+// （默认 30 天，可重跑，幂等 upsert）。供运维在方案 §16 步骤 1 初始化汇总表时触发；
+// 已有同类型 pending/running 任务时返回该任务、不重复创建。
+func EnqueueLogStatsDailyBackfill(days int) (*model.SystemTask, bool, error) {
+	if days <= 0 {
+		days = logStatsDailyBackfillDays
+	}
+	if days > logStatsDailyMaxBackfillDays {
+		days = logStatsDailyMaxBackfillDays
+	}
+	return EnqueueSystemTask(model.SystemTaskTypeLogStatsDailyRefresh, LogStatsDailyRefreshPayload{BackfillDays: days})
+}
+
+// ensureDailySystemTask 创建当天的一次性任务：
+//   - 已有同类型 pending/running 任务时不建；
+//   - 当天已经建过同类型任务（含已结束）时不重复建；
+//   - CreateSystemTask 的 active_key 唯一索引保证多实例并发只成功一个，重复创建错误忽略。
+func ensureDailySystemTask(taskType string, todayStart int64, payload any) {
+	active, err := model.GetActiveSystemTask(taskType)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger active lookup failed: type=%s err=%v", taskType, err))
+		return
+	}
+	if active != nil {
+		return
+	}
+	latest, err := model.GetLatestSystemTask(taskType)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger latest lookup failed: type=%s err=%v", taskType, err))
+		return
+	}
+	if latest != nil && latest.CreatedAt >= todayStart {
+		return
+	}
+	if _, err := model.CreateSystemTask(taskType, payload, nil); err != nil {
+		// active_key 唯一索引冲突（其它实例已创建）等错误直接忽略。
+		return
+	}
+	notifySystemTaskRunner()
+}
+
+// ensureLogStatsDailyRefreshTask 在普通每日去重基础上，为「首次 30 天回填失败」增加
+// 当天有限重试：失败任务不再因为今天已建过而压到次日；重试需满足指数退避间隔，
+// 且当天失败次数达到上限后停止，交由次日每日触发继续。
+func ensureLogStatsDailyRefreshTask(todayStart int64, payload LogStatsDailyRefreshPayload, nowUnix int64) {
+	active, err := model.GetActiveSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger active lookup failed: type=%s err=%v", model.SystemTaskTypeLogStatsDailyRefresh, err))
+		return
+	}
+	if active != nil {
+		return
+	}
+	latest, err := model.GetLatestSystemTask(model.SystemTaskTypeLogStatsDailyRefresh)
+	if err != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger latest lookup failed: type=%s err=%v", model.SystemTaskTypeLogStatsDailyRefresh, err))
+		return
+	}
+	if payload.BackfillDays > 0 {
+		payload.Attempt = 1
+	}
+	if latest != nil && latest.Status == model.SystemTaskStatusFailed && latest.Result != "" {
+		var failure logStatsBackfillFailure
+		if common.UnmarshalJsonStr(latest.Result, &failure) == nil && failure.Blocked {
+			// 永久错误不在当天重试。跨日后先确认汇总表及写权限已恢复。
+			if latest.CreatedAt >= todayStart {
+				return
+			}
+			var ready bool
+			if err := model.LOG_DB.Raw(`SELECT COALESCE(bool_and(has_table_privilege(to_regclass('log_stats_daily'), p)), false)
+				FROM unnest(ARRAY['SELECT','INSERT','UPDATE','DELETE']) AS required(p)`).Scan(&ready).Error; err != nil || !ready {
+				return
+			}
+		}
+	}
+	if latest != nil && latest.CreatedAt >= todayStart {
+		retryFirstBackfill := payload.BackfillDays > 0 && latest.Status == model.SystemTaskStatusFailed
+		if !retryFirstBackfill {
+			return
+		}
+		failedCount, countErr := model.CountSystemTasksSince(
+			model.SystemTaskTypeLogStatsDailyRefresh, model.SystemTaskStatusFailed, todayStart)
+		if countErr != nil {
+			logger.LogWarn(context.Background(), fmt.Sprintf("system task daily trigger failed-count lookup failed: type=%s err=%v", model.SystemTaskTypeLogStatsDailyRefresh, countErr))
+			return
+		}
+		if failedCount >= logStatsDailyFirstBackfillMaxAttempts {
+			return
+		}
+		lastFinished := latest.UpdatedAt
+		if lastFinished <= 0 {
+			lastFinished = latest.CreatedAt
+		}
+		payload.Attempt = int(failedCount) + 1
+		backoff := logStatsDailyFirstBackfillRetryInterval * (1 << max(0, failedCount-1))
+		if nowUnix < lastFinished+int64(backoff/time.Second) {
+			return
+		}
+	}
+	if _, err := model.CreateSystemTask(model.SystemTaskTypeLogStatsDailyRefresh, payload, nil); err != nil {
+		// active_key 唯一索引冲突（其它实例已创建）等错误直接忽略。
+		return
+	}
+	notifySystemTaskRunner()
+}
+
+// 旧任务按时间排空快照，不能与归档日志共存；已排队任务也必须在执行时检查。
+func checkLegacyLogCleanup() error {
+	if model.LogArchiveRoutingAvailable() || model.LogArchiveHasData() {
+		return errors.New("已启用日志归档或存在冷表数据，禁止旧日志清理，请使用归档清理任务")
+	}
+	return nil
+}
+
 func StartLogCleanupTask(targetTimestamp int64) (*model.SystemTask, error) {
+	if err := checkLegacyLogCleanup(); err != nil {
+		return nil, err
+	}
 	if targetTimestamp <= 0 {
 		return nil, errors.New("target timestamp is required")
 	}
@@ -382,6 +572,10 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 		// rows cannot be removed and we fail instead of busy-looping.
 		progressed := false
 		for state.Remaining > 0 {
+			if err := checkLegacyLogCleanup(); err != nil {
+				failSystemTask(task, runnerID, err)
+				return
+			}
 			rowsAffected, logIds, err := model.DeleteOldLogBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
 			if err != nil {
 				failSystemTask(task, runnerID, err)
@@ -422,6 +616,10 @@ func runLogCleanupTask(ctx context.Context, task *model.SystemTask, runnerID str
 
 	// 日志已清空后，再排空无对应日志的遗留侧行；日志与快照均已过保留窗，不影响保留窗数据。
 	for {
+		if err := checkLegacyLogCleanup(); err != nil {
+			failSystemTask(task, runnerID, err)
+			return
+		}
 		deleted, err := model.DeleteOldCreditSnapshotBatch(ctx, payload.TargetTimestamp, payload.BatchSize)
 		if err != nil {
 			failSystemTask(task, runnerID, err)
@@ -531,11 +729,36 @@ func NewSystemTaskProgressReporter(task *model.SystemTask, runnerID string) func
 	}
 }
 
+type logStatsBackfillFailure struct {
+	Attempt   int  `json:"attempt"`
+	Blocked   bool `json:"blocked"`
+	Exhausted bool `json:"exhausted"`
+}
+
 func failSystemTask(task *model.SystemTask, runnerID string, err error) {
-	logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed: %v", task.TaskID, err))
-	if finishErr := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusFailed, nil, err.Error()); finishErr != nil {
-		logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed to save failure state: %v", task.TaskID, finishErr))
+	var result any
+	message := err.Error()
+	if task.Type == model.SystemTaskTypeLogStatsDailyRefresh {
+		var payload LogStatsDailyRefreshPayload
+		if task.DecodePayload(&payload) == nil && payload.Attempt > 0 {
+			var sqlErr interface{ SQLState() string }
+			blocked := errors.As(err, &sqlErr) && (sqlErr.SQLState() == "42P01" || sqlErr.SQLState() == "42501")
+			exhausted := !blocked && payload.Attempt >= logStatsDailyFirstBackfillMaxAttempts
+			result = logStatsBackfillFailure{Attempt: payload.Attempt, Blocked: blocked, Exhausted: exhausted}
+			reason := "等待重试"
+			if blocked {
+				reason = "blocked：缺表或权限不足，暂停自动重试"
+			} else if exhausted {
+				reason = "当日重试已耗尽"
+			}
+			message = fmt.Sprintf("log_stats_daily 首次回填 %d/%d，%s：%s", payload.Attempt, logStatsDailyFirstBackfillMaxAttempts, reason, message)
+		}
 	}
+	if finishErr := model.FinishSystemTask(task.TaskID, runnerID, model.SystemTaskStatusFailed, result, message); finishErr != nil {
+		logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed to save failure state: %v (cause: %s)", task.TaskID, finishErr, message))
+		return
+	}
+	logger.LogWarn(context.Background(), fmt.Sprintf("system task %s failed: %s", task.TaskID, message))
 }
 
 func logSystemTaskLockError(ctx context.Context, task *model.SystemTask, err error) {

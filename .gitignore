@@ -29,6 +29,7 @@ electron/dist
 /data/
 .gomodcache/
 .gocache-temp
+.tmp-go-cache/
 .gopath
 .test
 token_estimator_test.go

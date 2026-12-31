@@ -218,3 +218,148 @@ func callDetailsSingleDay(t *testing.T, date string) []detailsDailyRow {
 	require.True(t, body.Success, w.Body.String())
 	return body.Data.Rows
 }
+
+// setupRepairTestDB 为 /api/user_stats/repair_tokens（RG-03）准备最小库：
+// logs + vip 聚合表 + daily_summary，供热窗内日期真正走完重算落盘路径。
+func setupRepairTestDB(t *testing.T) *gorm.DB {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	prevMain, prevLog := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SetDatabaseTypes(common.DatabaseTypeSQLite, common.DatabaseTypeSQLite)
+	common.RedisEnabled = false
+	model.InitColumnRefs()
+
+	dsn := fmt.Sprintf("file:%s?mode=memory&cache=shared", strings.ReplaceAll(t.Name(), "/", "_"))
+	db, err := gorm.Open(sqlite.Open(dsn), &gorm.Config{})
+	require.NoError(t, err)
+	model.DB = db
+	model.LOG_DB = db
+	require.NoError(t, db.AutoMigrate(
+		&model.User{}, &model.Log{}, &model.VipDailyConsumption{},
+		&model.VipHourlyConsumption{}, &model.DailySummary{}, &model.CreditLogSnapshot{},
+	))
+	t.Cleanup(func() {
+		common.SetDatabaseTypes(prevMain, prevLog)
+		if sqlDB, err := db.DB(); err == nil {
+			_ = sqlDB.Close()
+		}
+	})
+	return db
+}
+
+func callRepairTokens(t *testing.T, startDate, endDate string) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/user_stats/repair_tokens",
+		strings.NewReader(fmt.Sprintf(`{"start_date":%q,"end_date":%q}`, startDate, endDate)))
+	c.Request.Header.Set("Content-Type", "application/json")
+	RepairUserStatsTokens(c)
+	return w
+}
+
+// 非 PostgreSQL / 未启用冷热分层：热表仍保留完整历史，允许修复早于最近 30 天的日期。
+func TestRepairUserStatsTokensAllowsOldDatesWithoutArchive(t *testing.T) {
+	setupRepairTestDB(t)
+
+	loc := model.LogShanghaiLocation()
+	now := time.Now().In(loc)
+	today := now.Format("2006-01-02")
+	outside := now.AddDate(0, 0, -31).Format("2006-01-02")
+
+	w := callRepairTokens(t, outside, today)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+	assert.True(t, body.Success, w.Body.String())
+}
+
+// PostgreSQL 启用冷表路由后，早于热窗且既未归档 ready、热表也无数据的日期必须拒绝修复。
+func TestRepairUserStatsTokensRejectsOutsideHotWindowWhenArchiveEnabled(t *testing.T) {
+	setupRepairTestDB(t)
+	prevMain, prevLog := common.MainDatabaseType(), common.LogDatabaseType()
+	common.SetDatabaseTypes(prevMain, common.DatabaseTypePostgreSQL)
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap == nil {
+		common.OptionMap = map[string]string{}
+	}
+	prevValue, had := common.OptionMap[model.OptionKeyLogArchiveReadEnabled]
+	common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = "true"
+	common.OptionMapRWMutex.Unlock()
+	t.Cleanup(func() {
+		common.OptionMapRWMutex.Lock()
+		if had {
+			common.OptionMap[model.OptionKeyLogArchiveReadEnabled] = prevValue
+		} else {
+			delete(common.OptionMap, model.OptionKeyLogArchiveReadEnabled)
+		}
+		common.OptionMapRWMutex.Unlock()
+		common.SetDatabaseTypes(prevMain, prevLog)
+	})
+
+	loc := model.LogShanghaiLocation()
+	now := time.Now().In(loc)
+	today := now.Format("2006-01-02")
+	outside := now.AddDate(0, 0, -31).Format("2006-01-02")
+	w := callRepairTokens(t, outside, today)
+	assert.Equal(t, http.StatusBadRequest, w.Code, w.Body.String())
+	assert.Contains(t, w.Body.String(), "has no logs in hot or archive table")
+}
+
+// 热窗内日期始终允许重算。
+func TestRepairUserStatsTokensAllowsHotWindowDate(t *testing.T) {
+	setupRepairTestDB(t)
+	loc := model.LogShanghaiLocation()
+	now := time.Now().In(loc)
+	today := now.Format("2006-01-02")
+	hotBoundary := now.AddDate(0, 0, -29).Format("2006-01-02")
+	w := callRepairTokens(t, hotBoundary, today)
+	assert.Equal(t, http.StatusOK, w.Code, w.Body.String())
+	var body struct {
+		Success bool `json:"success"`
+	}
+	require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+	assert.True(t, body.Success, w.Body.String())
+}
+
+// 充值趋势带用户筛选：VIP 日表缺行的那天回退 logs 聚合；已有 VIP 行也不能证明金额完整。
+func TestAggregateRechargeByDateFallsBackToLogsWhenVipDailyMissing(t *testing.T) {
+	setupRepairTestDB(t)
+
+	loc := time.Now().Location()
+	now := time.Now().In(loc)
+	day1 := time.Date(now.Year(), now.Month(), now.Day(), 0, 0, 0, 0, loc).AddDate(0, 0, -2)
+	day2 := day1.AddDate(0, 0, 1)
+	date1, date2 := day1.Format("2006-01-02"), day2.Format("2006-01-02")
+
+	// day1 已有 VIP 日表行：金额已过时，不能代替日志。
+	require.NoError(t, model.DB.Create(&model.VipDailyConsumption{
+		UserId: 1, StatDate: date1, RechargeAmount: 12.5,
+	}).Error)
+
+	op := model.OperationTypeQuota
+	quotaType := model.QuotaTypeRecharge
+	amount99 := 99.0
+	amount20 := 20.0
+	amount30 := 30.0
+	require.NoError(t, model.LOG_DB.Create(&[]model.Log{
+		{UserId: 1, Type: model.LogTypeManage, OperationType: &op, QuotaType: &quotaType,
+			RechargeInputAmount: &amount99, CreatedAt: day1.Add(2 * time.Hour).Unix(), Other: `{}`},
+		{UserId: 1, Type: model.LogTypeManage, OperationType: &op, QuotaType: &quotaType,
+			RechargeInputAmount: &amount20, CreatedAt: day2.Add(2 * time.Hour).Unix(), Other: `{}`},
+		{UserId: 1, Type: model.LogTypeManage, OperationType: &op, QuotaType: &quotaType,
+			RechargeInputAmount: &amount30, CreatedAt: day2.Add(3 * time.Hour).Unix(), Other: `{}`},
+		// 非充值日志不应计入
+		{UserId: 1, Type: model.LogTypeConsume, RechargeInputAmount: &amount99,
+			CreatedAt: day2.Add(4 * time.Hour).Unix(), Other: `{}`},
+	}).Error)
+
+	f := &chartFilter{startDate: date1, endDate: date2, userIds: []int{1}}
+	got, err := aggregateRechargeByDateFromLogs(f, date2)
+	require.NoError(t, err)
+	assert.Equal(t, 99.0, got[date1], "过时的 VIP 金额不得覆盖充值明细")
+	assert.Equal(t, 50.0, got[date2], "VIP 日表缺行时回退 logs 聚合")
+}

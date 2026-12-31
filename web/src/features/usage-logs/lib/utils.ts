@@ -36,6 +36,8 @@ import type {
   GetLogsParams,
   GetLogsResponse,
   FetchLogsConfig,
+  LogCursor,
+  LogCursorDirection,
   GetMidjourneyLogsParams,
   GetTaskLogsParams,
   UsageLogAccessScope,
@@ -159,6 +161,8 @@ export function buildApiParams(config: {
   searchParams: Record<string, unknown>
   columnFilters?: Array<{ id: string; value: unknown }>
   accessScope: UsageLogAccessScope
+  cursor?: LogCursor | null
+  direction?: LogCursorDirection
 }): GetLogsParams {
   const {
     page,
@@ -166,6 +170,8 @@ export function buildApiParams(config: {
     searchParams,
     columnFilters = [],
     accessScope,
+    cursor,
+    direction,
   } = config
   const isAdmin = accessScope === 'admin'
   const canFilterUsername = accessScope !== 'user'
@@ -186,10 +192,17 @@ export function buildApiParams(config: {
     return undefined
   }
 
-  // Build base params from search params
+  // 游标分页不发送旧 page 参数；回退旧分页（ClickHouse / 任务日志）时仍需传 p。
   const params: GetLogsParams = {
-    p: page,
+    ...(cursor ? {} : { p: page }),
     page_size: pageSize,
+    ...(cursor
+      ? {
+          cursor_created_at: cursor.created_at,
+          cursor_id: cursor.id,
+          direction: direction ?? 'next',
+        }
+      : {}),
     ...(searchParams.type ? { type: processType(searchParams.type) } : {}),
     ...(searchParams.model ? { model_name: String(searchParams.model) } : {}),
     ...(searchParams.token ? { token_name: String(searchParams.token) } : {}),
@@ -267,6 +280,8 @@ export async function fetchLogsByCategory(
       searchParams,
       columnFilters,
       accessScope,
+      cursor: config.cursor,
+      direction: config.direction,
     })
     return isAdmin ? await getAllLogs(params) : await getUserLogs(params)
   }

@@ -45,7 +45,8 @@ func RepairUserStatsTokens(c *gin.Context) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "start_date/end_date required (YYYY-MM-DD)"})
 		return
 	}
-	loc := time.Now().Location()
+	// 日期口径与方案 §3 一致，统一用 Asia/Shanghai，不依赖服务器本地时区。
+	loc := model.LogShanghaiLocation()
 	start, err := time.ParseInLocation("2006-01-02", req.StartDate, loc)
 	if err != nil {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "invalid start_date"})
@@ -59,6 +60,15 @@ func RepairUserStatsTokens(c *gin.Context) {
 	if end.Before(start) {
 		c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": "end_date earlier than start_date"})
 		return
+	}
+	// 启用冷热分层后，按自然日校验能否安全重算：已归档 ready 的日期读冷表，
+	// 仍在热表的日期读热表；只有既未 ready、热表又无数据的日期才拒绝，
+	// 避免用空数据覆盖历史日表。非归档环境保持旧的任意日期修复能力。
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		if err := model.ValidateVipStatRecomputeDay(d.Unix()); err != nil {
+			c.JSON(http.StatusBadRequest, gin.H{"success": false, "message": err.Error()})
+			return
+		}
 	}
 
 	var results []repairTokensResult
@@ -85,11 +95,19 @@ func RepairUserStatsTokens(c *gin.Context) {
 		results = append(results, res)
 	}
 
+	recordManageAudit(c, "user_stats.repair_tokens", map[string]interface{}{
+		"start_date":        req.StartDate,
+		"end_date":          req.EndDate,
+		"covered_days":      len(results),
+		"total_daily_rows":  totalDaily,
+		"total_hourly_rows": totalHourly,
+	})
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"data": gin.H{
 			"start_date":        req.StartDate,
 			"end_date":          req.EndDate,
+			"covered_days":      len(results),
 			"results":           results,
 			"total_daily_rows":  totalDaily,
 			"total_hourly_rows": totalHourly,

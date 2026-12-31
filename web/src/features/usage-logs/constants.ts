@@ -44,6 +44,12 @@ export const DEFAULT_LOG_STATS: LogStatistics = {
 export const DEFAULT_LOGS_DATA = {
   items: [],
   total: 0,
+  page: 1,
+  page_size: 0,
+  has_more: false,
+  next_cursor: null,
+  prev_cursor: null,
+  cursor_paging_supported: true,
 }
 
 // ============================================================================

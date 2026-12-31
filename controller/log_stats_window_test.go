@@ -122,3 +122,93 @@ func TestGetLogsStat_HistoryWindowExact(t *testing.T) {
 	assert.Equal(t, first+70, second,
 		"历史窗口不做分钟桶：同分钟不同秒应重新聚合，能看到新行")
 }
+
+// RG-02 · SearchAllLogs / SearchUserLogs 已废弃回归：仍返回 success:false + 废弃提示，
+// 不做任何查询/路由改造。
+func TestSearchLogsDeprecated(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	for _, tc := range []struct {
+		name    string
+		handler gin.HandlerFunc
+	}{
+		{"SearchAllLogs", SearchAllLogs},
+		{"SearchUserLogs", SearchUserLogs},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			w := httptest.NewRecorder()
+			c, _ := gin.CreateTestContext(w)
+			c.Request = httptest.NewRequest(http.MethodGet, "/", nil)
+			tc.handler(c)
+
+			assert.Equal(t, http.StatusOK, w.Code)
+			var body struct {
+				Success bool   `json:"success"`
+				Message string `json:"message"`
+			}
+			require.NoError(t, common.Unmarshal(w.Body.Bytes(), &body))
+			assert.False(t, body.Success, "已废弃接口 success 应为 false")
+			assert.Contains(t, body.Message, "已废弃")
+		})
+	}
+}
+
+func newLogQueryContext(rawQuery string) *gin.Context {
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodGet, "/api/log?"+rawQuery, nil)
+	return c
+}
+
+func TestParseLogCursorQuery(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+
+	t.Run("no cursor params means first page", func(t *testing.T) {
+		cursor, direction := parseLogCursorQuery(newLogQueryContext("page_size=20"))
+		assert.Nil(t, cursor)
+		assert.Empty(t, direction)
+	})
+
+	t.Run("complete cursor params are parsed with direction", func(t *testing.T) {
+		cursor, direction := parseLogCursorQuery(newLogQueryContext("cursor_created_at=1700000000&cursor_id=42&direction=prev"))
+		require.NotNil(t, cursor)
+		assert.Equal(t, int64(1700000000), cursor.CreatedAt)
+		assert.Equal(t, 42, cursor.ID)
+		assert.Equal(t, "prev", direction)
+	})
+
+	t.Run("incomplete cursor falls back to first page", func(t *testing.T) {
+		cursor, _ := parseLogCursorQuery(newLogQueryContext("cursor_created_at=1700000000"))
+		assert.Nil(t, cursor)
+
+		cursor, _ = parseLogCursorQuery(newLogQueryContext("cursor_created_at=1700000000&cursor_id=0"))
+		assert.Nil(t, cursor)
+	})
+}
+
+func TestResolveInternalStatWindow(t *testing.T) {
+	now := time.Now().Unix()
+
+	t.Run("missing window defaults to the caller-provided start", func(t *testing.T) {
+		start, end := resolveInternalStatWindow(0, 0, 1000, now)
+		assert.Equal(t, int64(1000), start)
+		assert.Equal(t, now, end)
+	})
+
+	t.Run("explicit window is preserved", func(t *testing.T) {
+		start, end := resolveInternalStatWindow(1000, 2000, 500, now)
+		assert.Equal(t, int64(1000), start)
+		assert.Equal(t, int64(2000), end)
+	})
+
+	t.Run("missing end is filled with now", func(t *testing.T) {
+		start, end := resolveInternalStatWindow(1000, 0, 500, now)
+		assert.Equal(t, int64(1000), start)
+		assert.Equal(t, now, end)
+	})
+
+	t.Run("negative bounds fall back to defaults", func(t *testing.T) {
+		start, end := resolveInternalStatWindow(-5, -10, 500, 777)
+		assert.Equal(t, int64(500), start)
+		assert.Equal(t, int64(777), end)
+	})
+}

@@ -445,6 +445,8 @@ func InitResources() error {
 	if err != nil {
 		return err
 	}
+	// 冷热分层预检：检查冷表/汇总表/状态表与开关是否一致，缺失时记录明确告警。
+	model.RunLogArchivePreflight()
 	// 启动迁移阶段（日志库就绪前）产生的定价分组系统审计在这里补写。
 	model.FlushPendingPricingGroupGrantAudits()
 

@@ -50,7 +50,18 @@ function serverErrorPayload(value: unknown): Record<string, unknown> | null {
 
 export function getServerErrorMessageKey(value: unknown): string | null {
   const payload = serverErrorPayload(value)
-  if (!payload || typeof payload.code !== 'string') return null
+  if (!payload) return null
+  // Log list endpoints currently return a message without a business code.
+  if (typeof payload.code !== 'string') {
+    switch (payload.message) {
+      case '历史日志明细单次最多查询 31 天，请缩小时间范围或改用导出':
+        return 'Historical log details can span at most 31 days. Narrow the time range or use export instead.'
+      case '查询日志失败':
+        return 'Failed to load logs'
+      default:
+        return null
+    }
+  }
 
   return (
     serverErrorMessageKeys[

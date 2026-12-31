@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -14,11 +15,25 @@ import (
 // account_ids 数量不做上限限制,由 model.SumUsedQuotaByAccountIDs 内部分批查库(默认每批 1000),
 // 调用方(sub2api ROI 统计)可以一次把某 platform 全量 account_id 传过来。
 //
-// start_timestamp / end_timestamp 均为 Unix 秒;传 0 视为不加上/下界,与其它 log/stat 端点一致。
+// start_timestamp / end_timestamp 均为 Unix 秒；传 0 视为未传，按缺省时间窗补齐
+// （账号统计默认最近 90 天），避免无界全表聚合。
 type InternalStatByAccountsRequest struct {
 	AccountIDs     []int64 `json:"account_ids"`
 	StartTimestamp int64   `json:"start_timestamp"`
 	EndTimestamp   int64   `json:"end_timestamp"`
+}
+
+// resolveInternalStatWindow 为内部统计接口补齐时间窗：start 未传（<=0）取调用方给出的
+// 缺省起点 defaultStart，end 未传（<=0）取 now；显式传入的值原样保留。
+// now 显式传入便于测试注入固定时钟。
+func resolveInternalStatWindow(startTimestamp, endTimestamp, defaultStart, now int64) (int64, int64) {
+	if endTimestamp <= 0 {
+		endTimestamp = now
+	}
+	if startTimestamp <= 0 {
+		startTimestamp = defaultStart
+	}
+	return startTimestamp, endTimestamp
 }
 
 // InternalStatByAccountsResponse 响应 data 部分。
@@ -55,8 +70,12 @@ func GetInternalLogsStatByAccounts(c *gin.Context) {
 		return
 	}
 
+	// 缺省时间窗：未传（0）时默认最近 90 天（滚动窗口，跨冷段属预期），禁止无界全表聚合。
+	now := time.Now().Unix()
+	defaultStart := now - model.LogAccountStatDefaultDays*model.LogSecondsPerDay
+	startTimestamp, endTimestamp := resolveInternalStatWindow(req.StartTimestamp, req.EndTimestamp, defaultStart, now)
 	total, perAccount, err := model.SumUsedQuotaByAccountIDs(
-		c.Request.Context(), req.AccountIDs, req.StartTimestamp, req.EndTimestamp)
+		c.Request.Context(), req.AccountIDs, startTimestamp, endTimestamp)
 	if err != nil {
 		common.SysError("internal stat by accounts failed: " + err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "stat failed"})

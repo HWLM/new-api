@@ -488,3 +488,42 @@ func TestSumUsedQuota_RealtimeEndQuotaUnaffectedByBucketing(t *testing.T) {
 	assert.Equal(t, exact.Quota, bucketed.Quota, "桶化只影响 sub 缓存键与右端，不影响 quota")
 	assert.Equal(t, 42, exact.Quota)
 }
+
+// R3 只读补充证据：SQLite（非 PG）下 sub_tokens 走单表回退路径。
+// 今日段与历史段（>30 天前）都只查 logs（subTokensExpr 解析 other 缓存 token），
+// 不引用 logs_archive / log_stats_daily，无 PANIC / 越界。
+func TestSumUsedQuota_SubTokensSQLiteSingleTableNoArchiveReference(t *testing.T) {
+	truncateTables(t)
+	jsonMemCache.Range(func(key, _ any) bool { jsonMemCache.Delete(key); return true })
+	t.Cleanup(func() {
+		jsonMemCache.Range(func(key, _ any) bool { jsonMemCache.Delete(key); return true })
+	})
+
+	subTag := "subapi"
+	require.NoError(t, DB.Create(&Channel{Id: 4001, Type: 1, Key: "k", Tag: &subTag}).Error) // OpenAI 系
+	require.NoError(t, DB.Create(&Channel{Id: 4002, Type: 2, Key: "k", Tag: &subTag}).Error) // 其它
+
+	now := common.GetTimestamp()
+	todayStart := LogTodayStartUnix(now)
+	// 历史段（>30 天前）：SQLite 非 PG 下单表回退，仍走 logs，用 subTokensExpr 解析 other 缓存 token
+	histAt := todayStart - 40*LogSecondsPerDay
+	cacheOther := `{"cache_tokens":100,"cache_creation_tokens":50}`
+	require.NoError(t, DB.Create(&[]Log{
+		{Id: 1, UserId: 1, ChannelId: 4001, CreatedAt: histAt, Type: LogTypeConsume, Quota: 100, PromptTokens: 10, CompletionTokens: 5, Other: cacheOther},
+		{Id: 2, UserId: 1, ChannelId: 4002, CreatedAt: histAt, Type: LogTypeConsume, Quota: 200, PromptTokens: 7, CompletionTokens: 3, Other: cacheOther},
+	}).Error)
+
+	// SQLite 非 PG 下路由：整窗只落 Hot(logs)，无 Stats（汇总不可用）、无 Cold（冷表路由不可用）。
+	route := RouteLogAggregateWindow(now, todayStart-45*LogSecondsPerDay, todayStart-35*LogSecondsPerDay)
+	assert.False(t, route.StatsAvailable, "SQLite 下汇总表不可用")
+	assert.Empty(t, route.Stats, "SQLite 下不路由到汇总表")
+	assert.Empty(t, route.Cold, "SQLite 下不路由到冷表")
+	require.NotEmpty(t, route.Hot, "SQLite 下整窗回退热表 logs")
+
+	// 口径对账：历史段（>30 天前）单表回退走 logs，用 subTokensExpr 解析 other 缓存 token
+	stat, err := SumUsedQuota(nil, LogTypeUnknown, todayStart-45*LogSecondsPerDay, todayStart-35*LogSecondsPerDay, "", "", "", 0, "")
+	require.NoError(t, err)
+	assert.Equal(t, 300, stat.SubQuota, "两条 sub 渠道的净消耗")
+	// OpenAI sub（4001）：10+5=15；其它 sub（4002）：7+3+100+50=160 → 175
+	assert.Equal(t, int64(175), stat.SubTokens, "历史段单表回退仍解析 other 缓存 token，口径与热表一致")
+}

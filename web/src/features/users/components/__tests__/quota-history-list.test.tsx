@@ -221,6 +221,25 @@ describe('user quota history list', () => {
     await unmountList(rendered)
   })
 
+  test('shows a loading state instead of the empty state while refetching', async () => {
+    const rendered = await renderList({
+      currentQuota: 0,
+      items: [],
+      isLoading: false,
+      isError: false,
+      isFetching: true,
+      onRetry: () => {},
+    })
+
+    assert.equal(
+      rendered.container.textContent?.includes('No quota change records'),
+      false
+    )
+    assert.ok(rendered.container.querySelector('[aria-label="Loading..."]'))
+
+    await unmountList(rendered)
+  })
+
   test('keeps the table header fixed while quota rows scroll', async () => {
     const rendered = await renderList({
       currentQuota: 1000000,

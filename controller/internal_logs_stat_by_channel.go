@@ -2,6 +2,7 @@ package controller
 
 import (
 	"net/http"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
@@ -17,8 +18,8 @@ import (
 // type 必填且 > 0 —— 拒绝 LogTypeUnknown(=0),避免误传出现"什么也过滤不到"的语义模糊。
 // 常见值:2 = LogTypeConsume(消耗),6 = LogTypeRefund(退款)。
 //
-// start_timestamp / end_timestamp 均为 Unix 秒;传 0 视为不加上/下界,与其它
-// /internal/logs/* 端点保持一致。
+// start_timestamp / end_timestamp 均为 Unix 秒；传 0 视为未传，按缺省时间窗补齐
+// （渠道统计默认从热窗起点 hotStart 到 now），禁止无界全表聚合。
 type InternalStatByChannelRequest struct {
 	ChannelID      int   `json:"channel_id"`
 	LogType        int   `json:"type"`
@@ -56,8 +57,12 @@ func GetInternalLogsStatByChannel(c *gin.Context) {
 		return
 	}
 
+	// 缺省时间窗：未传（0）时默认从热窗起点 hotStart 到 now（对齐自然日热窗，
+	// 避免缺省窗口总比 hotStart 早而拆出一段冷表查询），禁止无界全表聚合。
+	now := time.Now().Unix()
+	startTimestamp, endTimestamp := resolveInternalStatWindow(req.StartTimestamp, req.EndTimestamp, model.LogHotStartUnix(now), now)
 	quota, err := model.SumChannelQuota(
-		c.Request.Context(), req.ChannelID, req.LogType, req.StartTimestamp, req.EndTimestamp)
+		c.Request.Context(), req.ChannelID, req.LogType, startTimestamp, endTimestamp)
 	if err != nil {
 		common.SysError("internal stat by channel failed: " + err.Error())
 		c.JSON(http.StatusInternalServerError, gin.H{"error": "stat failed"})

@@ -73,7 +73,7 @@ func runVipStatIfDue() {
 	}
 	defer vipStatRunning.Store(false)
 
-	now := time.Now()
+	now := time.Now().In(model.LogShanghaiLocation())
 	today := now.Format("2006-01-02")
 
 	if model.GetOptionString(OptionKeyVipStatLastDate) == today {
@@ -107,7 +107,12 @@ func BackfillVipDailyStats(days int) (map[string]int, error) {
 	if days <= 0 || days > 90 {
 		return nil, fmt.Errorf("days 必须在 1..90 之间，传入：%d", days)
 	}
-	now := time.Now()
+	now := time.Now().In(model.LogShanghaiLocation())
+	startDate := now.AddDate(0, 0, -days).Format("2006-01-02")
+	endDate := now.AddDate(0, 0, -1).Format("2006-01-02")
+	if err := validateVipBackfillArchiveWindow(startDate, endDate); err != nil {
+		return nil, err
+	}
 	result := make(map[string]int)
 	// 从 days 天前开始正序往前推到昨天
 	for i := days; i >= 1; i-- {
@@ -119,4 +124,25 @@ func BackfillVipDailyStats(days int) (map[string]int, error) {
 		result[date] = n
 	}
 	return result, nil
+}
+
+// validateVipBackfillArchiveWindow 逐个自然日校验能否安全重算 VIP 日/小时统计：
+// 已归档 ready 的日期重算时会读冷表，仍在热表的日期读热表；只有既未 ready、
+// 热表又无数据（且冷表也读不到）的日期才拒绝，避免用空结果覆盖历史日表。
+func validateVipBackfillArchiveWindow(startDate, endDate string) error {
+	loc := model.LogShanghaiLocation()
+	start, err := time.ParseInLocation("2006-01-02", startDate, loc)
+	if err != nil {
+		return err
+	}
+	end, err := time.ParseInLocation("2006-01-02", endDate, loc)
+	if err != nil {
+		return err
+	}
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		if err := model.ValidateVipStatRecomputeDay(d.Unix()); err != nil {
+			return err
+		}
+	}
+	return nil
 }

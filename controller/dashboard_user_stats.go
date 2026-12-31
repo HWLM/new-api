@@ -41,6 +41,7 @@ import (
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
+	"github.com/QuantumNous/new-api/service"
 
 	"github.com/gin-gonic/gin"
 )
@@ -668,7 +669,7 @@ type rechargeTrendRow struct {
 // GetUserStatsRechargeTrend 按天的充值金额（¥）序列。
 //
 // 没有用户维度筛选时直接读 daily_summary.recharge_amount；
-// 有筛选时只能实时从 logs 聚合。
+// 有筛选时优先读水位内的日志日汇总，缺失/不完整的日期回退到按热冷表路由的日志聚合。
 func GetUserStatsRechargeTrend(c *gin.Context) {
 	f, err := parseChartFilter(c)
 	if err != nil {
@@ -714,7 +715,7 @@ func GetUserStatsRechargeTrend(c *gin.Context) {
 				dateMap[r.StatDate] = r.RechargeAmount
 			}
 		} else {
-			// 有 user 过滤：实时聚合 logs
+			// 有 user 过滤：无可信日志日汇总时回退明细。
 			rows, err := aggregateRechargeByDateFromLogs(f, histEnd)
 			if err != nil {
 				common.ApiError(c, err)
@@ -755,38 +756,110 @@ func emptyDateSeries(f *chartFilter) []rechargeTrendRow {
 	return rows
 }
 
-// aggregateRechargeByDateFromLogs 从 logs 表按天聚合充值金额（有 user 过滤时用）。
-// 历史范围 [startDate, histEnd]，按 created_at 的本地日期 GROUP BY。
-//
-// 注：跨 DB 的日期函数差异较大（MySQL FROM_UNIXTIME、PostgreSQL to_timestamp、SQLite date(...)）。
-// 这里直接在内存里按时间戳分桶，避免 SQL 方言问题。
+// aggregateRechargeByDateFromLogs 按天取管理员充值金额（¥），有 user 过滤时用。
+// VIP 行即使齐全也可能是旧值。仅信任完整回填水位内、与看板日界一致的日志汇总。
 func aggregateRechargeByDateFromLogs(f *chartFilter, histEnd string) (map[string]float64, error) {
 	result := make(map[string]float64)
-	loc := time.Now().Location()
-	end, _ := time.ParseInLocation("2006-01-02", histEnd, loc)
-	histEndTs := end.Add(24 * time.Hour).Add(-time.Nanosecond).Unix()
-
-	tx := model.LOG_DB.Model(&model.Log{}).
-		Where("type = ?", model.LogTypeManage).
-		Where("operation_type = ?", model.OperationTypeQuota).
-		Where("quota_type = ?", model.QuotaTypeRecharge).
-		Where("user_id > 0").
-		Where("created_at >= ? AND created_at <= ?", f.startTs, histEndTs).
-		Where("recharge_input_amount IS NOT NULL")
-	if f.userIds != nil {
-		tx = tx.Where("user_id IN ?", f.userIds)
+	if f.userIds != nil && len(f.userIds) == 0 {
+		return result, nil
 	}
 	type row struct {
+		StatDate       string  `gorm:"column:stat_date"`
+		RechargeAmount float64 `gorm:"column:recharge_amount"`
+	}
+	loc := time.Now().Location()
+	if first, last, ok := service.CompletedLogStatsRange(time.Now().Unix()); ok && first <= histEnd && last >= f.startDate {
+		var rows []row
+		tx := model.LOG_DB.Table(model.LogStatsDailyTableName).
+			Where("stat_date >= ? AND stat_date <= ?", max(first, f.startDate), min(last, histEnd)).
+			Where("user_id > 0").
+			Select("CAST(stat_date AS VARCHAR(10)) AS stat_date, SUM(recharge_amount) AS recharge_amount").
+			Group("stat_date")
+		if f.userIds != nil {
+			tx = tx.Where("user_id IN ?", f.userIds)
+		}
+		if err := tx.Scan(&rows).Error; err != nil {
+			common.SysError("充值日汇总查询失败，回退明细：" + err.Error())
+		} else {
+			for _, r := range rows {
+				day, err := time.ParseInLocation("2006-01-02", r.StatDate, loc)
+				if err == nil && model.LogDayStartUnix(day.Unix()) == day.Unix() && day.AddDate(0, 0, 1).Unix()-day.Unix() == model.LogSecondsPerDay {
+					result[r.StatDate] = r.RechargeAmount
+				}
+			}
+		}
+	}
+
+	// 未确认的日期合并为连续区间，按冷热路由查询明细。
+	start, err := time.ParseInLocation("2006-01-02", f.startDate, loc)
+	if err != nil {
+		return nil, err
+	}
+	end, err := time.ParseInLocation("2006-01-02", histEnd, loc)
+	if err != nil {
+		return nil, err
+	}
+	type missingRange struct{ start, end int64 } // [start, end)
+	missing := make([]missingRange, 0)
+	for d := start; !d.After(end); d = d.AddDate(0, 0, 1) {
+		date := d.Format("2006-01-02")
+		if _, complete := result[date]; complete {
+			continue
+		}
+		dayStart := d.Unix()
+		dayEnd := d.AddDate(0, 0, 1).Unix()
+		if n := len(missing); n > 0 && missing[n-1].end == dayStart {
+			missing[n-1].end = dayEnd
+		} else {
+			missing = append(missing, missingRange{start: dayStart, end: dayEnd})
+		}
+	}
+	type logRow struct {
 		CreatedAt int64
 		Amount    float64
 	}
-	var rows []row
-	if err := tx.Select("created_at, COALESCE(recharge_input_amount, 0) AS amount").Scan(&rows).Error; err != nil {
-		return nil, err
+	type scanPart struct {
+		table string
+		rng   model.LogTimeRange
 	}
-	for _, r := range rows {
-		date := time.Unix(r.CreatedAt, 0).In(loc).Format("2006-01-02")
-		result[date] += r.Amount
+	now := time.Now().Unix()
+	for _, rng := range missing {
+		route := model.RouteLogTimeWindow(now, rng.start, rng.end-1)
+		parts := make([]scanPart, 0, len(route.HotRanges)+len(route.ColdRanges)+2)
+		for _, r := range route.HotRanges {
+			parts = append(parts, scanPart{table: "logs", rng: r})
+		}
+		for _, r := range route.ColdRanges {
+			parts = append(parts, scanPart{table: model.LogArchiveTableName, rng: r})
+		}
+		if len(parts) == 0 {
+			if route.Hot != nil {
+				parts = append(parts, scanPart{table: "logs", rng: *route.Hot})
+			}
+			if route.Cold != nil {
+				parts = append(parts, scanPart{table: model.LogArchiveTableName, rng: *route.Cold})
+			}
+		}
+		for _, part := range parts {
+			tx := model.LOG_DB.Table(part.table).
+				Where("type = ?", model.LogTypeManage).
+				Where("operation_type = ?", model.OperationTypeQuota).
+				Where("quota_type = ?", model.QuotaTypeRecharge).
+				Where("user_id > 0").
+				Where("created_at >= ? AND created_at < ?", part.rng.Start, part.rng.End).
+				Where("recharge_input_amount IS NOT NULL")
+			if f.userIds != nil {
+				tx = tx.Where("user_id IN ?", f.userIds)
+			}
+			var logRows []logRow
+			if err := tx.Select("created_at, COALESCE(recharge_input_amount, 0) AS amount").Scan(&logRows).Error; err != nil {
+				return nil, err
+			}
+			for _, r := range logRows {
+				date := time.Unix(r.CreatedAt, 0).In(loc).Format("2006-01-02")
+				result[date] += r.Amount
+			}
+		}
 	}
 	return result, nil
 }

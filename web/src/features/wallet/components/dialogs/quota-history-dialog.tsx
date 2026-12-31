@@ -33,6 +33,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { UserQuotaHistoryList } from '@/features/users/components/dialogs/user-quota-history-list'
+import { CompactDateTimeRangePicker } from '@/features/usage-logs/components/compact-date-time-range-picker'
+import { dateToUnixTimestamp } from '@/lib/time'
 
 import { getSelfQuotaHistory } from '../../api'
 
@@ -57,11 +59,39 @@ export function QuotaHistoryDialog(props: QuotaHistoryDialogProps) {
   const { t } = useTranslation()
   const [page, setPage] = useState(1)
   const [typeFilter, setTypeFilter] = useState<string>(FILTER_MANAGE)
+  const [range, setRange] = useState<{ start?: Date; end?: Date }>({})
+  const [wasOpen, setWasOpen] = useState(props.open)
+  if (wasOpen !== props.open) {
+    setWasOpen(props.open)
+    if (props.open) {
+      setTypeFilter(FILTER_MANAGE)
+      setRange({})
+      setPage(1)
+    }
+  }
   const [typePart, quotaType] = typeFilter.split(':')
+  const startTimestamp = range.start
+    ? dateToUnixTimestamp(range.start)
+    : undefined
+  const endTimestamp = range.end ? dateToUnixTimestamp(range.end) : undefined
   const query = useQuery({
-    queryKey: ['wallet', 'quota-history', page, typeFilter],
+    queryKey: [
+      'wallet',
+      'quota-history',
+      page,
+      typeFilter,
+      startTimestamp,
+      endTimestamp,
+    ],
     queryFn: () =>
-      getSelfQuotaHistory(page, PAGE_SIZE, Number(typePart), quotaType),
+      getSelfQuotaHistory(
+        page,
+        PAGE_SIZE,
+        Number(typePart),
+        quotaType,
+        startTimestamp,
+        endTimestamp
+      ),
     enabled: props.open,
     placeholderData: (previousData) => previousData,
   })
@@ -117,13 +147,7 @@ export function QuotaHistoryDialog(props: QuotaHistoryDialogProps) {
   return (
     <Dialog
       open={props.open}
-      onOpenChange={(open) => {
-        if (!open) {
-          setTypeFilter(FILTER_MANAGE)
-          setPage(1)
-        }
-        props.onOpenChange(open)
-      }}
+      onOpenChange={props.onOpenChange}
       title={t('Quota change history')}
       contentClassName='sm:max-w-3xl'
       contentHeight='min(60vh, 34rem)'
@@ -131,7 +155,7 @@ export function QuotaHistoryDialog(props: QuotaHistoryDialogProps) {
       footer={footer}
     >
       <div className='flex h-full min-h-0 flex-col gap-3'>
-        <div className='flex shrink-0 items-center gap-2'>
+        <div className='flex shrink-0 flex-wrap items-center gap-2'>
           <Label className='text-muted-foreground text-xs'>{t('Type')}</Label>
           <Select
             items={typeOptions}
@@ -156,6 +180,19 @@ export function QuotaHistoryDialog(props: QuotaHistoryDialogProps) {
               </SelectGroup>
             </SelectContent>
           </Select>
+          <Label className='text-muted-foreground ml-2 text-xs'>
+            {t('Date Range')}
+          </Label>
+          <div className='w-[22rem] max-w-full'>
+            <CompactDateTimeRangePicker
+              start={range.start}
+              end={range.end}
+              onChange={(next) => {
+                setRange(next)
+                setPage(1)
+              }}
+            />
+          </div>
         </div>
         <div className='min-h-0 flex-1'>
           <UserQuotaHistoryList

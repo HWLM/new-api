@@ -50,6 +50,7 @@ func TestMain(m *testing.M) {
 		&model.UserSubscription{},
 		&model.SystemTask{},
 		&model.SystemTaskLock{},
+		&model.Option{},
 	); err != nil {
 		panic("failed to migrate: " + err.Error())
 	}
@@ -63,6 +64,7 @@ func TestMain(m *testing.M) {
 
 func truncate(t *testing.T) {
 	t.Helper()
+	resetLogStatsDailyWatermarkForTest()
 	t.Cleanup(func() {
 		model.DB.Exec("DELETE FROM tasks")
 		model.DB.Exec("DELETE FROM users")
@@ -73,7 +75,25 @@ func truncate(t *testing.T) {
 		model.DB.Exec("DELETE FROM user_subscriptions")
 		model.DB.Exec("DELETE FROM system_task_locks")
 		model.DB.Exec("DELETE FROM system_tasks")
+		model.DB.Exec("DELETE FROM log_archive_days")
+		model.DB.Exec("DELETE FROM log_stats_daily_days")
+		model.DB.Exec("DELETE FROM logs_archive")
+		model.DB.Exec("DELETE FROM log_stats_daily")
+		resetLogStatsDailyWatermarkForTest()
 	})
+}
+
+// resetLogStatsDailyWatermarkForTest 清除日汇总水位（options 行 + 进程内 OptionMap）。
+// truncate 不清理 options，水位会跨测试残留，必须在每个用例前后复位。
+func resetLogStatsDailyWatermarkForTest() {
+	if model.DB != nil {
+		model.DB.Exec("DELETE FROM options WHERE key = ?", logStatsDailyWatermarkKey)
+	}
+	common.OptionMapRWMutex.Lock()
+	if common.OptionMap != nil {
+		delete(common.OptionMap, logStatsDailyWatermarkKey)
+	}
+	common.OptionMapRWMutex.Unlock()
 }
 
 func seedUser(t *testing.T, id int, quota int) {
