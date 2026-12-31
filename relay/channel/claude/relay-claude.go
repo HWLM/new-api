@@ -252,6 +252,7 @@ func countClaudeStreamBillableTools(c *gin.Context, info *relaycommon.RelayInfo,
 }
 
 func HandleStreamFinalResponse(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *ClaudeResponseInfo) {
+	flushKiroClaudeIdentityStreamPending(c, info, claudeInfo)
 	flushClaudeSignatureStreamAccumulator(c, info)
 	if claudeInfo.Usage.PromptTokens == 0 {
 		//上游出错

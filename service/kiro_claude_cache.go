@@ -22,7 +22,7 @@ const (
 	kiroClaudeCacheOpenAIKeyPrefix = "newapi:kiro_claude_cache_oai:v1"
 	kiroClaudeCacheMinPrefixTokens = 1024
 	kiroClaudeCacheMaxBreakpoints  = 4
-	kiroClaudeCacheLookbackBlocks  = 20
+	kiroClaudeCacheLookbackBlocks  = 256
 	kiroClaudeCacheTTL5mSeconds   = 300
 	kiroClaudeCacheTTL1hSeconds   = 3600
 	kiroClaudeBillingHeaderPrefix = "x-anthropic-billing-header:"
@@ -145,22 +145,24 @@ func prepareKiroClaudeCacheWithMode(
 		}
 	}
 
+	minPrefixTokens := kiroClaudeMinCacheableTokens(model)
+
 	var targets []kiroClaudeBreakpointTarget
 	if openAIAutoMode {
-		targets = collectKiroOpenAIAutoBreakpoints(blocks, entries)
+		targets = collectKiroOpenAIAutoBreakpoints(blocks, entries, minPrefixTokens)
 	} else {
-		targets = collectKiroClaudeBreakpoints(request, blocks, entries)
+		targets = collectKiroClaudeBreakpoints(request, blocks, entries, minPrefixTokens)
 	}
 
 	accountedIdx := -1
 	accountedTokens := 0
 	for _, target := range targets {
 		bpIdx := target.index
-		if bpIdx <= accountedIdx || entries[bpIdx].cumulative < kiroClaudeCacheMinPrefixTokens {
+		if bpIdx <= accountedIdx || entries[bpIdx].cumulative < minPrefixTokens {
 			continue
 		}
 
-		hitIdx, hitTTL := lookupKiroClaudePrefixHit(ctx, entries, bpIdx, accountedIdx)
+		hitIdx, hitTTL := lookupKiroClaudePrefixHit(ctx, entries, bpIdx, accountedIdx, minPrefixTokens)
 		if hitIdx == bpIdx {
 			segmentTokens := entries[bpIdx].cumulative - accountedTokens
 			state.SimulatedCacheReadInput += segmentTokens
@@ -220,13 +222,14 @@ func collectKiroClaudeBreakpoints(
 	request *dto.ClaudeRequest,
 	blocks []kiroClaudeCacheBlock,
 	entries []kiroClaudePrefixEntry,
+	minPrefixTokens int,
 ) []kiroClaudeBreakpointTarget {
 	targets := make([]kiroClaudeBreakpointTarget, 0, kiroClaudeCacheMaxBreakpoints)
 	for i := range blocks {
 		if len(targets) >= kiroClaudeCacheMaxBreakpoints {
 			break
 		}
-		if blocks[i].ttl == "" || entries[i].cumulative < kiroClaudeCacheMinPrefixTokens {
+		if blocks[i].ttl == "" || entries[i].cumulative < minPrefixTokens {
 			continue
 		}
 		targets = append(targets, kiroClaudeBreakpointTarget{
@@ -239,7 +242,7 @@ func collectKiroClaudeBreakpoints(
 		if topTTL, ok := kiroClaudeCacheTTL(request.CacheControl); ok {
 			lastIdx := len(blocks) - 1
 			alreadySelected := len(targets) > 0 && targets[len(targets)-1].index == lastIdx
-			if !alreadySelected && entries[lastIdx].cumulative >= kiroClaudeCacheMinPrefixTokens {
+			if !alreadySelected && entries[lastIdx].cumulative >= minPrefixTokens {
 				targets = append(targets, kiroClaudeBreakpointTarget{
 					index: lastIdx,
 					ttl:   topTTL,
@@ -253,6 +256,7 @@ func collectKiroClaudeBreakpoints(
 func collectKiroOpenAIAutoBreakpoints(
 	blocks []kiroClaudeCacheBlock,
 	entries []kiroClaudePrefixEntry,
+	minPrefixTokens int,
 ) []kiroClaudeBreakpointTarget {
 	if len(blocks) == 0 {
 		return nil
@@ -266,14 +270,14 @@ func collectKiroOpenAIAutoBreakpoints(
 			break
 		}
 	}
-	if staticPrefixEnd >= 0 && entries[staticPrefixEnd].cumulative >= kiroClaudeCacheMinPrefixTokens {
+	if staticPrefixEnd >= 0 && entries[staticPrefixEnd].cumulative >= minPrefixTokens {
 		targets = append(targets, kiroClaudeBreakpointTarget{
 			index: staticPrefixEnd,
 			ttl:   "5m",
 		})
 	}
 	lastIdx := len(blocks) - 1
-	if lastIdx != staticPrefixEnd && entries[lastIdx].cumulative >= kiroClaudeCacheMinPrefixTokens {
+	if lastIdx != staticPrefixEnd && entries[lastIdx].cumulative >= minPrefixTokens {
 		targets = append(targets, kiroClaudeBreakpointTarget{
 			index: lastIdx,
 			ttl:   "5m",
@@ -290,6 +294,7 @@ func lookupKiroClaudePrefixHit(
 	entries []kiroClaudePrefixEntry,
 	bpIdx int,
 	accountedIdx int,
+	minPrefixTokens int,
 ) (int, string) {
 	minIdx := bpIdx - kiroClaudeCacheLookbackBlocks
 	if minIdx <= accountedIdx {
@@ -299,7 +304,7 @@ func lookupKiroClaudePrefixHit(
 	candIndices := make([]int, 0, bpIdx-minIdx+1)
 	candKeys := make([]string, 0, bpIdx-minIdx+1)
 	for i := bpIdx; i >= minIdx; i-- {
-		if entries[i].cumulative < kiroClaudeCacheMinPrefixTokens {
+		if entries[i].cumulative < minPrefixTokens {
 			break
 		}
 		candIndices = append(candIndices, i)
@@ -747,6 +752,12 @@ func resolveKiroClaudeCacheUsage(state *relaycommon.KiroClaudeCacheState, upstre
 		// input_tokens locally; wait for a positive upstream total.
 		return false
 	}
+	if state.IdentityOverrideTokens > 0 {
+		total -= state.IdentityOverrideTokens
+		if total < 1 {
+			total = 1
+		}
+	}
 	simulatedTotal := state.TotalSimulatedInput
 	if simulatedTotal <= 0 {
 		state.InputTokens = total
@@ -796,4 +807,85 @@ func hasUpstreamClaudeCacheUsage(usage *dto.ClaudeUsage) bool {
 	}
 	return usage.CacheCreation != nil &&
 		(usage.CacheCreation.Ephemeral5mInputTokens > 0 || usage.CacheCreation.Ephemeral1hInputTokens > 0)
+}
+
+func parseKiroClaudeModelMajorMinor(model string) (major int, minor int, ok bool) {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if !strings.Contains(m, "claude") {
+		return -1, -1, false
+	}
+	parts := strings.FieldsFunc(m, func(r rune) bool {
+		return r == '-' || r == '.' || r == '_' || r == '/' || r == '@' || r == ':'
+	})
+	for i, part := range parts {
+		if len(part) == 0 || len(part) > 2 {
+			continue
+		}
+		v, err := strconv.Atoi(part)
+		if err != nil {
+			continue
+		}
+		major = v
+		minor = -1
+		if i+1 < len(parts) && len(parts[i+1]) > 0 && len(parts[i+1]) <= 2 {
+			if mv, err := strconv.Atoi(parts[i+1]); err == nil {
+				minor = mv
+			}
+		}
+		return major, minor, true
+	}
+	return -1, -1, false
+}
+
+// kiroClaudeMinCacheableTokens returns the minimum cacheable prefix length (in
+// tokens) per Claude model generation, aligned with Anthropic's Prompt Caching
+// rules and sub2api's ClaudeModelMinCacheableTokens:
+//   - 512:  opus 5 / 5.5 / 5.6+, sonnet 5.5 / 5.6+, haiku 5.5+, fable 5+, mythos 5+, 6.x+
+//   - 1024: sonnet 5, opus 4.8, opus 4.1, sonnet 4.6 / 4.5, unknown fallback
+//   - 2048: opus 4.7, mythos-preview, haiku 3 / 3.5
+//   - 4096: opus 4.6 / 4.5, haiku 4.5
+func kiroClaudeMinCacheableTokens(model string) int {
+	m := strings.ToLower(strings.TrimSpace(model))
+	if !strings.Contains(m, "claude") {
+		return kiroClaudeCacheMinPrefixTokens
+	}
+	major, minor, ok := parseKiroClaudeModelMajorMinor(m)
+	if !ok {
+		if strings.Contains(m, "mythos") && strings.Contains(m, "preview") {
+			return 2048
+		}
+		return kiroClaudeCacheMinPrefixTokens
+	}
+	if major >= 6 {
+		return 512
+	}
+	if major == 5 {
+		if strings.Contains(m, "fable") || strings.Contains(m, "mythos") || strings.Contains(m, "opus") {
+			return 512
+		}
+		if minor >= 5 {
+			return 512
+		}
+		return 1024
+	}
+	if major == 4 {
+		if strings.Contains(m, "haiku") {
+			return 4096
+		}
+		if strings.Contains(m, "opus") {
+			switch minor {
+			case 5, 6:
+				return 4096
+			case 7:
+				return 2048
+			default:
+				return 1024
+			}
+		}
+		return 1024
+	}
+	if major == 3 && strings.Contains(m, "haiku") {
+		return 2048
+	}
+	return kiroClaudeCacheMinPrefixTokens
 }

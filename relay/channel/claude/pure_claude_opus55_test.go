@@ -167,3 +167,28 @@ func TestConvertClaudeRequestOpus55MatchesUpstreamModelName(t *testing.T) {
 	require.NotNil(t, converted.Thinking)
 	assert.Equal(t, "adaptive", converted.Thinking.Type)
 }
+
+func TestConvertClaudeRequestRequiredThinkingModelsDefaultToAdaptive(t *testing.T) {
+	for _, model := range []string{
+		"claude-sonnet-5-5",
+		"claude-opus-5-6",
+		"claude-sonnet-5-6",
+		"claude-fable-5",
+		"claude-mythos-5",
+	} {
+		t.Run(model, func(t *testing.T) {
+			c, _ := gin.CreateTestContext(httptest.NewRecorder())
+			request := &dto.ClaudeRequest{
+				Model:     model,
+				MaxTokens: uintPtr(16),
+				Messages:  []dto.ClaudeMessage{{Role: "user", Content: "hi"}},
+			}
+			result, err := (&Adaptor{}).ConvertClaudeRequest(c, opus55TestInfo(true, true), request)
+			require.NoError(t, err)
+			converted, ok := result.(*dto.ClaudeRequest)
+			require.True(t, ok)
+			require.NotNil(t, converted.Thinking)
+			assert.Equal(t, "adaptive", converted.Thinking.Type)
+		})
+	}
+}

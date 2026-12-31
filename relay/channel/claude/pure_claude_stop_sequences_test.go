@@ -114,3 +114,42 @@ func TestPureClaudeStopSequencesStream(t *testing.T) {
 	assert.NotContains(t, body, "OP world")
 	assert.Contains(t, body, "Let me think")
 }
+
+func TestPureClaudeStopSequencesStreamPreservesKiroCacheUsageInMessageDelta(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	const (
+		messageStart = `{"type":"message_start","message":{"id":"msg_1","type":"message","role":"assistant","model":"claude-opus-5-5","usage":{"input_tokens":1100,"output_tokens":0}}}`
+		textStart    = `{"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`
+		textDelta    = `{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"Hello STOP world"}}`
+	)
+	w, c := newStopSequenceTestContext(t, []string{"STOP"})
+	info := &relaycommon.RelayInfo{
+		ChannelMeta: &relaycommon.ChannelMeta{
+			UpstreamModelName: "claude-opus-5-5",
+			ChannelSetting: dto.ChannelSettings{
+				PureClaude:           true,
+				PureClaudeKiroCompat: true,
+			},
+		},
+		RelayFormat: types.RelayFormatClaude,
+		KiroClaudeCache: &relaycommon.KiroClaudeCacheState{
+			TotalSimulatedInput:         1000,
+			SimulatedUncachedInput:      100,
+			SimulatedCacheReadInput:     700,
+			SimulatedCacheCreationInput: 200,
+			SimulatedEphemeral5mInput:   200,
+		},
+	}
+	claudeInfo := &ClaudeResponseInfo{ResponseId: "msg_1", Created: 1, Model: "claude-opus-5-5", Usage: &dto.Usage{}}
+
+	for _, event := range []string{messageStart, textStart, textDelta} {
+		require.Nil(t, HandleStreamResponseData(c, info, claudeInfo, event))
+	}
+
+	assert.True(t, common.GetContextKeyBool(c, constant.ContextKeyPureClaudeStopSequenceStopped))
+	body := w.Body.String()
+	assert.Contains(t, body, `"stop_reason":"stop_sequence"`)
+	assert.Contains(t, body, `"cache_read_input_tokens":770`)
+	assert.Contains(t, body, `"cache_creation_input_tokens":220`)
+	assert.Contains(t, body, `"ephemeral_5m_input_tokens":220`)
+}

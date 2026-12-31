@@ -175,16 +175,25 @@ func enforceStreamStep(c *gin.Context, info *relaycommon.RelayInfo, claudeInfo *
 		// Synthesize the terminal events.
 		stopReason := "max_tokens"
 		_ = helper.ClaudeData(c, dto.ClaudeResponse{Type: "content_block_stop", Index: claudeResponse.Index})
-		deltaEvent := dto.ClaudeResponse{
-			Type:  "message_delta",
-			Delta: &dto.ClaudeMediaMessage{StopReason: &stopReason},
+		deltaUsage := buildMessageDeltaPatchUsage(&dto.ClaudeResponse{
 			Usage: &dto.ClaudeUsage{
 				InputTokens:  claudeInfo.Usage.PromptTokens,
 				OutputTokens: tracker.outputTokens,
 			},
+		}, claudeInfo)
+		deltaEvent := dto.ClaudeResponse{
+			Type:  "message_delta",
+			Delta: &dto.ClaudeMediaMessage{StopReason: &stopReason},
+			Usage: deltaUsage,
 		}
 		if deltaBytes, err := common.Marshal(deltaEvent); err == nil {
-			helper.ClaudeChunkData(c, deltaEvent, stripPureClaudePrivateUsageFields(info, string(deltaBytes)))
+			deltaData := string(deltaBytes)
+			if kiroClaudeCacheEnrichmentActive(info) && info.KiroClaudeCache.Applied {
+				deltaData = patchKiroClaudeUsageJSON(deltaData, deltaUsage, "usage", kiroClaudeUsagePatchOptions{
+					IncludeCache: true,
+				})
+			}
+			helper.ClaudeChunkData(c, deltaEvent, stripPureClaudePrivateUsageFields(info, deltaData))
 		} else {
 			_ = helper.ClaudeData(c, deltaEvent)
 		}

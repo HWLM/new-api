@@ -179,6 +179,7 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 
 	var requestBody io.Reader
 	var cacheRequest *dto.ClaudeRequest
+	identityInjected := false
 	if model_setting.GetGlobalSettings().PassThroughRequestEnabled || info.ChannelSetting.PassThroughBodyEnabled {
 		cacheRequest = request
 		storage, err := common.GetBodyStorage(c)
@@ -204,13 +205,29 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 			requestBody = common.ReaderOnly(storage)
 		}
 	} else {
+		// Snapshot the caller's request BEFORE ConvertClaudeRequest mutates
+		// system/tools/documents (e.g. tool_choice rewrite, json_schema
+		// injection, identity_override, PDF text extraction) so simulated
+		// prompt-cache prefix hashes stay stable across turns even when
+		// tool_choice or structured-output flags change.
+		if info.RelayFormat == types.RelayFormatClaude &&
+			info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat {
+			if preConvertCopy, copyErr := common.DeepCopy(request); copyErr == nil {
+				cacheRequest = preConvertCopy
+			}
+		}
 		convertedRequest, err := adaptor.ConvertClaudeRequest(c, info, request)
 		if err != nil {
 			return types.NewError(err, types.ErrorCodeConvertRequestFailed, types.ErrOptionWithSkipRetry())
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
-		if converted, ok := convertedRequest.(*dto.ClaudeRequest); ok {
-			cacheRequest = converted
+		if cacheRequest == nil {
+			if converted, ok := convertedRequest.(*dto.ClaudeRequest); ok {
+				cacheRequest = converted
+			}
+		}
+		if info.ChannelSetting.PureClaude && info.ChannelSetting.IdentityOverride {
+			identityInjected = true
 		}
 		jsonData, err := common.Marshal(convertedRequest)
 		if err != nil {
@@ -247,6 +264,9 @@ func ClaudeHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *typ
 		info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat &&
 		cacheRequest != nil {
 		service.PrepareKiroClaudeCache(c.Request.Context(), info, cacheRequest)
+		if identityInjected && info.KiroClaudeCache != nil {
+			info.KiroClaudeCache.IdentityOverrideTokens = claudechannel.PureClaudeIdentityOverrideTokens(info, cacheRequest.Model)
+		}
 	}
 
 	statusCodeMappingStr := c.GetString("status_code_mapping")

@@ -393,7 +393,7 @@ func TestKiroClaudeCacheMovingBreakpointLookbackHitsPreviousTurn(t *testing.T) {
 	assert.Equal(t, s3.TotalSimulatedInput-s2.TotalSimulatedInput, s3.SimulatedCacheCreationInput)
 }
 
-func TestKiroClaudeCacheLookbackRespects20BlockLimit(t *testing.T) {
+func TestKiroClaudeCacheLookbackRespectsBlockLimit(t *testing.T) {
 	useKiroClaudeCacheRedis(t)
 	ctx := context.Background()
 	baseText := strings.Repeat("基", 1200)
@@ -433,17 +433,97 @@ func TestKiroClaudeCacheLookbackRespects20BlockLimit(t *testing.T) {
 		return &dto.ClaudeRequest{Model: "claude-opus-5-5", Messages: msgs}
 	}
 
-	// Exactly 20 blocks ahead: index 0 is within 20-block lookback -> HIT.
+	// 30 blocks ahead (e.g. heavy parallel tool-use turn): within 256-block lookback -> HIT.
+	infoParallelTools := kiroClaudeCacheTestInfo()
+	PrepareKiroClaudeCache(ctx, infoParallelTools, makeWithExtra(30))
+	assert.Equal(t, baseTokens, infoParallelTools.KiroClaudeCache.SimulatedCacheReadInput)
+
+	// Exactly kiroClaudeCacheLookbackBlocks ahead -> HIT.
 	infoWithin := kiroClaudeCacheTestInfo()
-	PrepareKiroClaudeCache(ctx, infoWithin, makeWithExtra(20))
+	PrepareKiroClaudeCache(ctx, infoWithin, makeWithExtra(kiroClaudeCacheLookbackBlocks))
 	assert.Equal(t, baseTokens, infoWithin.KiroClaudeCache.SimulatedCacheReadInput)
 	assert.Equal(t, infoWithin.KiroClaudeCache.TotalSimulatedInput-baseTokens, infoWithin.KiroClaudeCache.SimulatedCacheCreationInput)
 
-	// 21 blocks ahead: index 0 is outside 20-block lookback -> MISS.
+	// kiroClaudeCacheLookbackBlocks + 1 ahead -> MISS.
 	infoBeyond := kiroClaudeCacheTestInfo()
-	PrepareKiroClaudeCache(ctx, infoBeyond, makeWithExtra(21))
+	PrepareKiroClaudeCache(ctx, infoBeyond, makeWithExtra(kiroClaudeCacheLookbackBlocks+1))
 	assert.Zero(t, infoBeyond.KiroClaudeCache.SimulatedCacheReadInput)
 	assert.Equal(t, infoBeyond.KiroClaudeCache.TotalSimulatedInput, infoBeyond.KiroClaudeCache.SimulatedCacheCreationInput)
+}
+
+func TestKiroClaudeMinCacheableTokensTiers(t *testing.T) {
+	cases := []struct {
+		model string
+		want  int
+	}{
+		{"claude-opus-5-5", 512},
+		{"claude-sonnet-5-5", 512},
+		{"claude-haiku-5-5", 512},
+		{"claude-opus-5", 512},
+		{"claude-fable-5", 512},
+		{"claude-mythos-5", 512},
+		{"claude-opus-6-0", 512},
+		{"claude-sonnet-5", 1024},
+		{"claude-opus-4-8", 1024},
+		{"claude-sonnet-4-6", 1024},
+		{"claude-opus-4-7", 2048},
+		{"claude-mythos-preview", 2048},
+		{"claude-3-5-haiku-20241022", 2048},
+		{"claude-opus-4-6", 4096},
+		{"claude-opus-4-5", 4096},
+		{"claude-haiku-4-5-20251001", 4096},
+		{"unknown-model", 1024},
+	}
+	for _, tc := range cases {
+		assert.Equal(t, tc.want, kiroClaudeMinCacheableTokens(tc.model), "model=%s", tc.model)
+	}
+
+	// Verify PrepareKiroClaudeCache honors per-model threshold: ~700-token prefix
+	// caches on claude-opus-5-5 (512 tier) but NOT on claude-opus-4-6 (4096 tier).
+	useKiroClaudeCacheRedis(t)
+	ctx := context.Background()
+	mediumText := strings.Repeat("hello world ", 350) // ~700 tokens
+
+	info55 := kiroClaudeCacheTestInfo()
+	req55 := kiroClaudeCacheTestRequest(mediumText, "")
+	req55.Model = "claude-opus-5-5"
+	PrepareKiroClaudeCache(ctx, info55, req55)
+	require.NotNil(t, info55.KiroClaudeCache)
+	assert.Greater(t, info55.KiroClaudeCache.SimulatedCacheCreationInput, 0, "opus-5-5 should cache >= 512 tokens")
+
+	info46 := kiroClaudeCacheTestInfo()
+	info46.ChannelMeta.UpstreamModelName = "claude-opus-4-6"
+	req46 := kiroClaudeCacheTestRequest(mediumText, "")
+	req46.Model = "claude-opus-4-6"
+	PrepareKiroClaudeCache(ctx, info46, req46)
+	require.NotNil(t, info46.KiroClaudeCache)
+	assert.Zero(t, info46.KiroClaudeCache.SimulatedCacheCreationInput, "opus-4-6 must not cache < 4096 tokens")
+}
+
+func TestEnrichKiroClaudeUsageDeductsIdentityOverrideTokens(t *testing.T) {
+	info := kiroClaudeCacheTestInfo()
+	info.KiroClaudeCache = &relaycommon.KiroClaudeCacheState{
+		TotalSimulatedInput:     1000,
+		SimulatedUncachedInput:  100,
+		SimulatedCacheReadInput: 900,
+		IdentityOverrideTokens:  55,
+	}
+	usage := &dto.ClaudeUsage{InputTokens: 1055, OutputTokens: 10}
+	require.True(t, EnrichKiroClaudeUsage(info, usage))
+	assert.Equal(t, 100, usage.InputTokens)
+	assert.Equal(t, 900, usage.CacheReadInputTokens)
+	assert.Equal(t, 0, usage.CacheCreationInputTokens)
+
+	// Tiny prompt must clamp safely to >= 1 rather than going negative or zero.
+	tinyInfo := kiroClaudeCacheTestInfo()
+	tinyInfo.KiroClaudeCache = &relaycommon.KiroClaudeCacheState{
+		TotalSimulatedInput:    10,
+		SimulatedUncachedInput: 10,
+		IdentityOverrideTokens: 55,
+	}
+	tinyUsage := &dto.ClaudeUsage{InputTokens: 20, OutputTokens: 5}
+	require.True(t, EnrichKiroClaudeUsage(tinyInfo, tinyUsage))
+	assert.Equal(t, 1, tinyUsage.InputTokens)
 }
 
 func TestKiroClaudeCacheTopLevelAutoCacheControl(t *testing.T) {

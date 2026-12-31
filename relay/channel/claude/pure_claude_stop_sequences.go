@@ -214,15 +214,27 @@ func finishPureClaudeStopStream(c *gin.Context, info *relaycommon.RelayInfo, cla
 	claudeInfo.Usage.UsageSemantic = "anthropic"
 	syncEnforceBillingUsage(claudeInfo, outputTokens)
 
+	deltaUsage := buildMessageDeltaPatchUsage(&dto.ClaudeResponse{
+		Usage: &dto.ClaudeUsage{
+			InputTokens:  claudeInfo.Usage.PromptTokens,
+			OutputTokens: outputTokens,
+		},
+	}, claudeInfo)
 	delta := dto.ClaudeResponse{
 		Type:  "message_delta",
 		Delta: &dto.ClaudeMediaMessage{StopReason: &stopReason, StopSequence: &matched},
-		Usage: &dto.ClaudeUsage{InputTokens: claudeInfo.Usage.PromptTokens, OutputTokens: outputTokens},
+		Usage: deltaUsage,
 	}
 	FormatClaudeResponseInfo(&delta, nil, claudeInfo)
 	data, err := common.Marshal(delta)
 	if err == nil {
-		helper.ClaudeChunkData(c, delta, stripPureClaudePrivateUsageFields(info, string(data)))
+		deltaData := string(data)
+		if kiroClaudeCacheEnrichmentActive(info) && info.KiroClaudeCache.Applied {
+			deltaData = patchKiroClaudeUsageJSON(deltaData, deltaUsage, "usage", kiroClaudeUsagePatchOptions{
+				IncludeCache: true,
+			})
+		}
+		helper.ClaudeChunkData(c, delta, stripPureClaudePrivateUsageFields(info, deltaData))
 	} else {
 		_ = helper.ClaudeData(c, delta)
 	}
