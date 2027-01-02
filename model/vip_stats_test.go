@@ -861,8 +861,8 @@ func TestT007B07DayWindowConsistency(t *testing.T) {
 	code := t007bStripComments(t007bFuncBody(t, src, "func RunVipDailyStat("))
 	assert.Contains(t, code, "startTs := t.Unix()")
 	assert.Contains(t, code, "endTs := t.AddDate(0, 0, 1).Unix() - 1")
-	assert.Contains(t, code, `time.ParseInLocation("2006-01-02", statDate, time.Now().Location())`)
-	assert.Contains(t, code, "sumLogsByTimeRange(startTs, endTs)")
+	assert.Contains(t, code, `time.ParseInLocation("2006-01-02", statDate, logShanghaiLocation)`)
+	assert.Contains(t, code, "sumVipDailyPerUser(startTs, endTs+1)")
 	assert.Contains(t, code, `Where("created_at >= ? AND created_at <= ?", startTs, endTs)`)
 	banned := regexp.MustCompile(`(?i)\b(from_unixtime|unix_timestamp|strftime|to_char|extract|datetime|date)\s*\(`)
 	assert.False(t, banned.MatchString(code), "RunVipDailyStat 不得出现 DB 端日期函数: %v", banned.FindAllString(code, -1))
@@ -906,19 +906,20 @@ func TestT007B08TimezoneAttribution(t *testing.T) {
 	})
 
 	t.Run("utc", func(t *testing.T) {
+		// 统计口径固定 Asia/Shanghai，不受服务器本地时区影响。
 		time.Local = time.UTC
 		mainDB, logDB := t007bSetupSplit(t)
 		t007bSeedLog(t, logDB, 1, 1, LogTypeConsume, 500, ts)
 		t007bSeedSnapshot(t, logDB, 1, 1, 700, ts, "utc")
 		_, err := RunVipDailyStat("2026-12-15")
 		require.NoError(t, err)
-		row := t007bMustVip(t, mainDB, 1, "2026-12-15")
-		assert.Equal(t, int64(500), row.Quota, "UTC 下该时间戳属于 12-15")
-		assert.Equal(t, int64(700), row.CreditedQuota)
+		_, ok := t007bFindVip(mainDB, 1, "2026-12-15")
+		assert.False(t, ok, "上海时区下该时间戳属于 12-16，不受本地 UTC 影响")
 		_, err = RunVipDailyStat("2026-12-16")
 		require.NoError(t, err)
-		_, ok := t007bFindVip(mainDB, 1, "2026-12-16")
-		assert.False(t, ok, "UTC 下不计入 12-16")
+		row := t007bMustVip(t, mainDB, 1, "2026-12-16")
+		assert.Equal(t, int64(500), row.Quota)
+		assert.Equal(t, int64(700), row.CreditedQuota)
 	})
 }
 

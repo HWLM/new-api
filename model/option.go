@@ -192,6 +192,8 @@ func InitOptionMap() {
 	common.OptionMap["AutomaticRetryStatusCodes"] = operation_setting.AutomaticRetryStatusCodesToString()
 	common.OptionMap["ExposeRatioEnabled"] = strconv.FormatBool(ratio_setting.IsExposeRatioEnabled())
 	common.OptionMap[OptionKeyOfficialUserGroups] = ""
+	common.OptionMap[OptionKeyLogStatsDailyEnabled] = "false"
+	common.OptionMap[OptionKeyLogHotDeleteEnabled] = "false"
 
 	// 自动添加所有注册的模型配置
 	modelConfigs := config.GlobalConfig.ExportAllConfigs()

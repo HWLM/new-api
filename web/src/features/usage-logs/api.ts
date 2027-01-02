@@ -57,8 +57,11 @@ async function fetchLogs<T>(
   isAdmin: boolean
 ): Promise<GetLogsResponse> {
   const paramRecord = params as unknown as Record<string, unknown>
+  const isCursorRequest =
+    paramRecord.cursor_created_at !== undefined ||
+    paramRecord.cursor_id !== undefined
   const queryParams = buildQueryParams({
-    p: paramRecord.p || 1,
+    ...(isCursorRequest ? {} : { p: paramRecord.p || 1 }),
     page_size: paramRecord.page_size || 20,
     ...params,
   })

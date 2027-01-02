@@ -240,6 +240,22 @@ func UpdateOption(c *gin.Context) {
 			})
 			return
 		}
+	case model.OptionKeyLogArchiveReadEnabled:
+		if option.Value != "true" && model.LogHotDeleteEnabled() {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "热表日志删除已开启，不能关闭冷表读取；请先关闭热表日志删除",
+			})
+			return
+		}
+	case model.OptionKeyLogHotDeleteEnabled:
+		if option.Value == "true" && !model.LogArchiveReadEnabled() {
+			c.JSON(http.StatusOK, gin.H{
+				"success": false,
+				"message": "请先开启冷表读取，再启用热表日志删除",
+			})
+			return
+		}
 	case "theme.frontend":
 		if option.Value != "default" {
 			c.JSON(http.StatusOK, gin.H{

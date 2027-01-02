@@ -178,7 +178,10 @@ func GetUserQuotaHistory(c *gin.Context) {
 	}
 
 	pageInfo := common.GetPageQuery(c)
-	logs, total, err := model.GetUserQuotaHistoryFiltered(userId, filterType, filterQuotaType, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	// 可选时间窗：未传（0）时后端默认最近 30 天；更早日期可显式传 start_timestamp/end_timestamp。
+	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	logs, total, err := model.GetUserQuotaHistoryFilteredRange(userId, filterType, filterQuotaType, startTimestamp, endTimestamp, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return
@@ -191,11 +194,20 @@ func GetUserQuotaHistory(c *gin.Context) {
 	filtered := filterType != 0 || filterQuotaType != ""
 	hasUnknownNewer := filtered
 	if !filtered && len(logs) > 0 && (logs[0].BeforeQuota == nil || logs[0].AfterQuota == nil) {
-		newerDelta, hasUnknownNewer, err = model.GetUserQuotaHistoryNewerDelta(userId, logs[0].Id)
+		newerDelta, hasUnknownNewer, err = model.GetUserQuotaHistoryNewerDeltaRange(userId, logs[0].Id, startTimestamp, endTimestamp)
 		if err != nil {
 			common.ApiError(c, err)
 			return
 		}
+		// 显式历史时间窗：上面的查询只覆盖窗内记录，必须再补上“区间结束之后到现在”的
+		// 全部额度变动，才能从当前额度正确倒推历史区间末的余额。
+		afterDelta, afterUnknown, afterErr := model.GetUserQuotaHistoryNewerDeltaAfter(userId, endTimestamp)
+		if afterErr != nil {
+			common.ApiError(c, afterErr)
+			return
+		}
+		newerDelta += afterDelta
+		hasUnknownNewer = hasUnknownNewer || afterUnknown
 	}
 	items := buildUserQuotaHistoryItems(logs, user.Quota, newerDelta, hasUnknownNewer)
 
@@ -246,7 +258,9 @@ func GetSelfQuotaHistory(c *gin.Context) {
 	}
 
 	pageInfo := common.GetPageQuery(c)
-	logs, total, err := model.GetUserQuotaHistoryFiltered(userId, filterType, filterQuotaType, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
+	startTimestamp, _ := strconv.ParseInt(c.Query("start_timestamp"), 10, 64)
+	endTimestamp, _ := strconv.ParseInt(c.Query("end_timestamp"), 10, 64)
+	logs, total, err := model.GetUserQuotaHistoryFilteredRange(userId, filterType, filterQuotaType, startTimestamp, endTimestamp, pageInfo.GetStartIdx(), pageInfo.GetPageSize())
 	if err != nil {
 		common.ApiError(c, err)
 		return

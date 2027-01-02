@@ -23,6 +23,13 @@ const (
 	SystemTaskTypeModelUpdate    = "model_update"
 	SystemTaskTypeMidjourneyPoll = "midjourney_poll"
 	SystemTaskTypeAsyncTaskPoll  = "async_task_poll"
+
+	// 日志冷热分层改造新增的每日任务类型（方案 §10 / §11 / §12）。
+	SystemTaskTypeLogStatsDailyRefresh = "log_stats_daily_refresh"
+	SystemTaskTypeLogHotCleanup        = "log_hot_cleanup"
+	// SystemTaskTypeCreditSnapshotCleanup 独立每日清理 90 天前且已迁入冷表的授信快照，
+	// 与热表删除开关解耦，不随 log_hot_cleanup 一起停用。
+	SystemTaskTypeCreditSnapshotCleanup = "credit_snapshot_cleanup"
 )
 
 var ErrSystemTaskLockLost = errors.New("system task lock lost")
@@ -202,6 +209,15 @@ func GetLatestSystemTask(taskType string) (*SystemTask, error) {
 		return nil, err
 	}
 	return &task, nil
+}
+
+// CountSystemTasksSince 统计某类型在 since（含）之后创建、指定状态的任务数。
+func CountSystemTasksSince(taskType string, status SystemTaskStatus, since int64) (int64, error) {
+	var count int64
+	err := DB.Model(&SystemTask{}).
+		Where("type = ? AND status = ? AND created_at >= ?", taskType, status, since).
+		Count(&count).Error
+	return count, err
 }
 
 func GetLatestSystemTasks(taskTypes []string) (map[string]*SystemTask, error) {

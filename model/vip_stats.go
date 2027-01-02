@@ -516,14 +516,14 @@ func SumWeeklyConsumedRealtime() (int64, error) {
 // 重点客户统计页通过查询时 user_id IN (VIP ids) 过滤拿子集。
 // 返回值是 vip_daily_consumption 入库的行数（daily_summary 是副作用，不计入）。
 func RunVipDailyStat(statDate string) (int, error) {
-	t, err := time.ParseInLocation("2006-01-02", statDate, time.Now().Location())
+	t, err := time.ParseInLocation("2006-01-02", statDate, logShanghaiLocation)
 	if err != nil {
 		return 0, err
 	}
 	startTs := t.Unix()
 	endTs := t.AddDate(0, 0, 1).Unix() - 1
 
-	perUser, err := sumLogsByTimeRange(startTs, endTs)
+	perUser, fromStatsDaily, err := sumVipDailyPerUser(startTs, endTs+1)
 	if err != nil {
 		return 0, err
 	}
@@ -563,6 +563,12 @@ func RunVipDailyStat(statDate string) (int, error) {
 	//  - B3：侧表无行、已有 credited_quota 非零且当天有日志活动的用户，保留旧 credited_quota，其余字段照常更新。
 	guardedUsers := make(map[int]int64) // userId -> 保留的旧 credited_quota（B3）
 	partialUsers := make(map[int]bool)  // 仅侧行且已有日行，只更新 credited_quota（B1）
+	// 从 log_stats_daily 取数时不包含 last_consumed_at / last_recharge_at，用已有日表行的值保留。
+	type vipLastTimes struct {
+		consumed int64
+		recharge int64
+	}
+	lastTimesByUser := make(map[int]vipLastTimes)
 	if !common.UsingLogDatabase(common.DatabaseTypeClickHouse) && len(perUser) > 0 {
 		userIds := make([]int, 0, len(perUser))
 		for id := range perUser {
@@ -588,6 +594,7 @@ func RunVipDailyStat(statDate string) (int, error) {
 			return 0, err
 		}
 		for _, row := range existingRows {
+			lastTimesByUser[row.UserId] = vipLastTimes{consumed: row.LastConsumedAt, recharge: row.LastRechargeAt}
 			if !logUsers[row.UserId] {
 				// B1：日志已清但侧行残留，只更新 credited_quota，保留普通字段；
 				// R-008 A：用已有日行普通字段回填 perUser，保证 daily_summary 汇总与日行一致（不被清零）。
@@ -615,6 +622,17 @@ func RunVipDailyStat(statDate string) (int, error) {
 			}
 			guardedUsers[row.UserId] = row.CreditedQuota
 			common.SysError(fmt.Sprintf("CREDIT_SNAPSHOT_MISSING_RECOMPUTE: stat_date=%s user=%d existing_credited=%d logs_quota=%d; keep credited_quota", statDate, row.UserId, row.CreditedQuota, agg.Quota))
+		}
+	}
+	if fromStatsDaily {
+		for userId, agg := range perUser {
+			lt, ok := lastTimesByUser[userId]
+			if !ok {
+				continue
+			}
+			agg.LastConsumedAt = lt.consumed
+			agg.LastRechargeAt = lt.recharge
+			perUser[userId] = agg
 		}
 	}
 
@@ -916,14 +934,14 @@ func RunVipHourlyStat(statDate string, statHour int) (int, error) {
 		return 0, fmt.Errorf("statHour 必须在 0..23 之间，传入：%d", statHour)
 	}
 
-	t, err := time.ParseInLocation("2006-01-02", statDate, time.Now().Location())
+	t, err := time.ParseInLocation("2006-01-02", statDate, logShanghaiLocation)
 	if err != nil {
 		return 0, err
 	}
 	startTs := t.Add(time.Duration(statHour) * time.Hour).Unix()
 	endTs := t.Add(time.Duration(statHour+1)*time.Hour).Unix() - 1
 
-	perUser, err := sumLogsByTimeRange(startTs, endTs)
+	perUser, err := sumLogsByTimeRangeRouted(startTs, endTs)
 	if err != nil {
 		return 0, err
 	}

@@ -3,6 +3,7 @@ package model
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
@@ -44,4 +45,68 @@ func TestGetUserQuotaHistoryFiltersAndPaginatesQuotaChanges(t *testing.T) {
 	require.NoError(t, err)
 	assert.Equal(t, int64(-1000), newerDelta)
 	assert.True(t, hasUnknown)
+}
+
+// QH-02 · 显式传更早时间窗 → 命中冷表 logs_archive，返回冷区记录（开关开）。
+func TestGetUserQuotaHistoryFilteredRangeReadsColdTable(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
+
+	now := common.GetTimestamp()
+	hotStart := LogHotStartUnix(now)
+
+	// 冷表：更早于热窗的 consume 记录
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&[]Log{
+		{Id: 5, UserId: 9001, Type: LogTypeConsume, Quota: 111, CreatedAt: hotStart - 20*LogSecondsPerDay},
+		{Id: 6, UserId: 9001, Type: LogTypeConsume, Quota: 222, CreatedAt: hotStart - 10*LogSecondsPerDay},
+	}).Error)
+	// 热表：热窗内记录（显式更早窗口不应命中）
+	require.NoError(t, LOG_DB.Create(&Log{
+		Id: 7, UserId: 9001, Type: LogTypeConsume, Quota: 999, CreatedAt: now - 5,
+	}).Error)
+
+	// 显式传更早窗口 [hotStart-25 天, hotStart)：只命中冷表
+	logs, total, err := GetUserQuotaHistoryFilteredRange(9001, 0, "", hotStart-25*LogSecondsPerDay, hotStart-1, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(2), total)
+	require.Len(t, logs, 2)
+	assert.Equal(t, []int{6, 5}, []int{logs[0].Id, logs[1].Id}, "冷表按 created_at DESC, id DESC 返回")
+}
+
+func TestGetUserQuotaHistoryFilteredRangeColdTableOrdersByCreatedAtThenID(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
+
+	now := common.GetTimestamp()
+	hotStart := LogHotStartUnix(now)
+	require.NoError(t, LOG_DB.Table(LogArchiveTableName).Create(&[]Log{
+		{Id: 20, UserId: 9003, Type: LogTypeConsume, Quota: 1, CreatedAt: hotStart - 20*LogSecondsPerDay},
+		{Id: 10, UserId: 9003, Type: LogTypeConsume, Quota: 2, CreatedAt: hotStart - 10*LogSecondsPerDay},
+		{Id: 30, UserId: 9003, Type: LogTypeConsume, Quota: 3, CreatedAt: hotStart - 10*LogSecondsPerDay},
+	}).Error)
+
+	logs, total, err := GetUserQuotaHistoryFilteredRange(9003, 0, "", hotStart-25*LogSecondsPerDay, hotStart-1, 0, 10)
+	require.NoError(t, err)
+	assert.Equal(t, int64(3), total)
+	require.Len(t, logs, 3)
+	assert.Equal(t, []int{30, 10, 20}, []int{logs[0].Id, logs[1].Id, logs[2].Id})
+}
+
+// QH-03 · 历史查询必带 created_at 范围：捕获 SQL 断言 WHERE 含 created_at >= / <，
+// 禁止无界全表扫描。
+func TestGetUserQuotaHistoryFilteredRangeBindsCreatedAtRange(t *testing.T) {
+	truncateTables(t)
+	createColdLayerTablesForSQLiteTest(t)
+	setLogArchiveRoutingForTest(t, common.DatabaseTypePostgreSQL, true)
+
+	now := common.GetTimestamp()
+	hotStart := LogHotStartUnix(now)
+
+	sql := captureLogQuerySQL(t, func() {
+		_, _, _ = GetUserQuotaHistoryFilteredRange(9002, 0, "", hotStart-40*LogSecondsPerDay, hotStart-31*LogSecondsPerDay, 0, 10)
+	})
+	assert.Contains(t, sql, "created_at >=", "更早路径查询必须带 created_at 下界")
+	assert.Contains(t, sql, "created_at <", "更早路径查询必须带 created_at 上界")
 }
