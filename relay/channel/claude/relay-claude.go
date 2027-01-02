@@ -311,11 +311,11 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		if apiErr := pureClaudeStreamWithJSONSchema(c, resp, info, claudeInfo); apiErr != nil {
 			return nil, apiErr
 		}
-		HandleStreamFinalResponse(c, info, claudeInfo)
 		if kiroClaudeCacheEnrichmentActive(info) &&
 			common.GetContextKeyString(c, constant.ContextKeyBillingExemptReason) == "" {
 			service.CommitKiroClaudeCache(c.Request.Context(), info)
 		}
+		HandleStreamFinalResponse(c, info, claudeInfo)
 		return claudeInfo.Usage, nil
 	}
 	var err *types.NewAPIError
@@ -346,11 +346,11 @@ func ClaudeStreamHandler(c *gin.Context, resp *http.Response, info *relaycommon.
 		return nil, apiErr
 	}
 
-	HandleStreamFinalResponse(c, info, claudeInfo)
 	if kiroClaudeCacheEnrichmentActive(info) &&
 		common.GetContextKeyString(c, constant.ContextKeyBillingExemptReason) == "" {
 		service.CommitKiroClaudeCache(c.Request.Context(), info)
 	}
+	HandleStreamFinalResponse(c, info, claudeInfo)
 	return claudeInfo.Usage, nil
 }
 

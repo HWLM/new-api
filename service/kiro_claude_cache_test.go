@@ -1035,3 +1035,55 @@ func TestKiroCacheBlockWeightTokensHandlesNestedToolResultImagesAndDocuments(t *
 	assert.Greater(t, usage2.CacheReadInputTokens, 8000)
 	assert.Less(t, usage2.CacheCreationInputTokens, 3500)
 }
+
+func TestCommitKiroClaudeCacheSucceedsWhenCallerContextCanceled(t *testing.T) {
+	server := useKiroClaudeCacheRedis(t)
+	sysPrompt := strings.Repeat("系统提示词内容", 400)
+	turn1History := strings.Repeat("历史对话消息内容", 300)
+
+	// Turn 1 via OpenAI /v1/chat/completions auto-breakpoint mode.
+	turn1Req := &dto.ClaudeRequest{
+		Model:  "claude-sonnet-5-5",
+		System: []any{map[string]any{"type": "text", "text": sysPrompt}},
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: turn1History},
+		},
+	}
+	info1 := kiroClaudeCacheTestInfo()
+	info1.ChannelMeta.UpstreamModelName = "claude-sonnet-5-5"
+	PrepareKiroClaudeCacheForOpenAI(context.Background(), info1, turn1Req)
+	require.NotNil(t, info1.KiroClaudeCache)
+	require.Len(t, info1.KiroClaudeCache.Breakpoints, 2)
+	require.True(t, EnrichKiroClaudeUsage(info1, &dto.ClaudeUsage{
+		InputTokens: info1.KiroClaudeCache.TotalSimulatedInput,
+		OutputTokens: 50,
+	}))
+
+	// Simulate streaming client closing the HTTP connection immediately upon
+	// receiving data: [DONE], canceling c.Request.Context() before commit runs.
+	canceledCtx, cancel := context.WithCancel(context.Background())
+	cancel()
+	CommitKiroClaudeCache(canceledCtx, info1)
+
+	require.True(t, info1.KiroClaudeCache.Committed)
+	require.Len(t, server.Keys(), 2, "both static prefix and message-tail breakpoints must still be committed to Redis")
+
+	// Turn 2 appends assistant + new user message: must hit full Turn 1 prefix
+	// (system + Turn 1 history), NOT fall back to system-only.
+	turn2Req := &dto.ClaudeRequest{
+		Model:  "claude-sonnet-5-5",
+		System: turn1Req.System,
+		Messages: []dto.ClaudeMessage{
+			{Role: "user", Content: turn1History},
+			{Role: "assistant", Content: "understood"},
+			{Role: "user", Content: "next step"},
+		},
+	}
+	info2 := kiroClaudeCacheTestInfo()
+	info2.ChannelMeta.UpstreamModelName = "claude-sonnet-5-5"
+	PrepareKiroClaudeCacheForOpenAI(context.Background(), info2, turn2Req)
+	require.NotNil(t, info2.KiroClaudeCache)
+	assert.Equal(t, info1.KiroClaudeCache.TotalSimulatedInput, info2.KiroClaudeCache.SimulatedCacheReadInput,
+		"Turn 2 must reuse the committed Turn 1 message-tail breakpoint")
+	assert.Less(t, info2.KiroClaudeCache.SimulatedCacheCreationInput, 100)
+}

@@ -1,6 +1,7 @@
 package claude
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io"
@@ -15,6 +16,7 @@ import (
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/relayconvert"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 	"github.com/QuantumNous/new-api/setting/model_setting"
 
 	"github.com/gin-gonic/gin"
@@ -148,9 +150,22 @@ func (a *Adaptor) ConvertOpenAIRequest(c *gin.Context, info *relaycommon.RelayIn
 		return nil, err
 	}
 	if converted, ok := result.Value.(*dto.ClaudeRequest); ok {
+		// Plan simulated prompt-cache BEFORE injecting internal identity_override
+		// instructions so the internal prompt does not alter cache hashes or inflate
+		// billed tokens, matching the /v1/messages path.
+		if info != nil && info.ChannelMeta != nil &&
+			info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat {
+			reqCtx := context.Background()
+			if c != nil && c.Request != nil {
+				reqCtx = c.Request.Context()
+			}
+			service.PrepareKiroClaudeCacheForOpenAI(reqCtx, info, converted)
+		}
 		// OpenAI-format calls converted to Claude reach the same upstream; apply
 		// the identity instruction to the final Claude request as well.
-		ApplyPureClaudeIdentityOverride(converted, info)
+		if ApplyPureClaudeIdentityOverride(converted, info) && info != nil && info.KiroClaudeCache != nil {
+			info.KiroClaudeCache.IdentityOverrideTokens = PureClaudeIdentityOverrideTokens(info, converted.Model)
+		}
 	}
 	return result.Value, nil
 }

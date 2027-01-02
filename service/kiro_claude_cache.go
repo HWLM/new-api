@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/logger"
@@ -25,6 +26,7 @@ const (
 	kiroClaudeCacheLookbackBlocks  = 256
 	kiroClaudeCacheTTL5mSeconds   = 300
 	kiroClaudeCacheTTL1hSeconds   = 3600
+	kiroClaudeCacheCommitTimeout  = 3 * time.Second
 	kiroClaudeBillingHeaderPrefix = "x-anthropic-billing-header:"
 )
 
@@ -663,6 +665,9 @@ func kiroClaudeCacheTTL(cacheControl any) (string, bool) {
 // CommitKiroClaudeCache writes the planned cache entries after a successful
 // response. It never creates entries for a request that was not applied (for
 // example when the upstream already supplied real cache usage).
+// It detaches from caller cancellation (with a bounded timeout) so streaming
+// clients that close the HTTP connection immediately upon receiving [DONE] or
+// message_stop do not abort the Redis write and break next-turn cache hits.
 func CommitKiroClaudeCache(ctx context.Context, info *relaycommon.RelayInfo) {
 	if info == nil || info.KiroClaudeCache == nil {
 		return
@@ -675,14 +680,20 @@ func CommitKiroClaudeCache(ctx context.Context, info *relaycommon.RelayInfo) {
 		state.Committed = true
 		return
 	}
+	baseCtx := context.Background()
+	if ctx != nil {
+		baseCtx = context.WithoutCancel(ctx)
+	}
+	commitCtx, cancel := context.WithTimeout(baseCtx, kiroClaudeCacheCommitTimeout)
+	defer cancel()
 	for _, breakpoint := range state.Breakpoints {
 		ttl := breakpoint.TTL
 		if breakpoint.Hit {
 			ttl = breakpoint.HitTTL
 		}
 		seconds := kiroClaudeCacheTTLSeconds(ttl)
-		if err := kiroClaudeCacheCommitScript.Run(ctx, common.RDB, []string{breakpoint.Key}, seconds, ttl).Err(); err != nil {
-			logger.LogWarn(ctx, fmt.Sprintf("kiro claude cache commit failed: %v", err))
+		if err := kiroClaudeCacheCommitScript.Run(commitCtx, common.RDB, []string{breakpoint.Key}, seconds, ttl).Err(); err != nil {
+			logger.LogWarn(commitCtx, fmt.Sprintf("kiro claude cache commit failed: %v", err))
 		}
 	}
 	state.Committed = true

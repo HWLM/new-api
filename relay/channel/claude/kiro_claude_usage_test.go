@@ -1,16 +1,23 @@
 package claude
 
 import (
+	"context"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/constant"
 	relaycommon "github.com/QuantumNous/new-api/relay/common"
 	"github.com/QuantumNous/new-api/relaykit/dto"
 	"github.com/QuantumNous/new-api/relaykit/types"
+	"github.com/QuantumNous/new-api/service"
 
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
+	"github.com/go-redis/redis/v8"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"github.com/tidwall/gjson"
@@ -362,4 +369,171 @@ func TestHandleClaudeResponseDataOpenAIFormatEnrichesKiroCacheUsage(t *testing.T
 	assert.EqualValues(t, 800, gjson.Get(respText, "usage.prompt_tokens_details.cached_tokens").Int())
 	assert.EqualValues(t, 30, gjson.Get(respText, "usage.completion_tokens").Int())
 	assert.EqualValues(t, 1030, gjson.Get(respText, "usage.total_tokens").Int())
+}
+
+type cancelOnChunkRecorder struct {
+	*httptest.ResponseRecorder
+	cancel     context.CancelFunc
+	server     *miniredis.Miniredis
+	keysAtDone int
+	sawDone    bool
+}
+
+func (r *cancelOnChunkRecorder) Write(p []byte) (int, error) {
+	s := string(p)
+	if strings.Contains(s, `"finish_reason":"stop"`) && r.cancel != nil {
+		// Simulate an aggressive OpenAI client closing the HTTP connection as
+		// soon as it sees finish_reason before EOF / [DONE] completes.
+		r.cancel()
+	}
+	if strings.Contains(s, "data: [DONE]") && !r.sawDone {
+		r.sawDone = true
+		r.keysAtDone = len(r.server.Keys())
+	}
+	return r.ResponseRecorder.Write(p)
+}
+
+func TestClaudeStreamHandlerOpenAICommitsKiroCacheDespiteCanceledContext(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	prevTimeout := constant.StreamingTimeout
+	constant.StreamingTimeout = 30
+	t.Cleanup(func() {
+		constant.StreamingTimeout = prevTimeout
+	})
+
+	sysPrompt := strings.Repeat("系统提示词", 400)
+	userHistory := strings.Repeat("历史消息", 300)
+	sseBody := strings.Join([]string{
+		`event: message_start`,
+		`data: {"type":"message_start","message":{"id":"msg_s1","type":"message","role":"assistant","model":"claude-sonnet-5-5","usage":{"input_tokens":3000,"output_tokens":0}}}`,
+		``,
+		`event: content_block_start`,
+		`data: {"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}`,
+		``,
+		`event: content_block_delta`,
+		`data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"ok"}}`,
+		``,
+		`event: content_block_stop`,
+		`data: {"type":"content_block_stop","index":0}`,
+		``,
+		`event: message_delta`,
+		`data: {"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":12}}`,
+		``,
+		`event: message_stop`,
+		`data: {"type":"message_stop"}`,
+		``,
+	}, "\n")
+
+	runCase := func(t *testing.T, cancelOnFinish bool) {
+		server := miniredis.RunT(t)
+		client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+		prevEnabled, prevRDB := common.RedisEnabled, common.RDB
+		common.RedisEnabled = true
+		common.RDB = client
+		t.Cleanup(func() {
+			_ = client.Close()
+			common.RedisEnabled = prevEnabled
+			common.RDB = prevRDB
+		})
+
+		info := kiroCacheTestRelayInfo()
+		info.UserId = 1180
+		info.OriginModelName = "claude-sonnet-5-5"
+		info.ChannelMeta.UpstreamModelName = "claude-sonnet-5-5"
+		info.RelayFormat = types.RelayFormatOpenAI
+		info.IsStream = true
+		info.ShouldIncludeUsage = true
+
+		req := &dto.ClaudeRequest{
+			Model:  "claude-sonnet-5-5",
+			System: []any{map[string]any{"type": "text", "text": sysPrompt}},
+			Messages: []dto.ClaudeMessage{
+				{Role: "user", Content: userHistory},
+			},
+		}
+		service.PrepareKiroClaudeCacheForOpenAI(context.Background(), info, req)
+		require.NotNil(t, info.KiroClaudeCache)
+		require.Len(t, info.KiroClaudeCache.Breakpoints, 2)
+
+		reqCtx, cancel := context.WithCancel(context.Background())
+		defer cancel()
+		rec := &cancelOnChunkRecorder{
+			ResponseRecorder: httptest.NewRecorder(),
+			server:           server,
+		}
+		if cancelOnFinish {
+			rec.cancel = cancel
+		}
+		c, _ := gin.CreateTestContext(rec)
+		c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil).WithContext(reqCtx)
+
+		httpResp := &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     http.Header{"Content-Type": []string{"text/event-stream"}},
+			Body:       io.NopCloser(strings.NewReader(sseBody)),
+		}
+
+		usage, apiErr := ClaudeStreamHandler(c, httpResp, info)
+		require.Nil(t, apiErr)
+		require.NotNil(t, usage)
+		assert.True(t, info.KiroClaudeCache.Committed)
+		assert.Len(t, server.Keys(), 2, "stream handler must commit all cache breakpoints")
+		if cancelOnFinish {
+			assert.ErrorIs(t, reqCtx.Err(), context.Canceled)
+		} else {
+			assert.True(t, rec.sawDone)
+			assert.Equal(t, 2, rec.keysAtDone, "cache breakpoints must be committed before data: [DONE] is written")
+			assert.Contains(t, rec.Body.String(), "data: [DONE]")
+		}
+	}
+
+	t.Run("commits_before_done_on_normal_stream", func(t *testing.T) {
+		runCase(t, false)
+	})
+	t.Run("commits_when_client_cancels_on_finish_reason", func(t *testing.T) {
+		runCase(t, true)
+	})
+}
+
+func TestConvertOpenAIRequestPlansKiroCacheBeforeIdentityOverride(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	w := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(w)
+	c.Request = httptest.NewRequest(http.MethodPost, "/v1/chat/completions", nil)
+
+	info := &relaycommon.RelayInfo{
+		UserId:          1180,
+		OriginModelName: "claude-sonnet-5-5",
+		RelayFormat:     types.RelayFormatOpenAI,
+		ChannelMeta: &relaycommon.ChannelMeta{
+			ChannelId:         116,
+			UpstreamModelName: "claude-sonnet-5-5",
+			ChannelSetting: dto.ChannelSettings{
+				PureClaude:           true,
+				PureClaudeKiroCompat: true,
+				IdentityOverride:     true,
+			},
+		},
+	}
+	maxTokens := uint(1024)
+	oaiReq := &dto.GeneralOpenAIRequest{
+		Model:     "claude-sonnet-5-5",
+		MaxTokens: &maxTokens,
+		Messages: []dto.Message{
+			{Role: "system", Content: "You are a helpful assistant."},
+			{Role: "user", Content: "hello"},
+		},
+	}
+
+	convertedAny, err := (&Adaptor{}).ConvertOpenAIRequest(c, info, oaiReq)
+	require.NoError(t, err)
+	converted, ok := convertedAny.(*dto.ClaudeRequest)
+	require.True(t, ok)
+	require.NotNil(t, info.KiroClaudeCache)
+
+	wantOverrideTokens := PureClaudeIdentityOverrideTokens(info, converted.Model)
+	require.Greater(t, wantOverrideTokens, 0)
+	assert.Equal(t, wantOverrideTokens, info.KiroClaudeCache.IdentityOverrideTokens)
+	// Planned total must reflect only the caller's messages (before identity injection).
+	assert.Less(t, info.KiroClaudeCache.TotalSimulatedInput, wantOverrideTokens+50)
 }

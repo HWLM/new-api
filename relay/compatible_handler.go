@@ -122,6 +122,7 @@ func TextHelper(c *gin.Context, info *relaycommon.RelayInfo) (newAPIError *types
 		}
 		relaycommon.AppendRequestConversionFromRequest(info, convertedRequest)
 		if claudeReq, ok := convertedRequest.(*dto.ClaudeRequest); ok &&
+			info.KiroClaudeCache == nil &&
 			info.ChannelSetting.PureClaude && info.ChannelSetting.PureClaudeKiroCompat {
 			service.PrepareKiroClaudeCacheForOpenAI(c.Request.Context(), info, claudeReq)
 		}
